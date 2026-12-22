@@ -1,8 +1,8 @@
 {
   "name": "termielle",
-  "description": "Sends Claude Code lifecycle events to the Termielle desktop companion so its overlay character follows the conversation.",
+  "description": "Sends Claude Code lifecycle events to the Termielle desktop shell so the character in its notch follows the conversation.",
   "author": "Termielle",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "Apache-2.0",
   "hooks": {
     "SessionStart": [
@@ -11,8 +11,16 @@
         "hooks": [
           {
             "type": "command",
-            "command": "termielle-emit.exe --source claude --event session_started --input stdin",
-            "timeout": 1
+            "command": "termielle-emit.exe",
+            "args": [
+              "--source",
+              "claude",
+              "--event",
+              "session_started",
+              "--input",
+              "stdin"
+            ],
+            "timeout": 5
           }
         ]
       }
@@ -23,8 +31,16 @@
         "hooks": [
           {
             "type": "command",
-            "command": "termielle-emit.exe --source claude --event prompt_submitted --input stdin",
-            "timeout": 1
+            "command": "termielle-emit.exe",
+            "args": [
+              "--source",
+              "claude",
+              "--event",
+              "prompt_submitted",
+              "--input",
+              "stdin"
+            ],
+            "timeout": 5
           }
         ]
       }
@@ -35,8 +51,16 @@
         "hooks": [
           {
             "type": "command",
-            "command": "termielle-emit.exe --source claude --event needs_input --input stdin",
-            "timeout": 1
+            "command": "termielle-emit.exe",
+            "args": [
+              "--source",
+              "claude",
+              "--event",
+              "needs_input",
+              "--input",
+              "stdin"
+            ],
+            "timeout": 5
           }
         ]
       }
@@ -47,8 +71,16 @@
         "hooks": [
           {
             "type": "command",
-            "command": "termielle-emit.exe --source claude --event turn_completed --input stdin",
-            "timeout": 1
+            "command": "termielle-emit.exe",
+            "args": [
+              "--source",
+              "claude",
+              "--event",
+              "turn_completed",
+              "--input",
+              "stdin"
+            ],
+            "timeout": 5
           }
         ]
       }
@@ -59,8 +91,16 @@
         "hooks": [
           {
             "type": "command",
-            "command": "termielle-emit.exe --source claude --event turn_failed --input stdin",
-            "timeout": 1
+            "command": "termielle-emit.exe",
+            "args": [
+              "--source",
+              "claude",
+              "--event",
+              "turn_failed",
+              "--input",
+              "stdin"
+            ],
+            "timeout": 5
           }
         ]
       }
@@ -71,8 +111,16 @@
         "hooks": [
           {
             "type": "command",
-            "command": "termielle-emit.exe --source claude --event session_ended --input stdin",
-            "timeout": 1
+            "command": "termielle-emit.exe",
+            "args": [
+              "--source",
+              "claude",
+              "--event",
+              "session_ended",
+              "--input",
+              "stdin"
+            ],
+            "timeout": 5
           }
         ]
       }
