@@ -90,8 +90,14 @@ impl RuntimePaths {
     /// Where the character's animations are looked for: the user's own copies,
     /// then those installed beside the program.
     pub fn asset_roots(&self) -> Vec<PathBuf> {
-        let installed = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("assets")));
-        self.data_dir.iter().map(|dir| dir.join("assets")).chain(installed).collect()
+        let installed = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.join("assets")));
+        self.data_dir
+            .iter()
+            .map(|dir| dir.join("assets"))
+            .chain(installed)
+            .collect()
     }
 
     pub fn power_directory(&self) -> Option<PathBuf> {

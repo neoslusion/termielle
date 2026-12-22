@@ -7,9 +7,10 @@ use crate::animation::FrameBuffer;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    DeleteDC, DeleteObject, DrawTextW, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
-    FONT_QUALITY, GetDC, HGDIOBJ, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FONT_CHARSET, FONT_CLIP_PRECISION,
+    FONT_OUTPUT_PRECISION, FONT_QUALITY, GetDC, HGDIOBJ, ReleaseDC, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 use windows::core::PCWSTR;
 
@@ -230,7 +231,6 @@ pub fn blit_rounded_pixels(
 /// width, and size read logical; glyphs rasterize from the scaled size (at
 /// 2x scratch and downsampled on blend), so text lands at full device
 /// resolution instead of being filtered up afterwards.
-#[allow(clippy::too_many_arguments)]
 pub use super::text_cache::Align;
 
 /// Text for the shell's panels: digits all take the same width, so a changing
@@ -292,7 +292,8 @@ fn draw_aligned(
     let icons = text.chars().all(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
     // Segoe UI Variable's 1 is narrower than its other digits. Segoe UI has the
     // same measurements with even digits.
-    let number = label && text.chars().any(|c| c.is_ascii_digit()) && !text.chars().any(char::is_alphabetic);
+    let number =
+        label && text.chars().any(|c| c.is_ascii_digit()) && !text.chars().any(char::is_alphabetic);
     let font_name = crate::win_util::encode_wide(if icons {
         "Segoe Fluent Icons"
     } else if number {
@@ -378,7 +379,11 @@ fn draw_aligned(
 
     // In both fonts the middle of a capital is 0.064 em below the middle of
     // the line. The raster is at twice the size.
-    let lift = if label && !icons { (font_size as f32 * 2.0 * 0.064).round() as i32 } else { 0 };
+    let lift = if label && !icons {
+        (font_size as f32 * 2.0 * 0.064).round() as i32
+    } else {
+        0
+    };
     let mut rect = RECT {
         left: 0,
         top: -lift,
@@ -398,8 +403,7 @@ fn draw_aligned(
                 Align::Left => DT_LEFT,
                 Align::Centre => DT_CENTER,
                 Align::Right => DT_RIGHT,
-            }
-                | DT_NOPREFIX
+            } | DT_NOPREFIX
                 | DT_SINGLELINE
                 | DT_END_ELLIPSIS
                 | DT_VCENTER,
@@ -713,19 +717,43 @@ mod tests {
     use super::*;
 
     /// The rounded rectangle worked out pixel by pixel.
-    fn reference(frame: &mut FrameBuffer, (x, y, w, h): (i32, i32, u32, u32), radius: u32, bg: [u8; 4], border: [u8; 4]) {
+    fn reference(
+        frame: &mut FrameBuffer,
+        (x, y, w, h): (i32, i32, u32, u32),
+        radius: u32,
+        bg: [u8; 4],
+        border: [u8; 4],
+    ) {
         let (x, y, w, h) = (sx(frame, x), sx(frame, y), su(frame, w), su(frame, h));
-        let r = (su(frame, radius) as f32).min(w as f32 / 2.0).min(h as f32 / 2.0);
+        let r = (su(frame, radius) as f32)
+            .min(w as f32 / 2.0)
+            .min(h as f32 / 2.0);
         for ty in 0..h as i32 {
             for tx in 0..w as i32 {
-                let sd = signed_distance_rounded_rect(tx as f32 + 0.5, ty as f32 + 0.5, w as f32, h as f32, r, false);
+                let sd = signed_distance_rounded_rect(
+                    tx as f32 + 0.5,
+                    ty as f32 + 0.5,
+                    w as f32,
+                    h as f32,
+                    r,
+                    false,
+                );
                 let cov = ((0.5 - sd).clamp(0.0, 1.0) * 255.0) as u32;
-                let c = if border[3] > 0 && sd >= -frame.scale { border } else { bg };
+                let c = if border[3] > 0 && sd >= -frame.scale {
+                    border
+                } else {
+                    bg
+                };
                 let a = u32::from(c[3]);
                 let (px, py) = (x + tx, y + ty);
                 if cov > 0 && a > 0 && px >= 0 && py >= 0 {
                     let part = |v: u8| (u32::from(v) * a * cov / 65025) as u8;
-                    blend_pixel(frame, px as u32, py as u32, [part(c[0]), part(c[1]), part(c[2]), (a * cov / 255) as u8]);
+                    blend_pixel(
+                        frame,
+                        px as u32,
+                        py as u32,
+                        [part(c[0]), part(c[1]), part(c[2]), (a * cov / 255) as u8],
+                    );
                 }
             }
         }
@@ -733,11 +761,22 @@ mod tests {
 
     #[test]
     fn rounded_rects_match_the_per_pixel_shape() {
-        let rects = [(0, 0, 60, 40), (-7, -9, 50, 30), (30, 20, 60, 60), (5, 5, 6, 30), (5, 5, 40, 3), (2, 2, 1, 1)];
+        let rects = [
+            (0, 0, 60, 40),
+            (-7, -9, 50, 30),
+            (30, 20, 60, 60),
+            (5, 5, 6, 30),
+            (5, 5, 40, 3),
+            (2, 2, 1, 1),
+        ];
         for scale in [1.0, 1.25, 1.5, 2.0] {
             for rect in rects {
                 for radius in [0, 4, 12, 40] {
-                    for (bg, border) in [([200, 90, 30, 255], [0; 4]), ([200, 90, 30, 140], [250, 250, 250, 60]), ([0; 4], [9, 200, 9, 255])] {
+                    for (bg, border) in [
+                        ([200, 90, 30, 255], [0; 4]),
+                        ([200, 90, 30, 140], [250, 250, 250, 60]),
+                        ([0; 4], [9, 200, 9, 255]),
+                    ] {
                         let mut want = FrameBuffer::default();
                         want.resize_cleared((70.0 * scale) as u32, (50.0 * scale) as u32, scale);
                         for px in want.pixels_pbgra.chunks_exact_mut(4) {
@@ -749,7 +788,10 @@ mod tests {
                         reference(&mut want, rect, radius, bg, border);
                         let (x, y, w, h) = rect;
                         draw_rounded_rect(&mut got, x, y, w, h, radius, bg, border);
-                        assert!(got.pixels_pbgra == want.pixels_pbgra, "{rect:?} r{radius} at {scale}x, {bg:?} {border:?}");
+                        assert!(
+                            got.pixels_pbgra == want.pixels_pbgra,
+                            "{rect:?} r{radius} at {scale}x, {bg:?} {border:?}"
+                        );
                     }
                 }
             }

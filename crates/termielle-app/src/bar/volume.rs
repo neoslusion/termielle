@@ -3,12 +3,12 @@
 use std::sync::Arc;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
-    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, EDataFlow, ERole, IMMNotificationClient,
-    IMMNotificationClient_Impl,
+    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, EDataFlow, ERole,
     Endpoints::{
         IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
     },
-    IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole, eRender,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -106,7 +106,10 @@ pub(crate) fn watch_volume(
 }
 
 /// [`watch_volume`] for the default microphone.
-pub(crate) fn watch_mic(watcher: &mut Option<VolumeWatcher>, notify: VolumeNotify) -> windows::core::Result<Option<String>> {
+pub(crate) fn watch_mic(
+    watcher: &mut Option<VolumeWatcher>,
+    notify: VolumeNotify,
+) -> windows::core::Result<Option<String>> {
     watch_endpoint(watcher, eCapture, notify)
 }
 
@@ -212,7 +215,9 @@ pub fn try_query_volume() -> windows::core::Result<VolumeSnapshot> {
 pub fn try_query_mic() -> windows::core::Result<VolumeSnapshot> {
     with_endpoint_of(eCapture, |endpoint| unsafe {
         Ok(VolumeSnapshot {
-            level: (endpoint.GetMasterVolumeLevelScalar()? * 100.0).round().clamp(0.0, 100.0) as u8,
+            level: (endpoint.GetMasterVolumeLevelScalar()? * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u8,
             muted: endpoint.GetMute()?.as_bool(),
         })
     })
@@ -220,7 +225,10 @@ pub fn try_query_mic() -> windows::core::Result<VolumeSnapshot> {
 
 /// Whether the default microphone is muted; `None` without one.
 pub fn mic_muted() -> Option<bool> {
-    with_endpoint_of(eCapture, |endpoint| unsafe { Ok(endpoint.GetMute()?.as_bool()) }).ok()
+    with_endpoint_of(eCapture, |endpoint| unsafe {
+        Ok(endpoint.GetMute()?.as_bool())
+    })
+    .ok()
 }
 
 pub fn toggle_mic_mute() -> windows::core::Result<()> {

@@ -1,5 +1,5 @@
 //! Caelestia signature continuous outer rounded screen frame (`border.thickness`
-//! + `border.rounding` concave inner corners) built with **zero fullscreen DWM
+//! and `border.rounding` concave inner corners) built with **zero fullscreen DWM
 //! overlay**.
 //!
 //! Instead of covering the entire `2560x1440` monitor with a single topmost
@@ -404,14 +404,7 @@ mod tests {
     #[test]
     fn concave_corner_paints_wedge_and_keeps_inner_cutout_transparent() {
         let mut buf = FrameBuffer::default();
-        paint_concave_corner(
-            &mut buf,
-            25,
-            24,
-            1.0,
-            Corner::TopLeft,
-            [20, 20, 20, 240],
-        );
+        paint_concave_corner(&mut buf, 25, 24, 1.0, Corner::TopLeft, [20, 20, 20, 240]);
         // Very top-left pixel `(0, 0)` is outside the quarter-circle => opaque frame wedge.
         assert!(buf.pixels_pbgra[3] >= 230);
         // Bottom-right pixel `(23, 23)` is inside the open desktop circle => 100% transparent.

@@ -26,14 +26,30 @@ use crate::bar::volume::VolumeSnapshot;
 use crate::tasks::{MediaInfo, MediaTimeline, RepeatMode, ThumbBitmap};
 use crate::theme::wallpaper::scheme_from_hue;
 
-const MONITOR: RECT = RECT { left: -30000, top: -30000, right: -28080, bottom: -28920 };
+const MONITOR: RECT = RECT {
+    left: -30000,
+    top: -30000,
+    right: -28080,
+    bottom: -28920,
+};
 const SCALE: f32 = 1.5;
 
 fn cover() -> ThumbBitmap {
     let pixels: Vec<u8> = (0..96 * 96)
-        .flat_map(|i| [(90 + i % 96) as u8, (40 + i / 96) as u8, (210 - i / 96) as u8, 255])
+        .flat_map(|i| {
+            [
+                (90 + i % 96) as u8,
+                (40 + i / 96) as u8,
+                (210 - i / 96) as u8,
+                255,
+            ]
+        })
         .collect();
-    ThumbBitmap { width: 96, height: 96, pixels_pbgra: pixels.into() }
+    ThumbBitmap {
+        width: 96,
+        height: 96,
+        pixels_pbgra: pixels.into(),
+    }
 }
 
 fn save(dir: &Path, name: &str, frame: &FrameBuffer) {
@@ -45,7 +61,8 @@ fn save(dir: &Path, name: &str, frame: &FrameBuffer) {
 #[test]
 #[ignore = "writes design previews to TERMIELLE_PREVIEWS"]
 fn previews() {
-    let dir = std::env::var_os("TERMIELLE_PREVIEWS").expect("TERMIELLE_PREVIEWS names the output folder");
+    let dir =
+        std::env::var_os("TERMIELLE_PREVIEWS").expect("TERMIELLE_PREVIEWS names the output folder");
     let dir = Path::new(&dir);
     for (mode, light) in [("dark", false), ("light", true)] {
         let out = dir.join(mode);
@@ -56,9 +73,25 @@ fn previews() {
 
 fn render_all(dir: &Path, light: bool) {
     let scheme = scheme_from_hue(268.0, light);
-    let clock = Clock { hour: 14, minute: 32, weekday: 2, month: 12, day: 22, year: 2026 };
-    let system = SystemStats { mem_pct: 47, mem_used_gb: 14.9, mem_total_gb: 31.7, battery: Some(82), charging: false };
-    let volume = Some(VolumeSnapshot { level: 62, muted: false });
+    let clock = Clock {
+        hour: 14,
+        minute: 32,
+        weekday: 2,
+        month: 12,
+        day: 22,
+        year: 2026,
+    };
+    let system = SystemStats {
+        mem_pct: 47,
+        mem_used_gb: 14.9,
+        mem_total_gb: 31.7,
+        battery: Some(82),
+        charging: false,
+    };
+    let volume = Some(VolumeSnapshot {
+        level: 62,
+        muted: false,
+    });
     let snap = WmSnapshot {
         enabled: true,
         active_workspace: 2,
@@ -81,7 +114,12 @@ fn render_all(dir: &Path, light: bool) {
         humidity: Some(64),
         wind: Some(12.0),
         days: (0..7)
-            .map(|i| Day { weekday: (2 + i) % 7, code: [2, 61, 3, 0, 95, 71, 45][usize::from(i)], high: 19.0 + f32::from(i), low: 9.0 })
+            .map(|i| Day {
+                weekday: (2 + i) % 7,
+                code: [2, 61, 3, 0, 95, 71, 45][usize::from(i)],
+                high: 19.0 + f32::from(i),
+                low: 9.0,
+            })
             .collect(),
     });
 
@@ -103,7 +141,10 @@ fn render_all(dir: &Path, light: bool) {
             app: "Spotify.exe".to_owned(),
             playing: true,
             thumbnail: Some(cover()),
-            timeline: Some(MediaTimeline { position_ms: 84_000, duration_ms: 243_000 }),
+            timeline: Some(MediaTimeline {
+                position_ms: 84_000,
+                duration_ms: 243_000,
+            }),
             shuffle: Some(true),
             repeat: Some(RepeatMode::Off),
         });
@@ -127,7 +168,10 @@ fn render_all(dir: &Path, light: bool) {
     sidebar.render(MONITOR, SCALE, 10, scheme);
     save(dir, "sidebar_empty", &sidebar.win.frame);
     notifications::push_notification("Build finished", "All 73 tests passed in 41 s");
-    notifications::push_notification("Calendar", "Design review starts in 10 minutes, in the large meeting room");
+    notifications::push_notification(
+        "Calendar",
+        "Design review starts in 10 minutes, in the large meeting room",
+    );
     notifications::push_notification("Backup", "Completed");
     sidebar.render(MONITOR, SCALE, 10, scheme);
     save(dir, "sidebar", &sidebar.win.frame);
@@ -146,16 +190,49 @@ fn render_all(dir: &Path, light: bool) {
 
     let mut info = WindowInfoDrawer::new().unwrap();
     info.win.anim.open();
-    info.render(MONITOR, SCALE, 48, &ActiveWindow::default(), &snap, false, scheme);
+    info.render(
+        MONITOR,
+        SCALE,
+        48,
+        &ActiveWindow::default(),
+        &snap,
+        false,
+        scheme,
+    );
     save(dir, "window_info", &info.win.frame);
 
     let mut bar = VerticalBar::new().unwrap();
-    let icons = StatusIcons { lock_status: true, audio: true, network: true, battery: true };
-    while bar.render(false, false, MONITOR, SCALE, 48, &snap, scheme, clock, system, "termielle - Editor", icons) {}
+    let icons = StatusIcons {
+        lock_status: true,
+        audio: true,
+        network: true,
+        battery: true,
+    };
+    while bar.render(
+        false,
+        false,
+        MONITOR,
+        SCALE,
+        48,
+        &snap,
+        scheme,
+        clock,
+        system,
+        "termielle - Editor",
+        icons,
+    ) {}
     save(dir, "bar", &bar.frame);
 
-    save(dir, "launcher", &super::launcher::sample_frame(scheme, SCALE, "fi"));
-    save(dir, "launcher_none", &super::launcher::sample_frame(scheme, SCALE, "zzz"));
+    save(
+        dir,
+        "launcher",
+        &super::launcher::sample_frame(scheme, SCALE, "fi"),
+    );
+    save(
+        dir,
+        "launcher_none",
+        &super::launcher::sample_frame(scheme, SCALE, "zzz"),
+    );
     for (name, frame) in super::island::sample_frames(scheme, SCALE, cover()) {
         save(dir, &format!("island_{name}"), &frame);
     }

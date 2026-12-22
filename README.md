@@ -1,9 +1,14 @@
 # Termielle
 
-A Hyprland-style tiling desktop for Windows 11 with a shell modelled on
-[Caelestia](https://github.com/caelestia-dots/shell). It reads your Hyprland and
-Caelestia config files, and it is one small Rust program: it injects nothing into
-Explorer or other apps, and turning it off brings the normal desktop back.
+[![CI](https://github.com/neoslusion/termielle/actions/workflows/ci.yml/badge.svg)](https://github.com/neoslusion/termielle/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+
+A Hyprland-style tiling desktop for Windows 11, with a shell modelled on
+[Caelestia](https://github.com/caelestia-dots/shell). Bring your existing Hyprland
+and Caelestia config files and Termielle reads them.
+
+It is one small Rust program. It injects nothing into Explorer or other apps, and
+turning it off brings the normal Windows desktop back.
 
 ## What you get
 
@@ -18,7 +23,31 @@ Explorer or other apps, and turning it off brings the normal desktop back.
 
 ## Install
 
-You need Windows 11, PowerShell 7 and [Rust](https://rustup.rs).
+You need Windows 11 (x64) and
+[PowerShell 7](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows).
+In PowerShell 7 (`pwsh`), run:
+
+```powershell
+irm https://raw.githubusercontent.com/neoslusion/termielle/main/install.ps1 | iex
+```
+
+This downloads the latest [release](https://github.com/neoslusion/termielle/releases),
+checks its SHA-256, installs it to `%LOCALAPPDATA%\Termielle\bin` and starts it. It
+also adds that folder to your PATH, a task that starts Termielle when you sign in, and
+hooks for the [coding agents](#the-character-and-coding-agents) it finds. Run it again
+to update.
+
+| To | Run |
+| --- | --- |
+| Turn it off, and keep it off | `termielle-app.exe --disable` |
+| Turn it back on | `termielle-app.exe --enable` |
+| Uninstall | `pwsh -File "$env:LOCALAPPDATA\Termielle\bin\uninstall.ps1"` |
+
+Uninstalling keeps your settings in `~\.termielle`; add `-RemoveData` to delete them too.
+
+### Build from source
+
+You also need Git and [Rust](https://rustup.rs) with the MSVC build tools.
 
 ```powershell
 git clone https://github.com/neoslusion/termielle
@@ -26,16 +55,7 @@ cd termielle
 pwsh -NoProfile -File scripts/deploy-local.ps1
 ```
 
-This builds Termielle, installs it to `%LOCALAPPDATA%\Termielle\bin` and starts it.
-Run it again to update. `install.ps1` does the same from a published release, and
-also adds a startup task and the agent hooks. No release of this version is
-published yet.
-
-| To | Run |
-| --- | --- |
-| Turn it off, and keep it off | `termielle-app.exe --disable` |
-| Turn it back on | `termielle-app.exe --enable` |
-| Uninstall | `pwsh -File scripts/uninstall.ps1` (`-RemoveData` also deletes settings) |
+This builds, installs and starts Termielle. Run it again after a change.
 
 ## Keys
 
@@ -85,10 +105,26 @@ a local pipe. No prompts or output are sent.
 To use your own artwork, put GIFs with the same names as those in
 [assets/](assets/) into `~\.termielle\assets`.
 
-## Development
+## Privacy
+
+Termielle has no account and no telemetry. It goes online for two things:
+
+- **Weather**, when you open the dashboard. Your city from `shell.json`, or else your
+  Windows location, goes to [Open-Meteo](https://open-meteo.com).
+- **Lyrics**, while the dashboard's media tab is open. The track's artist, title and
+  length go to [LRCLIB](https://lrclib.net).
+
+## Contributing
+
+Bug reports and pull requests are welcome in
+[issues](https://github.com/neoslusion/termielle/issues). For a bug, include your
+Windows version, your monitor setup and the last lines of `~\.termielle\termielle.log`.
+CI runs these checks, so run them before you open a pull request:
 
 ```powershell
-cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
 ```
 
 | Crate | What it is |
@@ -99,9 +135,11 @@ cargo test --workspace
 | `termielle-ipc`, `termielle-emit` | The event pipe and the program agent hooks call |
 | `termielle-asset` | Tools for preparing the character's GIFs |
 
-## Credits
+## Credits and license
 
-The design follows Caelestia and Hyprland; no code is taken from either. The
-character comes from [Gemielle](https://github.com/Rainan1010/Gemielle) by
-Rainan1010, under the Apache License 2.0; see
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Termielle uses the same license.
+The design follows Caelestia and Hyprland; no code is taken from either, and
+Termielle is not affiliated with them. The character comes from
+[Gemielle](https://github.com/Rainan1010/Gemielle) by Rainan1010, under the Apache
+License 2.0; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Termielle is licensed under the [Apache License 2.0](LICENSE).

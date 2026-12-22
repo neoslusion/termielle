@@ -72,7 +72,11 @@ pub(super) mod icon {
 /// Red text that stays readable on light and dark surfaces.
 pub(super) fn danger(scheme: CaelestiaScheme) -> [u8; 4] {
     let light = scheme.bar_tint[1] > 128;
-    if light { [26, 26, 186, 255] } else { [140, 148, 255, 255] }
+    if light {
+        [26, 26, 186, 255]
+    } else {
+        [140, 148, 255, 255]
+    }
 }
 
 pub(super) fn panel(f: &mut FrameBuffer, w: u32, h: u32, scheme: CaelestiaScheme) {
@@ -93,7 +97,14 @@ pub(super) fn text(f: &mut FrameBuffer, s: &str, rect: Rect, size: i32, bold: bo
     draw_label(f, s, rect, size, bold, ink, Align::Left);
 }
 
-pub(super) fn centred(f: &mut FrameBuffer, s: &str, rect: Rect, size: i32, bold: bool, ink: [u8; 4]) {
+pub(super) fn centred(
+    f: &mut FrameBuffer,
+    s: &str,
+    rect: Rect,
+    size: i32,
+    bold: bool,
+    ink: [u8; 4],
+) {
     draw_label(f, s, rect, size, bold, ink, Align::Centre);
 }
 
@@ -118,33 +129,67 @@ pub(super) fn state(on: bool, hovered: bool, scheme: CaelestiaScheme) -> ([u8; 4
 }
 
 /// A pill button with a centred label.
-pub(super) fn button(f: &mut FrameBuffer, label: &str, rect: Rect, on: bool, hovered: bool, scheme: CaelestiaScheme) {
+pub(super) fn button(
+    f: &mut FrameBuffer,
+    label: &str,
+    rect: Rect,
+    on: bool,
+    hovered: bool,
+    scheme: CaelestiaScheme,
+) {
     let (bg, ink) = state(on, hovered, scheme);
     fill(f, rect, rect.3 / 2, bg);
     centred(f, label, rect, CAPTION, true, ink);
 }
 
 /// A round button that only shows its background when hovered.
-pub(super) fn icon_button(f: &mut FrameBuffer, glyph: &str, rect: Rect, size: i32, hovered: bool, scheme: CaelestiaScheme) {
+pub(super) fn icon_button(
+    f: &mut FrameBuffer,
+    glyph: &str,
+    rect: Rect,
+    size: i32,
+    hovered: bool,
+    scheme: CaelestiaScheme,
+) {
     if hovered {
         fill(f, rect, rect.3 / 2, scheme.selection);
     }
-    let ink = if hovered { scheme.primary } else { scheme.secondary };
+    let ink = if hovered {
+        scheme.primary
+    } else {
+        scheme.secondary
+    };
     centred(f, glyph, rect, size, false, ink);
 }
 
-pub(super) fn meter(f: &mut FrameBuffer, (x, y, w, h): Rect, ratio: f32, color: [u8; 4], scheme: CaelestiaScheme) {
+pub(super) fn meter(
+    f: &mut FrameBuffer,
+    (x, y, w, h): Rect,
+    ratio: f32,
+    color: [u8; 4],
+    scheme: CaelestiaScheme,
+) {
     let pct = (ratio.clamp(0.0, 1.0) * 100.0).round() as u8;
     draw_progress_bar(f, x, y, w, h, pct, scheme.raised, color);
 }
 
 /// Previous, play or pause, and next, centred in `rect`; returns where each
 /// button landed.
-pub(super) fn transport(f: &mut FrameBuffer, (x, y, w, h): Rect, playing: bool, hovered: Option<usize>, scheme: CaelestiaScheme) -> [Rect; 3] {
+pub(super) fn transport(
+    f: &mut FrameBuffer,
+    (x, y, w, h): Rect,
+    playing: bool,
+    hovered: Option<usize>,
+    scheme: CaelestiaScheme,
+) -> [Rect; 3] {
     let step = h as i32 + 16;
     let first = x + (w as i32 - (3 * h as i32 + 32)) / 2;
     let rects = [0, 1, 2].map(|i| (first + i * step, y, h, h));
-    let glyphs = [icon::PREVIOUS, if playing { icon::PAUSE } else { icon::PLAY }, icon::NEXT];
+    let glyphs = [
+        icon::PREVIOUS,
+        if playing { icon::PAUSE } else { icon::PLAY },
+        icon::NEXT,
+    ];
     for (i, (rect, glyph)) in rects.into_iter().zip(glyphs).enumerate() {
         if i == 1 {
             fill(f, rect, h / 2, scheme.accent);
@@ -166,12 +211,19 @@ mod tests {
     use super::*;
 
     /// First and last pixel column with ink.
-    fn ink(s: &str, size: i32, draw: fn(&mut FrameBuffer, &str, Rect, i32, bool, [u8; 4])) -> (usize, usize) {
+    fn ink(
+        s: &str,
+        size: i32,
+        draw: fn(&mut FrameBuffer, &str, Rect, i32, bool, [u8; 4]),
+    ) -> (usize, usize) {
         let mut f = FrameBuffer::default();
         f.resize_cleared(300, 60, 1.5);
         draw(&mut f, s, (0, 0, 200, 40), size, true, [255; 4]);
         let lit = |x: &usize| (0..60).any(|y| f.pixels_pbgra[(y * 300 + x) * 4 + 3] > 40);
-        (0..300).find(lit).zip((0..300).rfind(lit)).expect("text is drawn")
+        (0..300)
+            .find(lit)
+            .zip((0..300).rfind(lit))
+            .expect("text is drawn")
     }
 
     #[test]
@@ -182,7 +234,11 @@ mod tests {
                 assert!(ink(value, size, right).1 >= 296, "{value} at {size}");
             }
             // A changing minute doesn't move the hour.
-            assert_eq!(ink("20:11", size, centred).0, ink("20:48", size, centred).0, "size {size}");
+            assert_eq!(
+                ink("20:11", size, centred).0,
+                ink("20:48", size, centred).0,
+                "size {size}"
+            );
         }
     }
 

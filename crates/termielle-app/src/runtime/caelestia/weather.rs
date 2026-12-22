@@ -54,7 +54,11 @@ pub(crate) struct Day {
 
 impl Weather {
     pub(crate) fn temperature_text(&self) -> String {
-        format!("{:.0}\u{00B0}{}", self.temperature, if self.fahrenheit { 'F' } else { 'C' })
+        format!(
+            "{:.0}\u{00B0}{}",
+            self.temperature,
+            if self.fahrenheit { 'F' } else { 'C' }
+        )
     }
 
     pub(crate) fn description(&self) -> &'static str {
@@ -70,7 +74,12 @@ struct State {
     running: bool,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { latest: None, fetched: None, ok: false, running: false });
+static STATE: Mutex<State> = Mutex::new(State {
+    latest: None,
+    fetched: None,
+    ok: false,
+    running: false,
+});
 
 /// The last reading, if any.
 pub(crate) fn latest() -> Option<Weather> {
@@ -123,13 +132,18 @@ fn fetch(settings: Option<&Value>) -> Result<Weather, String> {
         },
         None => windows_location()?,
     };
-    let unit = if fahrenheit { "&temperature_unit=fahrenheit&wind_speed_unit=mph" } else { "" };
+    let unit = if fahrenheit {
+        "&temperature_unit=fahrenheit&wind_speed_unit=mph"
+    } else {
+        ""
+    };
     let path = format!(
         "/v1/forecast?latitude={lat:.3}&longitude={lon:.3}\
          &current=temperature_2m,weather_code,apparent_temperature,relative_humidity_2m,wind_speed_10m\
          &daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=7&timezone=auto{unit}"
     );
-    let body: Value = serde_json::from_str(&https_get(HOST_FORECAST, &path)?).map_err(|e| e.to_string())?;
+    let body: Value =
+        serde_json::from_str(&https_get(HOST_FORECAST, &path)?).map_err(|e| e.to_string())?;
     parse_forecast(&body, fahrenheit).ok_or_else(|| "unexpected forecast".to_owned())
 }
 
@@ -156,9 +170,19 @@ fn parse_forecast(body: &Value, fahrenheit: bool) -> Option<Weather> {
 
 /// The daily forecast; days with a missing field are left out.
 fn parse_days(daily: &Value) -> Vec<Day> {
-    let list = |key: &str| daily.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
-    let (dates, codes, highs, lows) =
-        (list("time"), list("weather_code"), list("temperature_2m_max"), list("temperature_2m_min"));
+    let list = |key: &str| {
+        daily
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (dates, codes, highs, lows) = (
+        list("time"),
+        list("weather_code"),
+        list("temperature_2m_max"),
+        list("temperature_2m_min"),
+    );
     dates
         .iter()
         .zip(codes.iter().zip(highs.iter().zip(lows.iter())))
@@ -176,7 +200,11 @@ fn parse_days(daily: &Value) -> Vec<Day> {
 /// Day of the week of a `YYYY-MM-DD` date; 0 = Sunday.
 fn weekday_of(date: &str) -> Option<u8> {
     let mut parts = date.split('-').map(str::parse::<i32>);
-    let (y, m, d) = (parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?);
+    let (y, m, d) = (
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    );
     weekday(y, m, d)
 }
 
@@ -195,18 +223,27 @@ pub(super) fn weekday(mut y: i32, m: i32, d: i32) -> Option<u8> {
 
 fn geocode(place: &str) -> Result<(f64, f64), String> {
     let path = format!("/v1/search?count=1&format=json&name={}", url_encode(place));
-    let body: Value = serde_json::from_str(&https_get(HOST_GEOCODE, &path)?).map_err(|e| e.to_string())?;
-    let hit = body.pointer("/results/0").ok_or_else(|| format!("no place called {place}"))?;
+    let body: Value =
+        serde_json::from_str(&https_get(HOST_GEOCODE, &path)?).map_err(|e| e.to_string())?;
+    let hit = body
+        .pointer("/results/0")
+        .ok_or_else(|| format!("no place called {place}"))?;
     Ok((
-        hit.get("latitude").and_then(Value::as_f64).ok_or("no latitude")?,
-        hit.get("longitude").and_then(Value::as_f64).ok_or("no longitude")?,
+        hit.get("latitude")
+            .and_then(Value::as_f64)
+            .ok_or("no latitude")?,
+        hit.get("longitude")
+            .and_then(Value::as_f64)
+            .ok_or("no longitude")?,
     ))
 }
 
 pub(super) fn url_encode(text: &str) -> String {
     text.bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
             _ => format!("%{b:02X}"),
         })
         .collect()
@@ -214,9 +251,12 @@ pub(super) fn url_encode(text: &str) -> String {
 
 /// Windows' location, which is refused while its privacy switch is off.
 fn windows_location() -> Result<(f64, f64), String> {
-    let _com = crate::apartment::Apartment::new(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED).ok();
+    let _com =
+        crate::apartment::Apartment::new(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED).ok();
     let err = |e: windows::core::Error| format!("Windows location unavailable: {}", e.message());
-    let op = Geolocator::new().and_then(|g| g.GetGeopositionAsync()).map_err(err)?;
+    let op = Geolocator::new()
+        .and_then(|g| g.GetGeopositionAsync())
+        .map_err(err)?;
     // There is no blocking get(); poll for up to 15 s on this worker thread.
     for _ in 0..150 {
         match op.Status().map_err(err)? {
@@ -241,7 +281,11 @@ struct Handle(*mut core::ffi::c_void);
 
 impl Handle {
     fn new(raw: *mut core::ffi::c_void, what: &str) -> Result<Self, String> {
-        if raw.is_null() { Err(format!("{what} failed")) } else { Ok(Self(raw)) }
+        if raw.is_null() {
+            Err(format!("{what} failed"))
+        } else {
+            Ok(Self(raw))
+        }
     }
 }
 
@@ -259,12 +303,23 @@ pub(super) fn https_get(host: &str, path: &str) -> Result<String, String> {
     let path_w = crate::win_util::encode_wide(path);
     unsafe {
         let session = Handle::new(
-            WinHttpOpen(w!("Termielle"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0),
+            WinHttpOpen(
+                w!("Termielle"),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            ),
             "WinHttpOpen",
         )?;
         let _ = WinHttpSetTimeouts(session.0, 5_000, 5_000, 5_000, 10_000);
         let connect = Handle::new(
-            WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), INTERNET_DEFAULT_HTTPS_PORT, 0),
+            WinHttpConnect(
+                session.0,
+                PCWSTR(host_w.as_ptr()),
+                INTERNET_DEFAULT_HTTPS_PORT,
+                0,
+            ),
             "WinHttpConnect",
         )?;
         let request = Handle::new(
@@ -305,8 +360,13 @@ pub(super) fn https_get(host: &str, path: &str) -> Result<String, String> {
             let start = body.len();
             body.resize(start + available as usize, 0);
             let mut read = 0u32;
-            WinHttpReadData(request.0, body[start..].as_mut_ptr().cast(), available, &raw mut read)
-                .map_err(|e| e.message())?;
+            WinHttpReadData(
+                request.0,
+                body[start..].as_mut_ptr().cast(),
+                available,
+                &raw mut read,
+            )
+            .map_err(|e| e.message())?;
             body.truncate(start + read as usize);
         }
         String::from_utf8(body).map_err(|e| e.to_string())
@@ -341,7 +401,9 @@ mod tests {
         assert_eq!(parse_coords("Paris"), None);
         assert_eq!(parse_coords("95,0"), None, "latitude out of range");
         assert_eq!(url_encode("São Paulo"), "S%C3%A3o%20Paulo");
-        let body: Value = serde_json::from_str(r#"{"current":{"temperature_2m":21.4,"weather_code":2}}"#).unwrap();
+        let body: Value =
+            serde_json::from_str(r#"{"current":{"temperature_2m":21.4,"weather_code":2}}"#)
+                .unwrap();
         let w = parse_forecast(&body, false).unwrap();
         assert_eq!(w.temperature_text(), "21\u{00B0}C");
         assert_eq!(w.description(), "Partly cloudy");
@@ -360,7 +422,19 @@ mod tests {
         )
         .unwrap();
         let w = parse_forecast(&body, false).unwrap();
-        assert_eq!((w.feels_like, w.humidity, w.wind), (Some(2.5), Some(88), Some(14.2)));
-        assert_eq!(w.days, vec![Day { weekday: 3, code: 61, high: 7.1, low: 1.0 }], "a day with a missing low is left out");
+        assert_eq!(
+            (w.feels_like, w.humidity, w.wind),
+            (Some(2.5), Some(88), Some(14.2))
+        );
+        assert_eq!(
+            w.days,
+            vec![Day {
+                weekday: 3,
+                code: 61,
+                high: 7.1,
+                low: 1.0
+            }],
+            "a day with a missing low is left out"
+        );
     }
 }

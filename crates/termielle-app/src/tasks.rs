@@ -1,8 +1,8 @@
 //! The playing track (from Windows' media controls), its artwork, and icon
 //! decoding.
 
-pub mod transport;
 mod bitmap;
+pub mod transport;
 pub(crate) use bitmap::{bitmap_dims, decode_icon, dib_bits, frame_from_bitmap};
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,6 +63,9 @@ impl MediaTimeline {
     }
 }
 
+/// The last track (app, title, artist) and its decoded art.
+type CachedThumb = ((String, String, String), Option<ThumbBitmap>);
+
 /// Samples the System Media Transport Controls: `Some` for a playing or
 /// paused session with a non-empty title/artist. Keeping paused metadata lets
 /// the Termielle module remain a real transport control instead of vanishing
@@ -73,15 +76,14 @@ pub fn current_media() -> Option<MediaInfo> {
             .ok()?;
     // Keeps the last track's decoded art, so polling the same track does not
     // decode it again.
-    static LAST_THUMB: std::sync::Mutex<Option<((String, String, String), Option<ThumbBitmap>)>> =
-        std::sync::Mutex::new(None);
+    static LAST_THUMB: std::sync::Mutex<Option<CachedThumb>> = std::sync::Mutex::new(None);
     let mut last_thumb = LAST_THUMB.lock().ok()?;
     try_current_media(None, &mut last_thumb).ok().flatten()
 }
 
 fn try_current_media(
     wic: Option<&windows::Win32::Graphics::Imaging::IWICImagingFactory>,
-    last_thumb: &mut Option<((String, String, String), Option<ThumbBitmap>)>,
+    last_thumb: &mut Option<CachedThumb>,
 ) -> windows::core::Result<Option<MediaInfo>> {
     let Some(info) = current_media_inner(wic, last_thumb)? else {
         *last_thumb = None;
@@ -92,7 +94,7 @@ fn try_current_media(
 
 fn current_media_inner(
     wic: Option<&windows::Win32::Graphics::Imaging::IWICImagingFactory>,
-    last_thumb: &mut Option<((String, String, String), Option<ThumbBitmap>)>,
+    last_thumb: &mut Option<CachedThumb>,
 ) -> windows::core::Result<Option<MediaInfo>> {
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSessionManager as Sessions,
@@ -153,15 +155,22 @@ fn current_media_inner(
         let shuffle = controls
             .as_ref()
             .is_some_and(|c| c.IsShuffleEnabled().unwrap_or(false))
-            .then(|| info.IsShuffleActive().and_then(|r| r.Value()).unwrap_or(false));
-        let repeat = controls.as_ref().is_some_and(|c| c.IsRepeatEnabled().unwrap_or(false)).then(|| {
-            use windows::Media::MediaPlaybackAutoRepeatMode as Mode;
-            match info.AutoRepeatMode().and_then(|r| r.Value()) {
-                Ok(Mode::Track) => RepeatMode::Track,
-                Ok(Mode::List) => RepeatMode::List,
-                _ => RepeatMode::Off,
-            }
-        });
+            .then(|| {
+                info.IsShuffleActive()
+                    .and_then(|r| r.Value())
+                    .unwrap_or(false)
+            });
+        let repeat = controls
+            .as_ref()
+            .is_some_and(|c| c.IsRepeatEnabled().unwrap_or(false))
+            .then(|| {
+                use windows::Media::MediaPlaybackAutoRepeatMode as Mode;
+                match info.AutoRepeatMode().and_then(|r| r.Value()) {
+                    Ok(Mode::Track) => RepeatMode::Track,
+                    Ok(Mode::List) => RepeatMode::List,
+                    _ => RepeatMode::Off,
+                }
+            });
         (shuffle, repeat)
     });
     Ok(Some(MediaInfo {

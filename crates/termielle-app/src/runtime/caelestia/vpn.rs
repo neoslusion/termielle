@@ -4,9 +4,9 @@
 
 use windows::Win32::Foundation::{HANDLE, LPARAM, WPARAM};
 use windows::Win32::NetworkManagement::IpHelper::{
-    CancelMibChangeNotify2, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
-    GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH, MIB_IPINTERFACE_ROW,
-    MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange,
+    CancelMibChangeNotify2, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::AF_UNSPEC;
@@ -24,27 +24,47 @@ const IF_TYPE_TUNNEL: u32 = 131;
 /// tunnels for IPv6 transition are not.
 fn is_vpn(if_type: u32, description: &str) -> bool {
     let d = description.to_ascii_lowercase();
-    if ["teredo", "6to4", "isatap", "ip-https", "loopback"].iter().any(|s| d.contains(s)) {
+    if ["teredo", "6to4", "isatap", "ip-https", "loopback"]
+        .iter()
+        .any(|s| d.contains(s))
+    {
         return false;
     }
     if if_type == IF_TYPE_PPP {
         return true;
     }
-    let named = ["vpn", "wireguard", "openvpn", "tap-windows", "wintun", "tailscale", "zerotier", "anyconnect", "fortinet", "globalprotect", "nordlynx"]
-        .iter()
-        .any(|s| d.contains(s));
+    let named = [
+        "vpn",
+        "wireguard",
+        "openvpn",
+        "tap-windows",
+        "wintun",
+        "tailscale",
+        "zerotier",
+        "anyconnect",
+        "fortinet",
+        "globalprotect",
+        "nordlynx",
+    ]
+    .iter()
+    .any(|s| d.contains(s));
     named || (if_type == IF_TYPE_TUNNEL && !d.is_empty())
 }
 
 /// The name of the first connected VPN adapter, if any.
 pub(super) fn active_vpn() -> Option<String> {
-    let flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let flags = GAA_FLAG_SKIP_UNICAST
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER;
     let mut size = 16 * 1024u32;
     for _ in 0..3 {
         // u64 elements keep the buffer aligned for the adapter records.
         let mut buf = vec![0u64; (size as usize).div_ceil(8)];
         let first = buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-        let err = unsafe { GetAdaptersAddresses(u32::from(AF_UNSPEC.0), flags, None, Some(first), &mut size) };
+        let err = unsafe {
+            GetAdaptersAddresses(u32::from(AF_UNSPEC.0), flags, None, Some(first), &mut size)
+        };
         if err == 111 {
             // ERROR_BUFFER_OVERFLOW: `size` now holds what is needed.
             continue;
@@ -72,12 +92,29 @@ pub(super) struct NetWatcher(HANDLE);
 
 impl NetWatcher {
     pub(super) fn start(thread_id: u32) -> Option<Self> {
-        unsafe extern "system" fn changed(context: *const core::ffi::c_void, _: *const MIB_IPINTERFACE_ROW, _: MIB_NOTIFICATION_TYPE) {
-            let _ = unsafe { PostThreadMessageW(context as usize as u32, MSG_NET_CHANGED, WPARAM(0), LPARAM(0)) };
+        unsafe extern "system" fn changed(
+            context: *const core::ffi::c_void,
+            _: *const MIB_IPINTERFACE_ROW,
+            _: MIB_NOTIFICATION_TYPE,
+        ) {
+            let _ = unsafe {
+                PostThreadMessageW(
+                    context as usize as u32,
+                    MSG_NET_CHANGED,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
         }
         let mut handle = HANDLE::default();
         let err = unsafe {
-            NotifyIpInterfaceChange(AF_UNSPEC, Some(changed), Some(thread_id as usize as *const _), false, &mut handle)
+            NotifyIpInterfaceChange(
+                AF_UNSPEC,
+                Some(changed),
+                Some(thread_id as usize as *const _),
+                false,
+                &mut handle,
+            )
         };
         (err.0 == 0).then_some(Self(handle))
     }

@@ -38,7 +38,6 @@ impl VisualState {
             Self::Idle => 1,
         }
     }
-
 }
 
 /// Result of feeding one event into [`SessionReducer::apply`].

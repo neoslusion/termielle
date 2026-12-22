@@ -397,7 +397,9 @@ impl WindowManager {
             RuleAction::Ignore => unreachable!(),
         }
         self.window_workspace.insert(window, target_ws);
-        if disposition.action == RuleAction::Float && FloatEffects::for_window(desc, &self.settings.rules).pin {
+        if disposition.action == RuleAction::Float
+            && FloatEffects::for_window(desc, &self.settings.rules).pin
+        {
             self.pinned.insert(window);
         }
         true
@@ -509,7 +511,11 @@ impl WindowManager {
     /// still has windows on. As in Hyprland, such a workspace stays there.
     fn belongs_elsewhere(&self, ws: u8) -> Option<MonitorId> {
         let focused = self.focused_monitor;
-        if let Some((&mon, _)) = self.monitor_active_ws.iter().find(|&(&mon, &shown)| mon != focused && shown == ws) {
+        if let Some((&mon, _)) = self
+            .monitor_active_ws
+            .iter()
+            .find(|&(&mon, &shown)| mon != focused && shown == ws)
+        {
             return Some(mon);
         }
         self.workspace_monitor.get(&ws).copied().filter(|&mon| {
@@ -1037,7 +1043,11 @@ impl WindowManager {
 
     /// Centres the focused floating window on its workspace, keeping its size
     /// (`current`, else its remembered floating rect). Returns the new rect.
-    pub fn center_floating(&mut self, window: Option<WindowId>, current: Option<Rect>) -> Option<(WindowId, Rect)> {
+    pub fn center_floating(
+        &mut self,
+        window: Option<WindowId>,
+        current: Option<Rect>,
+    ) -> Option<(WindowId, Rect)> {
         let win = window.or_else(|| self.focused_window())?;
         let &ws_id = self.window_workspace.get(&win)?;
         if !self.is_floating(win) {
@@ -1684,17 +1694,32 @@ mod tests {
         assert!(plan.visible.contains(&float));
         assert!(plan.cloaked.contains(&w1));
         let _ = wm.set_focused(float);
-        assert_eq!(wm.snapshot().active_workspace, 2, "focusing it keeps workspace 2");
+        assert_eq!(
+            wm.snapshot().active_workspace,
+            2,
+            "focusing it keeps workspace 2"
+        );
 
-        let (_, rect) = wm.center_floating(Some(float), Some(Rect::new(0, 0, 400, 300))).unwrap();
+        let (_, rect) = wm
+            .center_floating(Some(float), Some(Rect::new(0, 0, 400, 300)))
+            .unwrap();
         assert_eq!((rect.width(), rect.height()), (400, 300));
         let area = wm.monitor_work_area(wm.focused_monitor);
         assert_eq!(rect.left - area.left, area.right - rect.right);
-        assert!(wm.center_floating(Some(w1), None).is_none(), "tiled windows stay put");
+        assert!(
+            wm.center_floating(Some(w1), None).is_none(),
+            "tiled windows stay put"
+        );
 
-        assert!(wm.toggle_pin(None), "unpins the focused window on workspace 2");
+        assert!(
+            wm.toggle_pin(None),
+            "unpins the focused window on workspace 2"
+        );
         assert!(wm.switch_workspace(1));
-        assert!(wm.compute_plan().cloaked.contains(&float), "unpinned, it stays on workspace 2");
+        assert!(
+            wm.compute_plan().cloaked.contains(&float),
+            "unpinned, it stays on workspace 2"
+        );
     }
 
     #[test]
@@ -1702,11 +1727,16 @@ mod tests {
         let mut wm = test_wm();
         let mut settings = wm.settings().clone();
         let pip = |f: fn(&mut WindowRule)| {
-            let mut r = WindowRule { title_contains: Some("Picture in picture".into()), ..Default::default() };
+            let mut r = WindowRule {
+                title_contains: Some("Picture in picture".into()),
+                ..Default::default()
+            };
             f(&mut r);
             r
         };
-        settings.rules.push(pip(|r| r.size = Some((rules::RuleLen::Px(400), rules::RuleLen::Px(300)))));
+        settings.rules.push(pip(|r| {
+            r.size = Some((rules::RuleLen::Px(400), rules::RuleLen::Px(300)))
+        }));
         settings.rules.push(pip(|r| r.pin = true));
         wm.update_settings(settings);
         let mut desc = tileable("firefox.exe");
@@ -1715,11 +1745,19 @@ mod tests {
         wm.manage_window(pip_win, &desc);
         wm.manage_window(other, &tileable("code.exe"));
         assert!(wm.is_floating(pip_win), "PiP floats by default");
-        let rect = wm.rule_float_rect(pip_win, Rect::new(0, 0, 10, 10)).unwrap();
+        let rect = wm
+            .rule_float_rect(pip_win, Rect::new(0, 0, 10, 10))
+            .unwrap();
         assert_eq!((rect.width(), rect.height()), (400, 300));
-        assert!(wm.rule_float_rect(other, Rect::new(0, 0, 10, 10)).is_none(), "tiled windows keep their place");
+        assert!(
+            wm.rule_float_rect(other, Rect::new(0, 0, 10, 10)).is_none(),
+            "tiled windows keep their place"
+        );
         assert!(wm.switch_workspace(3));
-        assert!(wm.compute_plan().visible.contains(&pip_win), "pinned by its rule");
+        assert!(
+            wm.compute_plan().visible.contains(&pip_win),
+            "pinned by its rule"
+        );
     }
 
     #[test]
@@ -1749,7 +1787,10 @@ mod tests {
 
         assert!(wm.move_to_workspace_relative(0, false));
         assert!(wm.compute_plan().visible.contains(&pad));
-        assert!(!wm.move_to_workspace_relative(0, false), "a regular window has nowhere to go");
+        assert!(
+            !wm.move_to_workspace_relative(0, false),
+            "a regular window has nowhere to go"
+        );
     }
 
     #[test]
@@ -1843,7 +1884,10 @@ mod tests {
     }
 
     fn two_monitors() -> WindowManager {
-        let settings = TilingSettings { enabled: true, ..Default::default() };
+        let settings = TilingSettings {
+            enabled: true,
+            ..Default::default()
+        };
         let mon = |id, left, primary| MonitorWorkArea {
             id: MonitorId(id),
             work_area: Rect::new(left, 0, left + 1920, 1080),
@@ -1854,7 +1898,10 @@ mod tests {
 
     fn placed_on_right(wm: &mut WindowManager, win: WindowId) -> bool {
         let plan = wm.compute_plan();
-        plan.placements.iter().find(|p| p.window == win).is_some_and(|p| p.rect.left >= 1920)
+        plan.placements
+            .iter()
+            .find(|p| p.window == win)
+            .is_some_and(|p| p.rect.left >= 1920)
     }
 
     #[test]
@@ -1866,8 +1913,15 @@ mod tests {
 
         assert!(wm.move_window_to_monitor(Direction::Right));
         assert!(placed_on_right(&mut wm, w1));
-        assert_eq!(wm.active_workspace(), 2, "focus follows to the right monitor's workspace");
-        assert!(!wm.move_window_to_monitor(Direction::Right), "no monitor further right");
+        assert_eq!(
+            wm.active_workspace(),
+            2,
+            "focus follows to the right monitor's workspace"
+        );
+        assert!(
+            !wm.move_window_to_monitor(Direction::Right),
+            "no monitor further right"
+        );
     }
 
     #[test]
@@ -1877,11 +1931,20 @@ mod tests {
         wm.manage_window(w1, &tileable("a.exe"));
 
         assert!(wm.move_workspace_to_monitor(Direction::Right));
-        assert!(placed_on_right(&mut wm, w1), "workspace 1 and its window are on the right now");
-        let shown: Vec<(bool, u8)> =
-            wm.monitors_snapshot().iter().map(|m| (m.primary, m.active_workspace)).collect();
+        assert!(
+            placed_on_right(&mut wm, w1),
+            "workspace 1 and its window are on the right now"
+        );
+        let shown: Vec<(bool, u8)> = wm
+            .monitors_snapshot()
+            .iter()
+            .map(|m| (m.primary, m.active_workspace))
+            .collect();
         assert!(shown.contains(&(false, 1)));
-        assert!(shown.contains(&(true, 3)), "left shows the first workspace not shown anywhere: {shown:?}");
+        assert!(
+            shown.contains(&(true, 3)),
+            "left shows the first workspace not shown anywhere: {shown:?}"
+        );
         assert_eq!(wm.active_workspace(), 1);
     }
 
@@ -1895,14 +1958,33 @@ mod tests {
         wm.manage_window(w2, &tileable("b.exe"));
         let _ = wm.compute_plan();
 
-        assert!(wm.drop_window_at(w1, 2500, 500), "dropped on the right monitor");
+        assert!(
+            wm.drop_window_at(w1, 2500, 500),
+            "dropped on the right monitor"
+        );
         assert!(placed_on_right(&mut wm, w1));
-        assert!(placed_on_right(&mut wm, w2), "the window it was dropped on stays");
-        assert!(!placed_on_right(&mut wm, w3), "the other left window stays left");
-        assert_eq!(wm.focused_window(), Some(w1), "focus follows the dragged window");
+        assert!(
+            placed_on_right(&mut wm, w2),
+            "the window it was dropped on stays"
+        );
+        assert!(
+            !placed_on_right(&mut wm, w3),
+            "the other left window stays left"
+        );
+        assert_eq!(
+            wm.focused_window(),
+            Some(w1),
+            "focus follows the dragged window"
+        );
 
         // On its own monitor, a drop onto empty space changes nothing.
-        let own = wm.compute_plan().placements.iter().find(|p| p.window == w1).unwrap().rect;
+        let own = wm
+            .compute_plan()
+            .placements
+            .iter()
+            .find(|p| p.window == w1)
+            .unwrap()
+            .rect;
         let (cx, cy) = own.center();
         assert!(!wm.drop_window_at(w1, cx as i32, cy as i32));
         assert!(placed_on_right(&mut wm, w1));
@@ -1917,16 +1999,29 @@ mod tests {
         wm.focus_monitor_id(MonitorId(2));
 
         assert!(wm.switch_workspace(1));
-        let shown: Vec<(bool, u8)> =
-            wm.monitors_snapshot().iter().map(|m| (m.primary, m.active_workspace)).collect();
-        assert!(shown.contains(&(true, 1)), "back on the left monitor: {shown:?}");
-        assert!(shown.contains(&(false, 2)), "the right monitor keeps its workspace: {shown:?}");
+        let shown: Vec<(bool, u8)> = wm
+            .monitors_snapshot()
+            .iter()
+            .map(|m| (m.primary, m.active_workspace))
+            .collect();
+        assert!(
+            shown.contains(&(true, 1)),
+            "back on the left monitor: {shown:?}"
+        );
+        assert!(
+            shown.contains(&(false, 2)),
+            "the right monitor keeps its workspace: {shown:?}"
+        );
         assert!(!placed_on_right(&mut wm, w1));
 
         // An empty workspace opens where you are.
         wm.focus_monitor_id(MonitorId(2));
         assert!(wm.switch_workspace(7));
-        assert!(wm.monitors_snapshot().iter().any(|m| !m.primary && m.active_workspace == 7));
+        assert!(
+            wm.monitors_snapshot()
+                .iter()
+                .any(|m| !m.primary && m.active_workspace == 7)
+        );
     }
 
     #[test]
@@ -1936,8 +2031,16 @@ mod tests {
         wm.focus_monitor_id(MonitorId(2));
         assert_eq!(wm.active_workspace(), 2);
         assert!(wm.switch_workspace_relative(-1));
-        assert_ne!(wm.active_workspace(), 1, "workspace 1 is the left monitor's");
-        assert!(wm.monitors_snapshot().iter().any(|m| m.primary && m.active_workspace == 1));
+        assert_ne!(
+            wm.active_workspace(),
+            1,
+            "workspace 1 is the left monitor's"
+        );
+        assert!(
+            wm.monitors_snapshot()
+                .iter()
+                .any(|m| m.primary && m.active_workspace == 1)
+        );
     }
 
     #[test]
@@ -1960,9 +2063,15 @@ mod tests {
         assert!(!wm.focus_monitor_id(MonitorId(2)), "already focused");
         assert!(!wm.focus_monitor_id(MonitorId(9)), "unknown monitor");
         wm.switch_workspace(5);
-        let shown: Vec<(bool, u8)> =
-            wm.monitors_snapshot().iter().map(|m| (m.primary, m.active_workspace)).collect();
-        assert!(shown.contains(&(false, 5)) && shown.contains(&(true, 1)), "{shown:?}");
+        let shown: Vec<(bool, u8)> = wm
+            .monitors_snapshot()
+            .iter()
+            .map(|m| (m.primary, m.active_workspace))
+            .collect();
+        assert!(
+            shown.contains(&(false, 5)) && shown.contains(&(true, 1)),
+            "{shown:?}"
+        );
     }
 
     #[test]

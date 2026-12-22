@@ -17,15 +17,14 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IDC_HAND, LoadCursorW,
-    MA_NOACTIVATE, PostThreadMessageW, SetCursor,
-    WM_APP, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
+    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostThreadMessageW, SetCursor, WM_APP,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
 };
 use windows::core::{PCWSTR, w};
 
 use super::drawer::Drawer;
-use super::ui;
 use super::services::SystemStats;
+use super::ui;
 use super::wifi::WifiNetwork;
 
 const POPOUT_CLASS: PCWSTR = w!("TermielleCaelestiaPopout");
@@ -83,7 +82,10 @@ fn push_event(ev: PopoutEvent) {
 
 fn point(lparam: LPARAM) -> (i32, i32) {
     let v = lparam.0 as usize;
-    (i32::from(v as u16 as i16), i32::from((v >> 16) as u16 as i16))
+    (
+        i32::from(v as u16 as i16),
+        i32::from((v >> 16) as u16 as i16),
+    )
 }
 
 unsafe extern "system" fn popout_wndproc(
@@ -311,7 +313,10 @@ impl Popout {
                             Some(n) if n.profile.is_some() => {
                                 std::thread::spawn(move || {
                                     if let Err(err) = super::wifi::connect(&n) {
-                                        super::push_notification("Wi-Fi", format!("{}: {err}", n.ssid));
+                                        super::push_notification(
+                                            "Wi-Fi",
+                                            format!("{}: {err}", n.ssid),
+                                        );
                                     }
                                 });
                                 // Read back once Windows has had time to join.
@@ -373,7 +378,10 @@ impl Popout {
                     None => vec![("Internet", "Checking\u{2026}".to_owned())],
                     Some(n) => vec![
                         ("Internet", n.state.network.label().to_owned()),
-                        ("Network", n.name.clone().unwrap_or_else(|| "\u{2014}".to_owned())),
+                        (
+                            "Network",
+                            n.name.clone().unwrap_or_else(|| "\u{2014}".to_owned()),
+                        ),
                         ("Bluetooth", n.state.bluetooth.label().to_owned()),
                     ],
                 };
@@ -408,7 +416,11 @@ impl Popout {
                     buttons: vec![
                         (
                             Action::ToggleBluetooth,
-                            if bt_on { "Bluetooth off" } else { "Bluetooth on" },
+                            if bt_on {
+                                "Bluetooth off"
+                            } else {
+                                "Bluetooth on"
+                            },
                         ),
                         (Action::Settings(PopoutKind::Network), "Settings"),
                     ],
@@ -419,7 +431,11 @@ impl Popout {
                 let mut meter = None;
                 if let Some(pct) = system.battery {
                     rows.push(("Charge", format!("{pct}%")));
-                    let status = if system.charging { "Charging" } else { "On battery" };
+                    let status = if system.charging {
+                        "Charging"
+                    } else {
+                        "On battery"
+                    };
                     rows.push(("Status", status.to_owned()));
                     if let Some(left) = battery_time_left().filter(|_| !system.charging) {
                         rows.push(("Time left", left));
@@ -436,7 +452,11 @@ impl Popout {
                     ),
                 ));
                 Card {
-                    title: if system.battery.is_some() { "Battery" } else { "Power" },
+                    title: if system.battery.is_some() {
+                        "Battery"
+                    } else {
+                        "Power"
+                    },
                     rows,
                     meter,
                     list: Vec::new(),
@@ -474,16 +494,46 @@ impl Popout {
 
         let inner_w = W_DP - 2 * PAD as u32;
         let mut y = PAD;
-        ui::text(&mut self.win.frame, card.title, (PAD, y, inner_w, 22), ui::TITLE, true, scheme.primary);
+        ui::text(
+            &mut self.win.frame,
+            card.title,
+            (PAD, y, inner_w, 22),
+            ui::TITLE,
+            true,
+            scheme.primary,
+        );
         y += 22 + 6;
         for (label, value) in &card.rows {
-            ui::text(&mut self.win.frame, label, (PAD, y, 80, ROW_H as u32), ui::CAPTION, false, scheme.secondary);
-            ui::text(&mut self.win.frame, value, (PAD + 80, y, inner_w - 80, ROW_H as u32), ui::CAPTION, false, scheme.primary);
+            ui::text(
+                &mut self.win.frame,
+                label,
+                (PAD, y, 80, ROW_H as u32),
+                ui::CAPTION,
+                false,
+                scheme.secondary,
+            );
+            ui::text(
+                &mut self.win.frame,
+                value,
+                (PAD + 80, y, inner_w - 80, ROW_H as u32),
+                ui::CAPTION,
+                false,
+                scheme.primary,
+            );
             y += ROW_H;
         }
         if let Some(pct) = card.meter {
             y += 8;
-            draw_progress_bar(&mut self.win.frame, PAD, y, inner_w, 6, pct, scheme.raised, scheme.accent);
+            draw_progress_bar(
+                &mut self.win.frame,
+                PAD,
+                y,
+                inner_w,
+                6,
+                pct,
+                scheme.raised,
+                scheme.accent,
+            );
             y += 6;
         }
         if !card.list.is_empty() {
@@ -491,11 +541,35 @@ impl Popout {
             for (label, detail, active, action) in &card.list {
                 let hovered = self.hovered == Some(*action);
                 if hovered || *active {
-                    let fill = if hovered { scheme.raised } else { scheme.selection };
-                    draw_rounded_rect(&mut self.win.frame, PAD - 6, y, inner_w + 12, LIST_ROW_H as u32, 10, fill, fill);
+                    let fill = if hovered {
+                        scheme.raised
+                    } else {
+                        scheme.selection
+                    };
+                    draw_rounded_rect(
+                        &mut self.win.frame,
+                        PAD - 6,
+                        y,
+                        inner_w + 12,
+                        LIST_ROW_H as u32,
+                        10,
+                        fill,
+                        fill,
+                    );
                 }
-                let ink = if *active { scheme.accent } else { scheme.primary };
-                ui::text(&mut self.win.frame, label, (PAD, y, inner_w - 84, LIST_ROW_H as u32), ui::CAPTION, *active, ink);
+                let ink = if *active {
+                    scheme.accent
+                } else {
+                    scheme.primary
+                };
+                ui::text(
+                    &mut self.win.frame,
+                    label,
+                    (PAD, y, inner_w - 84, LIST_ROW_H as u32),
+                    ui::CAPTION,
+                    *active,
+                    ink,
+                );
                 ui::right(
                     &mut self.win.frame,
                     detail,
@@ -504,7 +578,13 @@ impl Popout {
                     false,
                     scheme.secondary,
                 );
-                self.hits.push(Hit { action: *action, x: PAD - 6, y, w: inner_w as i32 + 12, h: LIST_ROW_H });
+                self.hits.push(Hit {
+                    action: *action,
+                    x: PAD - 6,
+                    y,
+                    w: inner_w as i32 + 12,
+                    h: LIST_ROW_H,
+                });
                 y += LIST_ROW_H;
             }
         }
@@ -515,14 +595,29 @@ impl Popout {
         for (i, (action, label)) in card.buttons.iter().enumerate() {
             let x = PAD + i as i32 * (bw + gap);
             let hovered = self.hovered == Some(*action);
-            ui::button(&mut self.win.frame, label, (x, y, bw as u32, BUTTON_H), false, hovered, scheme);
-            self.hits.push(Hit { action: *action, x, y, w: bw, h: BUTTON_H as i32 });
+            ui::button(
+                &mut self.win.frame,
+                label,
+                (x, y, bw as u32, BUTTON_H),
+                false,
+                hovered,
+                scheme,
+            );
+            self.hits.push(Hit {
+                action: *action,
+                x,
+                y,
+                w: bw,
+                h: BUTTON_H as i32,
+            });
         }
 
         let h_px = self.win.frame.height as i32;
         let origin_x = monitor.left + ((left_inset_dp + 6) as f32 * scale).round() as i32;
-        let origin_y = (self.anchor_y - h_px / 2)
-            .clamp(monitor.top + 8, (monitor.bottom - h_px - 8).max(monitor.top + 8));
+        let origin_y = (self.anchor_y - h_px / 2).clamp(
+            monitor.top + 8,
+            (monitor.bottom - h_px - 8).max(monitor.top + 8),
+        );
         self.win.present((origin_x, origin_y));
     }
 }

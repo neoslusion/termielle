@@ -139,7 +139,9 @@ fn list_radios() -> Option<Vec<Radio>> {
     let operation = Radio::GetRadiosAsync().ok()?;
     for _ in 0..40 {
         match operation.Status().ok()? {
-            AsyncStatus::Completed => return operation.GetResults().ok().map(|r| r.into_iter().collect()),
+            AsyncStatus::Completed => {
+                return operation.GetResults().ok().map(|r| r.into_iter().collect());
+            }
             AsyncStatus::Canceled | AsyncStatus::Error => return None,
             _ => std::thread::sleep(Duration::from_millis(25)),
         }
@@ -151,7 +153,9 @@ fn list_radios() -> Option<Vec<Radio>> {
 /// it off the UI thread.
 pub fn radio_on(kind: RadioKind) -> Option<bool> {
     let _apartment = crate::apartment::Apartment::new(RO_INIT_SINGLETHREADED).ok()?;
-    let radio = list_radios()?.into_iter().find(|radio| radio.Kind().ok() == Some(kind))?;
+    let radio = list_radios()?
+        .into_iter()
+        .find(|radio| radio.Kind().ok() == Some(kind))?;
     Some(radio.State().ok()? == RadioState::On)
 }
 
@@ -188,5 +192,3 @@ pub fn toggle_radio(kind: RadioKind) -> Result<(), String> {
     }
     Err("radio toggle timed out".into())
 }
-
-

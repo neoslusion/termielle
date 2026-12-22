@@ -10,9 +10,15 @@ pub(crate) fn explorer_taskbar() -> Option<HWND> {
     let me = std::process::id();
     let mut after: Option<HWND> = None;
     loop {
-        let hwnd =
-            unsafe { FindWindowExW(None, after, windows::core::w!("Shell_TrayWnd"), windows::core::PCWSTR::null()) }
-                .ok()?;
+        let hwnd = unsafe {
+            FindWindowExW(
+                None,
+                after,
+                windows::core::w!("Shell_TrayWnd"),
+                windows::core::PCWSTR::null(),
+            )
+        }
+        .ok()?;
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         if pid != me {

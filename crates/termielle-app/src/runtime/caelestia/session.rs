@@ -12,8 +12,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IDC_HAND, LoadCursorW,
-    MA_NOACTIVATE, PostThreadMessageW, SetCursor, WM_APP,
+    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostThreadMessageW, SetCursor, WM_APP,
     WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
 };
 use windows::core::{PCWSTR, w};

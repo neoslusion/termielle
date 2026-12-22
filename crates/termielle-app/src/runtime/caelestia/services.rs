@@ -224,15 +224,30 @@ impl Services {
         update(&mut self.monitor, monitor, Changes::SCREEN, &mut changes);
         update(&mut self.scale, scale, Changes::SCREEN, &mut changes);
         let fullscreen = foreground_fullscreen(self.monitor);
-        update(&mut self.fullscreen, fullscreen, Changes::FULLSCREEN, &mut changes);
+        update(
+            &mut self.fullscreen,
+            fullscreen,
+            Changes::FULLSCREEN,
+            &mut changes,
+        );
         let others = other_monitors();
-        update(&mut self.others, others, Changes::SCREEN | Changes::FULLSCREEN, &mut changes);
+        update(
+            &mut self.others,
+            others,
+            Changes::SCREEN | Changes::FULLSCREEN,
+            &mut changes,
+        );
         let scheme = crate::theme::wallpaper::current_scheme(false);
         update(&mut self.scheme, scheme, Changes::SCHEME, &mut changes);
         let snap = wm::latest_snapshot();
         update(&mut self.wm, snap, Changes::WM, &mut changes);
         update(&mut self.clock, Clock::now(), Changes::CLOCK, &mut changes);
-        update(&mut self.system, SystemStats::read(), Changes::SYSTEM, &mut changes);
+        update(
+            &mut self.system,
+            SystemStats::read(),
+            Changes::SYSTEM,
+            &mut changes,
+        );
         let active = ActiveWindow::read(&self.active);
         update(&mut self.active, active, Changes::FOCUS, &mut changes);
         let rev = super::notifications::history_rev();
@@ -243,7 +258,12 @@ impl Services {
     /// Moves the panels' monitor to the one under the pointer.
     pub(super) fn follow_pointer(&mut self) -> Changes {
         let mut changes = Changes::NONE;
-        update(&mut self.panel, pointer_monitor_geometry(), Changes::SCREEN, &mut changes);
+        update(
+            &mut self.panel,
+            pointer_monitor_geometry(),
+            Changes::SCREEN,
+            &mut changes,
+        );
         changes
     }
 
@@ -281,7 +301,12 @@ fn other_monitors() -> Vec<OtherMonitor> {
         .filter(|d| !d.primary)
         .map(|d| {
             let (left, top, right, bottom) = d.bounds;
-            let rect = RECT { left, top, right, bottom };
+            let rect = RECT {
+                left,
+                top,
+                right,
+                bottom,
+            };
             OtherMonitor {
                 id: MonitorId(d.handle.0 as isize),
                 rect,

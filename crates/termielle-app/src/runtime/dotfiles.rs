@@ -7,8 +7,8 @@ use crate::theme::wallpaper::CaelestiaScheme;
 use termielle_core::{AppConfig, DotfilesConfig};
 use termielle_wm::dotfiles::{
     DotfileImport, HyprExport, ImportOptions, export_caelestia_shell_json, export_hyprland_conf,
-    merge_imports, parse_caelestia_scheme_str, parse_caelestia_shell_str, parse_caelestia_tokens_str, parse_hyprland_file,
-    parse_hyprland_lua_dir,
+    merge_imports, parse_caelestia_scheme_str, parse_caelestia_shell_str,
+    parse_caelestia_tokens_str, parse_hyprland_file, parse_hyprland_lua_dir,
 };
 
 /// Result of importing/syncing dotfiles from disk.

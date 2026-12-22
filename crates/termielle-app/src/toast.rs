@@ -217,7 +217,12 @@ fn now_ticks() -> i64 {
 }
 
 fn created_ticks(listener: &UserNotificationListener, id: u32) -> Option<i64> {
-    listener.GetNotification(id).ok()?.CreationTime().ok().map(|t| t.UniversalTime)
+    listener
+        .GetNotification(id)
+        .ok()?
+        .CreationTime()
+        .ok()
+        .map(|t| t.UniversalTime)
 }
 
 /// Reads one toast's app name plus title/body text. Anything unreadable

@@ -201,7 +201,9 @@ impl Default for WmConfig {
             show_over_fullscreen: false,
             desktop_clock: termielle_wm::dotfiles::DesktopClock::default(),
             visualiser: termielle_wm::dotfiles::Visualiser::default(),
-            status_icons: ["lockStatus", "audio", "network", "battery"].map(str::to_owned).to_vec(),
+            status_icons: ["lockStatus", "audio", "network", "battery"]
+                .map(str::to_owned)
+                .to_vec(),
             hover_panels: termielle_wm::dotfiles::HoverPanels::default(),
             bar_scroll: termielle_wm::dotfiles::BarScroll::default(),
             status_toasts: termielle_wm::dotfiles::StatusToasts::default(),

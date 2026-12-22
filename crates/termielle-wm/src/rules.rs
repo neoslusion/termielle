@@ -33,13 +33,29 @@ impl RuleLen {
     /// Reads `60%`, `800` or `(monitor_w*0.6)`.
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.trim();
-        let s = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')).unwrap_or(s).trim();
-        if let Some(f) = s.strip_prefix("monitor_w*").or_else(|| s.strip_prefix("monitor_h*")) {
-            let f = f.trim().parse::<f32>().ok().filter(|f| (0.0..=1.0).contains(f))?;
+        let s = s
+            .strip_prefix('(')
+            .and_then(|r| r.strip_suffix(')'))
+            .unwrap_or(s)
+            .trim();
+        if let Some(f) = s
+            .strip_prefix("monitor_w*")
+            .or_else(|| s.strip_prefix("monitor_h*"))
+        {
+            let f = f
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|f| (0.0..=1.0).contains(f))?;
             return Some(Self::Percent((f * 100.0).round() as u16));
         }
         match s.strip_suffix('%') {
-            Some(p) => p.trim().parse::<f32>().ok().filter(|v| (0.0..=100.0).contains(v)).map(|v| Self::Percent(v.round() as u16)),
+            Some(p) => p
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| (0.0..=100.0).contains(v))
+                .map(|v| Self::Percent(v.round() as u16)),
             None => s.parse::<i32>().ok().filter(|v| *v >= 0).map(Self::Px),
         }
     }
@@ -105,16 +121,31 @@ impl FloatEffects {
 
     /// The window's rect in `area`, if a rule sets its size or place.
     /// `current` is its own rect, for whatever the rules leave unset.
-    pub fn place(&self, area: crate::geometry::Rect, current: crate::geometry::Rect) -> Option<crate::geometry::Rect> {
+    pub fn place(
+        &self,
+        area: crate::geometry::Rect,
+        current: crate::geometry::Rect,
+    ) -> Option<crate::geometry::Rect> {
         if self.size.is_none() && self.position.is_none() && !self.center {
             return None;
         }
-        let (w, h) = self.size.map_or((current.width(), current.height()), |(w, h)| {
-            (w.resolve(area.width()).max(100), h.resolve(area.height()).max(80))
-        });
+        let (w, h) = self
+            .size
+            .map_or((current.width(), current.height()), |(w, h)| {
+                (
+                    w.resolve(area.width()).max(100),
+                    h.resolve(area.height()).max(80),
+                )
+            });
         let (left, top) = match self.position {
-            Some((x, y)) if !self.center => (area.left + x.resolve(area.width()), area.top + y.resolve(area.height())),
-            _ => (area.left + (area.width() - w) / 2, area.top + (area.height() - h) / 2),
+            Some((x, y)) if !self.center => (
+                area.left + x.resolve(area.width()),
+                area.top + y.resolve(area.height()),
+            ),
+            _ => (
+                area.left + (area.width() - w) / 2,
+                area.top + (area.height() - h) / 2,
+            ),
         };
         Some(crate::geometry::Rect::new(left, top, left + w, top + h))
     }
@@ -144,7 +175,10 @@ impl WindowRule {
         if let Some(title_pat) = &self.title_contains {
             let hit = match regex_of(title_pat, false) {
                 Some(re) => re.is_match(&desc.title),
-                None => desc.title.to_ascii_lowercase().contains(&title_pat.to_ascii_lowercase()),
+                None => desc
+                    .title
+                    .to_ascii_lowercase()
+                    .contains(&title_pat.to_ascii_lowercase()),
             };
             if !hit {
                 return false;
@@ -285,7 +319,11 @@ fn regex_of(pat: &str, full: bool) -> Option<regex_lite::Regex> {
     if !pat.contains(['|', '(', ')', '[', ']', '\\', '*', '+', '?', '^', '$']) {
         return None;
     }
-    let source = if full { format!("(?i)^(?:{pat})$") } else { format!("(?i){pat}") };
+    let source = if full {
+        format!("(?i)^(?:{pat})$")
+    } else {
+        format!("(?i){pat}")
+    };
     regex_lite::Regex::new(&source).ok()
 }
 
@@ -306,9 +344,15 @@ mod tests {
 
     #[test]
     fn float_effects_size_center_and_move_resolve_in_the_work_area() {
-        let desc = WindowDescriptor { process_name: "pavucontrol.exe".into(), ..Default::default() };
+        let desc = WindowDescriptor {
+            process_name: "pavucontrol.exe".into(),
+            ..Default::default()
+        };
         let rule = |f: fn(&mut WindowRule)| {
-            let mut r = WindowRule { process: Some("pavucontrol".into()), ..Default::default() };
+            let mut r = WindowRule {
+                process: Some("pavucontrol".into()),
+                ..Default::default()
+            };
             f(&mut r);
             r
         };
@@ -320,11 +364,23 @@ mod tests {
         let fx = FloatEffects::for_window(&desc, &rules);
         assert!(fx.pin);
         let area = Rect::new(100, 0, 1100, 800);
-        assert_eq!(fx.place(area, Rect::new(0, 0, 300, 200)), Some(Rect::new(300, 200, 900, 600)));
+        assert_eq!(
+            fx.place(area, Rect::new(0, 0, 300, 200)),
+            Some(Rect::new(300, 200, 900, 600))
+        );
 
-        let moved = FloatEffects { position: Some((RuleLen::Px(10), RuleLen::Percent(50))), ..Default::default() };
-        assert_eq!(moved.place(area, Rect::new(0, 0, 300, 200)), Some(Rect::new(110, 400, 410, 600)));
-        assert_eq!(FloatEffects::default().place(area, Rect::new(0, 0, 300, 200)), None);
+        let moved = FloatEffects {
+            position: Some((RuleLen::Px(10), RuleLen::Percent(50))),
+            ..Default::default()
+        };
+        assert_eq!(
+            moved.place(area, Rect::new(0, 0, 300, 200)),
+            Some(Rect::new(110, 400, 410, 600))
+        );
+        assert_eq!(
+            FloatEffects::default().place(area, Rect::new(0, 0, 300, 200)),
+            None
+        );
         assert_eq!(RuleLen::parse("70%"), Some(RuleLen::Percent(70)));
         assert_eq!(RuleLen::parse("100%-w-2%"), None);
     }
@@ -336,15 +392,36 @@ mod tests {
             title: title.into(),
             ..Default::default()
         };
-        let by_process = |p: &str| WindowRule { process: Some(p.into()), ..Default::default() };
-        let by_title = |t: &str| WindowRule { title_contains: Some(t.into()), ..Default::default() };
+        let by_process = |p: &str| WindowRule {
+            process: Some(p.into()),
+            ..Default::default()
+        };
+        let by_title = |t: &str| WindowRule {
+            title_contains: Some(t.into()),
+            ..Default::default()
+        };
         let steam = by_process("(steam_app_(default|[0-9]+))|gamescope");
         assert!(steam.matches(&desc("steam_app_570.exe", "")));
         assert!(steam.matches(&desc("Gamescope.exe", "")));
-        assert!(!steam.matches(&desc("steam.exe", "")), "names match in full");
-        assert!(by_title("Picture(-| )in(-| )[Pp]icture").matches(&desc("firefox.exe", "Firefox - Picture-in-Picture")));
-        assert!(by_process("code").matches(&desc("Code.exe", "")), "plain names keep matching");
-        assert!(by_title("notes").matches(&desc("x.exe", "My Notes")), "plain titles match anywhere");
-        assert!(by_process("bad(regex").matches(&desc("bad(regex.exe", "")), "a broken pattern is plain text");
+        assert!(
+            !steam.matches(&desc("steam.exe", "")),
+            "names match in full"
+        );
+        assert!(
+            by_title("Picture(-| )in(-| )[Pp]icture")
+                .matches(&desc("firefox.exe", "Firefox - Picture-in-Picture"))
+        );
+        assert!(
+            by_process("code").matches(&desc("Code.exe", "")),
+            "plain names keep matching"
+        );
+        assert!(
+            by_title("notes").matches(&desc("x.exe", "My Notes")),
+            "plain titles match anywhere"
+        );
+        assert!(
+            by_process("bad(regex").matches(&desc("bad(regex.exe", "")),
+            "a broken pattern is plain text"
+        );
     }
 }

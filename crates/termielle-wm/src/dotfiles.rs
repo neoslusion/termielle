@@ -139,7 +139,12 @@ pub struct Visualiser {
 
 impl Default for Visualiser {
     fn default() -> Self {
-        Self { enabled: false, auto_hide: true, bars: 60, center_gap: 0.2 }
+        Self {
+            enabled: false,
+            auto_hide: true,
+            bars: 60,
+            center_gap: 0.2,
+        }
     }
 }
 
@@ -156,7 +161,11 @@ pub struct HoverPanels {
 impl Default for HoverPanels {
     /// Caelestia's defaults.
     fn default() -> Self {
-        Self { dashboard: true, osd: true, sidebar: false }
+        Self {
+            dashboard: true,
+            osd: true,
+            sidebar: false,
+        }
     }
 }
 
@@ -199,7 +208,11 @@ pub struct LauncherSize {
 
 impl Default for LauncherSize {
     fn default() -> Self {
-        Self { item_width: 600, item_height: 57, max_shown: 7 }
+        Self {
+            item_width: 600,
+            item_height: 57,
+            max_shown: 7,
+        }
     }
 }
 
@@ -228,7 +241,11 @@ pub struct BarScroll {
 
 impl Default for BarScroll {
     fn default() -> Self {
-        Self { workspaces: true, volume: true, brightness: true }
+        Self {
+            workspaces: true,
+            volume: true,
+            brightness: true,
+        }
     }
 }
 
@@ -251,7 +268,18 @@ pub struct StatusToasts {
 
 impl Default for StatusToasts {
     fn default() -> Self {
-        Self { charging: true, dnd: true, caps_lock: true, num_lock: true, audio_output: true, audio_input: true, kb_layout: true, vpn: true, now_playing: false, game_mode: true }
+        Self {
+            charging: true,
+            dnd: true,
+            caps_lock: true,
+            num_lock: true,
+            audio_output: true,
+            audio_input: true,
+            kb_layout: true,
+            vpn: true,
+            now_playing: false,
+            game_mode: true,
+        }
     }
 }
 
@@ -368,13 +396,21 @@ pub fn parse_hyprland_file(path: &Path, opts: ImportOptions) -> Result<DotfileIm
 /// The home folder a config's paths start from: the folder holding
 /// `.config/hypr` when the config lives there, else the Windows profile.
 pub fn config_home(dir: &Path) -> Option<PathBuf> {
-    let hypr = dir.file_name()?.to_string_lossy().eq_ignore_ascii_case("hypr");
+    let hypr = dir
+        .file_name()?
+        .to_string_lossy()
+        .eq_ignore_ascii_case("hypr");
     let parent = dir.parent()?;
-    let dot_config = parent.file_name()?.to_string_lossy().eq_ignore_ascii_case(".config");
+    let dot_config = parent
+        .file_name()?
+        .to_string_lossy()
+        .eq_ignore_ascii_case(".config");
     if hypr && dot_config {
         return parent.parent().map(Path::to_path_buf);
     }
-    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
 }
 
 /// `$HOME` and `$XDG_CONFIG_HOME`, which configs build their paths from.
@@ -387,8 +423,6 @@ fn home_vars(dir: &Path) -> HashMap<String, String> {
     }
     vars
 }
-
-
 
 fn parse_hyprland_recursive(
     path: &Path,
@@ -415,7 +449,15 @@ pub fn parse_hyprland_str(text: &str, opts: ImportOptions) -> DotfileImport {
     let mut vars = HashMap::new();
     let mut out = DotfileImport::default();
     let mut rules = Vec::new();
-    parse_hyprland_into(text, None, opts, &mut visited, &mut vars, &mut rules, &mut out);
+    parse_hyprland_into(
+        text,
+        None,
+        opts,
+        &mut visited,
+        &mut vars,
+        &mut rules,
+        &mut out,
+    );
     let resolved = resolve_rules(rules, &mut out.notes);
     out.rules.extend(resolved);
     out
@@ -458,7 +500,11 @@ fn parse_hyprland_into(
             sections.pop();
             continue;
         }
-        if sections.is_empty() && line.strip_suffix('{').is_some_and(|h| h.trim().eq_ignore_ascii_case("windowrule")) {
+        if sections.is_empty()
+            && line
+                .strip_suffix('{')
+                .is_some_and(|h| h.trim().eq_ignore_ascii_case("windowrule"))
+        {
             rule_block = Some(Vec::new());
             continue;
         }
@@ -581,7 +627,9 @@ fn parse_hyprland_into(
                 }
             }
             // Plugins are Linux libraries Hyprland loads into itself.
-            ("", "plugin") => out.notes.push(format!("skipped Hyprland plugin (Linux only): {val}")),
+            ("", "plugin") => out
+                .notes
+                .push(format!("skipped Hyprland plugin (Linux only): {val}")),
             ("", "exec-once") => {
                 let cleaned = strip_exec_wrappers(&val);
                 if !is_linux_only_exec(cleaned)
@@ -591,7 +639,8 @@ fn parse_hyprland_into(
                 }
             }
             ("", kw) if kw.starts_with("bind") => {
-                let bind = BindFlags::parse(&kw[4..]).and_then(|flags| parse_hypr_bind(&val, opts, flags));
+                let bind =
+                    BindFlags::parse(&kw[4..]).and_then(|flags| parse_hypr_bind(&val, opts, flags));
                 if let Some(bind) = bind {
                     push_unique_keybind(&mut out.keybinds, bind);
                 }
@@ -616,7 +665,10 @@ pub fn parse_caelestia_tokens_str(json: &str) -> Result<DotfileImport, String> {
                 .and_then(serde_json::Value::as_u64)
                 .map_or(default, |n| n.min(u64::from(u32::MAX)) as u32)
         };
-        out.launcher_item_size = Some((size("itemWidth", d.item_width), size("itemHeight", d.item_height)));
+        out.launcher_item_size = Some((
+            size("itemWidth", d.item_width),
+            size("itemHeight", d.item_height),
+        ));
     }
     Ok(out)
 }
@@ -662,23 +714,41 @@ pub fn parse_caelestia_shell_str(json: &str) -> Result<DotfileImport, String> {
         }
         // `bar.statusIcons`: a list of `{ id, enabled }`. Older configs used
         // `bar.status.show*` flags.
-        let icons: Option<Vec<String>> = if let Some(list) = bar.get("statusIcons").and_then(serde_json::Value::as_array) {
-            Some(
-                list.iter()
-                    .filter(|e| e.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(true))
-                    .filter_map(|e| e.get("id").and_then(serde_json::Value::as_str).map(str::to_owned))
-                    .collect(),
-            )
-        } else {
-            bar.get("status").map(|status| {
-                let on = |key: &str| status.get(key).and_then(serde_json::Value::as_bool).unwrap_or(true);
-                [("showAudio", "audio"), ("showNetwork", "network"), ("showBattery", "battery")]
+        let icons: Option<Vec<String>> =
+            if let Some(list) = bar.get("statusIcons").and_then(serde_json::Value::as_array) {
+                Some(
+                    list.iter()
+                        .filter(|e| {
+                            e.get("enabled")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(true)
+                        })
+                        .filter_map(|e| {
+                            e.get("id")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .collect(),
+                )
+            } else {
+                bar.get("status").map(|status| {
+                    let on = |key: &str| {
+                        status
+                            .get(key)
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(true)
+                    };
+                    [
+                        ("showAudio", "audio"),
+                        ("showNetwork", "network"),
+                        ("showBattery", "battery"),
+                    ]
                     .into_iter()
                     .filter(|(key, _)| on(key))
                     .map(|(_, id)| id.to_owned())
                     .collect()
-            })
-        };
+                })
+            };
         if let Some(icons) = icons {
             out.bar_status_icons = Some(icons);
         }
@@ -701,13 +771,21 @@ pub fn parse_caelestia_shell_str(json: &str) -> Result<DotfileImport, String> {
 
     // `background.visualiser`, `services.visualiserBars`
     let vis = root.pointer("/background/visualiser");
-    let bars = root.pointer("/services/visualiserBars").and_then(serde_json::Value::as_u64);
+    let bars = root
+        .pointer("/services/visualiserBars")
+        .and_then(serde_json::Value::as_u64);
     if vis.is_some() || bars.is_some() {
         let mut v = Visualiser::default();
-        let flag = |key: &str| vis.and_then(|o| o.get(key)).and_then(serde_json::Value::as_bool);
+        let flag = |key: &str| {
+            vis.and_then(|o| o.get(key))
+                .and_then(serde_json::Value::as_bool)
+        };
         v.enabled = flag("enabled").unwrap_or(v.enabled);
         v.auto_hide = flag("autoHide").unwrap_or(v.auto_hide);
-        if let Some(gap) = vis.and_then(|o| o.get("centerGap")).and_then(serde_json::Value::as_f64) {
+        if let Some(gap) = vis
+            .and_then(|o| o.get("centerGap"))
+            .and_then(serde_json::Value::as_f64)
+        {
             v.center_gap = (gap as f32).clamp(0.0, 0.9);
         }
         if let Some(n) = bars {
@@ -717,16 +795,30 @@ pub fn parse_caelestia_shell_str(json: &str) -> Result<DotfileImport, String> {
     }
 
     // `launcher.actions`
-    if let Some(list) = root.pointer("/launcher/actions").and_then(serde_json::Value::as_array) {
+    if let Some(list) = root
+        .pointer("/launcher/actions")
+        .and_then(serde_json::Value::as_array)
+    {
         let dangerous_ok = root
             .pointer("/launcher/enableDangerousActions")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        let flag = |a: &serde_json::Value, key: &str, default: bool| a.get(key).and_then(serde_json::Value::as_bool).unwrap_or(default);
-        let text = |a: &serde_json::Value, key: &str| a.get(key).and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+        let flag = |a: &serde_json::Value, key: &str, default: bool| {
+            a.get(key)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(default)
+        };
+        let text = |a: &serde_json::Value, key: &str| {
+            a.get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
         out.launcher_actions = Some(
             list.iter()
-                .filter(|a| flag(a, "enabled", true) && (dangerous_ok || !flag(a, "dangerous", false)))
+                .filter(|a| {
+                    flag(a, "enabled", true) && (dangerous_ok || !flag(a, "dangerous", false))
+                })
                 .filter_map(|a| {
                     let command: Vec<String> = a
                         .get("command")?
@@ -748,7 +840,10 @@ pub fn parse_caelestia_shell_str(json: &str) -> Result<DotfileImport, String> {
     if let Some(ws) = root.pointer("/bar/workspaces") {
         let d = WorkspaceWindows::default();
         out.workspace_windows = Some(WorkspaceWindows {
-            show: ws.get("showWindows").and_then(serde_json::Value::as_bool).unwrap_or(d.show),
+            show: ws
+                .get("showWindows")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(d.show),
             max: ws
                 .get("maxWindowIcons")
                 .and_then(serde_json::Value::as_u64)
@@ -756,17 +851,28 @@ pub fn parse_caelestia_shell_str(json: &str) -> Result<DotfileImport, String> {
         });
     }
 
-    if let Some(mic) = root.pointer("/osd/enableMicrophone").and_then(serde_json::Value::as_bool) {
+    if let Some(mic) = root
+        .pointer("/osd/enableMicrophone")
+        .and_then(serde_json::Value::as_bool)
+    {
         out.osd_microphone = Some(mic);
     }
-    if let Some(rows) = root.pointer("/launcher/maxShown").and_then(serde_json::Value::as_u64) {
+    if let Some(rows) = root
+        .pointer("/launcher/maxShown")
+        .and_then(serde_json::Value::as_u64)
+    {
         out.launcher_max_shown = Some(rows.min(u64::from(u8::MAX)) as u8);
     }
 
     // `utilities.toasts`
     if let Some(toasts) = root.pointer("/utilities/toasts") {
         let d = StatusToasts::default();
-        let on = |key: &str, default: bool| toasts.get(key).and_then(serde_json::Value::as_bool).unwrap_or(default);
+        let on = |key: &str, default: bool| {
+            toasts
+                .get(key)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(default)
+        };
         out.status_toasts = Some(StatusToasts {
             charging: on("chargingChanged", d.charging),
             dnd: on("dndChanged", d.dnd),
@@ -784,7 +890,12 @@ pub fn parse_caelestia_shell_str(json: &str) -> Result<DotfileImport, String> {
     // `bar.scrollActions`
     if let Some(actions) = root.pointer("/bar/scrollActions") {
         let d = BarScroll::default();
-        let on = |key: &str, default: bool| actions.get(key).and_then(serde_json::Value::as_bool).unwrap_or(default);
+        let on = |key: &str, default: bool| {
+            actions
+                .get(key)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(default)
+        };
         out.bar_scroll = Some(BarScroll {
             workspaces: on("workspaces", d.workspaces),
             volume: on("volume", d.volume),
@@ -793,7 +904,10 @@ pub fn parse_caelestia_shell_str(json: &str) -> Result<DotfileImport, String> {
     }
 
     // `<panel>.showOnHover`
-    let hover = |panel: &str| root.pointer(&format!("/{panel}/showOnHover")).and_then(serde_json::Value::as_bool);
+    let hover = |panel: &str| {
+        root.pointer(&format!("/{panel}/showOnHover"))
+            .and_then(serde_json::Value::as_bool)
+    };
     let (dash, osd, side) = (hover("dashboard"), hover("osd"), hover("sidebar"));
     if dash.is_some() || osd.is_some() || side.is_some() {
         let d = HoverPanels::default();
@@ -1028,10 +1142,18 @@ pub fn export_hyprland_conf(params: &HyprExport<'_>) -> String {
                 out.push_str(&format!("windowrulev2 = workspace {ws}, {cond_str}\n"));
             }
             if let Some((w, h)) = rule.size {
-                out.push_str(&format!("windowrulev2 = size {} {}, {cond_str}\n", w.to_hypr(), h.to_hypr()));
+                out.push_str(&format!(
+                    "windowrulev2 = size {} {}, {cond_str}\n",
+                    w.to_hypr(),
+                    h.to_hypr()
+                ));
             }
             if let Some((x, y)) = rule.position {
-                out.push_str(&format!("windowrulev2 = move {} {}, {cond_str}\n", x.to_hypr(), y.to_hypr()));
+                out.push_str(&format!(
+                    "windowrulev2 = move {} {}, {cond_str}\n",
+                    x.to_hypr(),
+                    y.to_hypr()
+                ));
             }
             if rule.center {
                 out.push_str(&format!("windowrulev2 = center 1, {cond_str}\n"));
@@ -1138,9 +1260,16 @@ fn resolve_source_path(raw: &str, base_dir: &Path, vars: &HashMap<String, String
 /// The files a `source` path names: itself, or the matches when its last
 /// part has `*` wildcards (Hyprland allows `source = conf.d/*.conf`).
 fn expand_source_glob(target: &Path) -> Vec<PathBuf> {
-    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     if !name.contains('*') {
-        return if target.is_file() { vec![target.to_path_buf()] } else { Vec::new() };
+        return if target.is_file() {
+            vec![target.to_path_buf()]
+        } else {
+            Vec::new()
+        };
     }
     let Some(dir) = target.parent() else {
         return Vec::new();
@@ -1152,7 +1281,10 @@ fn expand_source_glob(target: &Path) -> Vec<PathBuf> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_file())
-        .filter(|p| p.file_name().is_some_and(|n| wildcard_match(&name, &n.to_string_lossy())))
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| wildcard_match(&name, &n.to_string_lossy()))
+        })
         .collect();
     files.sort();
     files
@@ -1479,7 +1611,9 @@ fn is_linux_only_exec(cmd: &str) -> bool {
     }
     let exe = trimmed.split_whitespace().next().unwrap_or("");
     let lower = exe.to_ascii_lowercase();
-    if [".fish", ".sh", ".py", ".lua"].iter().any(|ext| lower.ends_with(ext))
+    if [".fish", ".sh", ".py", ".lua"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
         || lower.starts_with("/usr/")
         || lower.contains("polkit")
         || lower.starts_with("xdg-desktop-portal")
@@ -1672,7 +1806,9 @@ impl BindFlags {
 }
 
 fn parse_hypr_bind(val: &str, opts: ImportOptions, flags: BindFlags) -> Option<Keybind> {
-    let mut parts = val.splitn(if flags.described { 5 } else { 4 }, ',').map(str::trim);
+    let mut parts = val
+        .splitn(if flags.described { 5 } else { 4 }, ',')
+        .map(str::trim);
     let mods_raw = parts.next()?;
     let key_raw = parts.next()?;
     if flags.described {
@@ -1708,10 +1844,15 @@ pub fn parse_dispatcher(dispatcher: &str, arg: &str) -> Option<BindAction> {
             BindAction::MoveWindowToMonitor(Direction::parse(&arg[4..])?)
         }
         "swapwindow" | "movewindow" => BindAction::Swap(Direction::parse(arg)?),
-        "movecurrentworkspacetomonitor" => BindAction::MoveWorkspaceToMonitor(Direction::parse(arg)?),
+        "movecurrentworkspacetomonitor" => {
+            BindAction::MoveWorkspaceToMonitor(Direction::parse(arg)?)
+        }
         // Only by address: Windows class and title matching differ from Wayland's.
         "focuswindow" => {
-            let hex = arg.strip_prefix("address:")?.trim().trim_start_matches("0x");
+            let hex = arg
+                .strip_prefix("address:")?
+                .trim()
+                .trim_start_matches("0x");
             BindAction::FocusWindow(WindowId(isize::from_str_radix(hex, 16).ok()?))
         }
         "focusmonitor" => BindAction::FocusMonitor(Direction::parse(arg)?),
@@ -1732,8 +1873,15 @@ pub fn parse_dispatcher(dispatcher: &str, arg: &str) -> Option<BindAction> {
             if let Some(sp) = parse_special_workspace_arg(arg) {
                 BindAction::MoveToSpecialWorkspace(sp)
             } else if let Some(ws) = parse_exact_workspace(arg) {
-                if silent { BindAction::MoveToWorkspaceSilent(ws) } else { BindAction::MoveToWorkspace(ws) }
-            } else if matches!(arg.trim().to_ascii_lowercase().as_str(), "e+0" | "e-0" | "+0") {
+                if silent {
+                    BindAction::MoveToWorkspaceSilent(ws)
+                } else {
+                    BindAction::MoveToWorkspace(ws)
+                }
+            } else if matches!(
+                arg.trim().to_ascii_lowercase().as_str(),
+                "e+0" | "e-0" | "+0"
+            ) {
                 // The current workspace: takes a window out of a scratchpad.
                 BindAction::MoveToWorkspaceRelative(0)
             } else {
@@ -1794,7 +1942,9 @@ pub fn parse_dispatcher(dispatcher: &str, arg: &str) -> Option<BindAction> {
         "global" if arg.to_ascii_lowercase().contains("clearnotifs") => BindAction::ClearNotifs,
         "global" if arg.to_ascii_lowercase().contains("mediatoggle") => BindAction::MediaToggle,
         "global" if arg.to_ascii_lowercase().contains("brightnessup") => BindAction::Brightness(10),
-        "global" if arg.to_ascii_lowercase().contains("brightnessdown") => BindAction::Brightness(-10),
+        "global" if arg.to_ascii_lowercase().contains("brightnessdown") => {
+            BindAction::Brightness(-10)
+        }
         // Caelestia's region screenshot: the Windows snipping overlay.
         "global" if arg.to_ascii_lowercase().contains("screenshot") => {
             BindAction::Exec(SNIP_SCREENSHOT.to_owned())
@@ -1852,8 +2002,12 @@ fn parse_window_rule(val: &str, v2: bool) -> Result<Option<ParsedRule>, String> 
                 continue;
             }
             let (key, value) = match piece.strip_prefix("match:") {
-                Some(m) => m.split_once(char::is_whitespace).map_or((m, ""), |(k, v)| (k, v.trim())),
-                None => piece.split_once(':').map_or((piece, ""), |(k, v)| (k, v.trim())),
+                Some(m) => m
+                    .split_once(char::is_whitespace)
+                    .map_or((m, ""), |(k, v)| (k, v.trim())),
+                None => piece
+                    .split_once(':')
+                    .map_or((piece, ""), |(k, v)| (k, v.trim())),
             };
             if value.starts_with("negative:") {
                 unsupported = Some("a negative match".to_owned());
@@ -1863,7 +2017,9 @@ fn parse_window_rule(val: &str, v2: bool) -> Result<Option<ParsedRule>, String> 
                 "class" | "initialclass" => rule.conds.push(("class", clean_regex_atom(value))),
                 // Hyprland matches the whole title; the rule matcher looks
                 // for a title pattern anywhere, so anchor it.
-                "title" | "initialtitle" => rule.conds.push(("title", format!("^(?:{})$", value.trim()))),
+                "title" | "initialtitle" => rule
+                    .conds
+                    .push(("title", format!("^(?:{})$", value.trim()))),
                 "tag" => rule.tag = Some(value.trim_start_matches('+').to_owned()),
                 other => unsupported = Some(format!("a match on `{other}`")),
             }
@@ -1882,24 +2038,36 @@ fn parse_window_rule(val: &str, v2: bool) -> Result<Option<ParsedRule>, String> 
         let args: Vec<&str> = words.collect();
         // `center`, `center on`, `pin true`: on unless the argument turns it off.
         let flag = !matches!(args.first(), Some(&("0" | "false" | "off" | "no")));
-        let pair = || Some((RuleLen::parse(args.first()?)?, RuleLen::parse(args.get(1)?)?));
+        let pair = || {
+            Some((
+                RuleLen::parse(args.first()?)?,
+                RuleLen::parse(args.get(1)?)?,
+            ))
+        };
         let e = &mut rule.effect;
         match name {
             "float" if flag => e.action = Some(RuleAction::Float),
             "tile" if flag => e.action = Some(RuleAction::Tile),
-            "workspace" => match args.first() {
-                Some(first) => match parse_special_workspace_arg(first) {
-                    Some(sp) => e.special_workspace = Some(sp),
-                    None => e.workspace = parse_exact_workspace(first),
-                },
-                None => {}
-            },
+            "workspace" => {
+                if let Some(first) = args.first() {
+                    match parse_special_workspace_arg(first) {
+                        Some(sp) => e.special_workspace = Some(sp),
+                        None => e.workspace = parse_exact_workspace(first),
+                    }
+                }
+            }
             "size" => e.size = pair(),
             "move" => e.position = pair(),
             "center" => e.center = flag,
             "pin" => e.pin = flag,
             // Rules can only add tags here; removing one needs the live state.
-            "tag" => rule.adds_tag = effect.split_whitespace().nth(1).and_then(|t| t.strip_prefix('+')).map(str::to_owned),
+            "tag" => {
+                rule.adds_tag = effect
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|t| t.strip_prefix('+'))
+                    .map(str::to_owned)
+            }
             // Opacity, blur, animations and the like don't move windows.
             _ => {}
         }
@@ -1912,7 +2080,13 @@ fn parse_window_rule(val: &str, v2: bool) -> Result<Option<ParsedRule>, String> 
 }
 
 fn has_effect(r: &WindowRule) -> bool {
-    r.action.is_some() || r.workspace.is_some() || r.special_workspace.is_some() || r.size.is_some() || r.position.is_some() || r.center || r.pin
+    r.action.is_some()
+        || r.workspace.is_some()
+        || r.special_workspace.is_some()
+        || r.size.is_some()
+        || r.position.is_some()
+        || r.center
+        || r.pin
 }
 
 /// Turns parsed rules into window rules. A rule on a tag applies to each
@@ -1922,7 +2096,10 @@ fn resolve_rules(parsed: Vec<ParsedRule>, notes: &mut Vec<String>) -> Vec<Window
     let mut taggers: HashMap<String, Vec<Vec<(&'static str, String)>>> = HashMap::new();
     for p in &parsed {
         if let (Some(tag), None) = (&p.adds_tag, &p.tag) {
-            taggers.entry(tag.clone()).or_default().push(p.conds.clone());
+            taggers
+                .entry(tag.clone())
+                .or_default()
+                .push(p.conds.clone());
         }
     }
     let mut out = Vec::new();
@@ -1931,10 +2108,15 @@ fn resolve_rules(parsed: Vec<ParsedRule>, notes: &mut Vec<String>) -> Vec<Window
             None => vec![p.conds.clone()],
             Some(tag) => {
                 let Some(found) = taggers.get(tag) else {
-                    notes.push(format!("skipped window rule on tag `{tag}`, which no rule gives"));
+                    notes.push(format!(
+                        "skipped window rule on tag `{tag}`, which no rule gives"
+                    ));
                     continue;
                 };
-                found.iter().filter_map(|t| merge_conds(t, &p.conds)).collect()
+                found
+                    .iter()
+                    .filter_map(|t| merge_conds(t, &p.conds))
+                    .collect()
             }
         };
         for conds in sets {
@@ -1953,7 +2135,10 @@ fn resolve_rules(parsed: Vec<ParsedRule>, notes: &mut Vec<String>) -> Vec<Window
 
 /// Both condition lists at once; `None` when they name the same field with
 /// different patterns, which one rule can't express.
-fn merge_conds(a: &[(&'static str, String)], b: &[(&'static str, String)]) -> Option<Vec<(&'static str, String)>> {
+fn merge_conds(
+    a: &[(&'static str, String)],
+    b: &[(&'static str, String)],
+) -> Option<Vec<(&'static str, String)>> {
     let mut out = a.to_vec();
     for (key, pattern) in b {
         match out.iter().find(|(k, _)| k == key) {
@@ -1972,7 +2157,9 @@ fn clean_regex_atom(pat: &str) -> String {
     let s = s.strip_prefix("(?i)").unwrap_or(s);
     let inner = s.strip_prefix("^(").and_then(|r| r.strip_suffix(")$"));
     match inner {
-        Some(name) if !name.contains(['|', '(', ')', '[', ']', '\\', '*', '+', '?', '^', '$']) => name.trim().to_owned(),
+        Some(name) if !name.contains(['|', '(', ')', '[', ']', '\\', '*', '+', '?', '^', '$']) => {
+            name.trim().to_owned()
+        }
         _ => s.to_owned(),
     }
 }
@@ -2233,7 +2420,10 @@ bind = $mainMod, Space, exec, caelestia shell drawers toggle launcher
         assert_eq!(parsed.workspace_count, Some(7));
         assert_eq!(parsed.minimal_animations, Some(true));
         assert_eq!(parsed.terminal.as_deref(), Some("foot"));
-        assert_eq!(parsed.bar_status_icons, Some(vec!["audio".to_owned(), "network".to_owned()]));
+        assert_eq!(
+            parsed.bar_status_icons,
+            Some(vec!["audio".to_owned(), "network".to_owned()])
+        );
         let scheme_json = r#"{
             "mode": "dark",
             "colours": {
@@ -2300,14 +2490,10 @@ windowrule = float true, match:class steam, match:title Friends List
             k.modifiers == "Win" && k.key == "1" && k.action == BindAction::Workspace(1)
         }));
         assert!(parsed.keybinds.iter().any(|k| {
-            k.modifiers == "Win+Alt"
-                && k.key == "1"
-                && k.action == BindAction::MoveToWorkspace(1)
+            k.modifiers == "Win+Alt" && k.key == "1" && k.action == BindAction::MoveToWorkspace(1)
         }));
         assert!(parsed.keybinds.iter().any(|k| {
-            k.modifiers == "Win+Alt"
-                && k.key == "Space"
-                && k.action == BindAction::ToggleFloat
+            k.modifiers == "Win+Alt" && k.key == "Space" && k.action == BindAction::ToggleFloat
         }));
         assert!(parsed.keybinds.iter().any(|k| {
             k.modifiers == "Win+Shift"
@@ -2325,12 +2511,19 @@ windowrule = float true, match:class steam, match:title Friends List
         assert!(!parsed.keybinds.iter().any(|k| k.key == "Escape"));
         assert!(!parsed.keybinds.iter().any(|k| k.key == "mouse_up"));
         assert_eq!(parsed.rules.len(), 2);
-        assert_eq!(parsed.rules[0].title_contains.as_deref(), Some("^(?:Save As)$"));
+        assert_eq!(
+            parsed.rules[0].title_contains.as_deref(),
+            Some("^(?:Save As)$")
+        );
         assert_eq!(parsed.rules[1].process.as_deref(), Some("steam"));
     }
 
     fn window(process: &str, title: &str) -> crate::rules::WindowDescriptor {
-        crate::rules::WindowDescriptor { process_name: process.into(), title: title.into(), ..Default::default() }
+        crate::rules::WindowDescriptor {
+            process_name: process.into(),
+            title: title.into(),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -2353,29 +2546,66 @@ windowrule = float, title:Save As
 "#;
         let parsed = parse_hyprland_str(conf, ImportOptions::default());
         let float = |d: &crate::rules::WindowDescriptor| {
-            parsed.rules.iter().any(|r| r.action == Some(RuleAction::Float) && r.matches(d))
+            parsed
+                .rules
+                .iter()
+                .any(|r| r.action == Some(RuleAction::Float) && r.matches(d))
         };
-        let mpv = parsed.rules.iter().find(|r| r.matches(&window("mpv.exe", "video"))).expect("mpv rule");
+        let mpv = parsed
+            .rules
+            .iter()
+            .find(|r| r.matches(&window("mpv.exe", "video")))
+            .expect("mpv rule");
         assert_eq!(mpv.size, Some((RuleLen::Percent(70), RuleLen::Percent(60))));
         assert!(mpv.center);
         // Rules on a condition Termielle can't check apply to nothing.
         assert!(!float(&window("steam.exe", "Friends")));
         assert!(!float(&window("notepad.exe", "Untitled")));
-        assert_eq!(parsed.notes.iter().filter(|n| n.starts_with("skipped window rule")).count(), 3, "{:?}", parsed.notes);
+        assert_eq!(
+            parsed
+                .notes
+                .iter()
+                .filter(|n| n.starts_with("skipped window rule"))
+                .count(),
+            3,
+            "{:?}",
+            parsed.notes
+        );
         // A tag rule applies to the windows the tag names, and only those.
-        let ws3 = |d| parsed.rules.iter().any(|r| r.workspace == Some(3) && r.matches(&d));
+        let ws3 = |d| {
+            parsed
+                .rules
+                .iter()
+                .any(|r| r.workspace == Some(3) && r.matches(&d))
+        };
         assert!(ws3(window("kitty.exe", "")));
         assert!(!ws3(window("notepad.exe", "")));
         // Block rules work, and titles must match whole, as in Hyprland.
-        assert!(parsed.rules.iter().any(|r| r.pin && r.matches(&window("firefox.exe", "Picture-in-Picture"))));
+        assert!(
+            parsed
+                .rules
+                .iter()
+                .any(|r| r.pin && r.matches(&window("firefox.exe", "Picture-in-Picture")))
+        );
         assert!(float(&window("notepad.exe", "Save As")));
-        assert!(!float(&window("notepad.exe", "Save As notes.txt - Notepad")));
+        assert!(!float(&window(
+            "notepad.exe",
+            "Save As notes.txt - Notepad"
+        )));
     }
 
     #[test]
     fn reads_the_visualiser_settings() {
         let p = parse_caelestia_shell_str(r#"{"background":{"visualiser":{"enabled":true,"autoHide":false,"centerGap":0.3}},"services":{"visualiserBars":40}}"#).unwrap();
-        assert_eq!(p.visualiser, Some(Visualiser { enabled: true, auto_hide: false, bars: 40, center_gap: 0.3 }));
+        assert_eq!(
+            p.visualiser,
+            Some(Visualiser {
+                enabled: true,
+                auto_hide: false,
+                bars: 40,
+                center_gap: 0.3
+            })
+        );
         assert_eq!(parse_caelestia_shell_str("{}").unwrap().visualiser, None);
     }
 
@@ -2383,7 +2613,10 @@ windowrule = float, title:Save As
     fn reads_the_osd_microphone_switch() {
         let on = parse_caelestia_shell_str(r#"{"osd":{"enableMicrophone":true}}"#).unwrap();
         assert_eq!(on.osd_microphone, Some(true));
-        assert_eq!(parse_caelestia_shell_str("{}").unwrap().osd_microphone, None);
+        assert_eq!(
+            parse_caelestia_shell_str("{}").unwrap().osd_microphone,
+            None
+        );
     }
 
     #[test]
@@ -2398,11 +2631,24 @@ windowrule = float, title:Save As
         let home = std::env::temp_dir().join(format!("termielle-home-{}", std::process::id()));
         let hypr = home.join(".config/hypr");
         std::fs::create_dir_all(hypr.join("conf.d")).unwrap();
-        std::fs::write(hypr.join("hyprland.conf"), "source = $HOME/.config/hypr/binds.conf\nsource = ./conf.d/*.conf\n").unwrap();
+        std::fs::write(
+            hypr.join("hyprland.conf"),
+            "source = $HOME/.config/hypr/binds.conf\nsource = ./conf.d/*.conf\n",
+        )
+        .unwrap();
         std::fs::write(hypr.join("binds.conf"), "bind = SUPER, T, exec, foot\n").unwrap();
-        std::fs::write(hypr.join("conf.d/a.conf"), "general {\n    gaps_in = 3\n}\n").unwrap();
-        std::fs::write(hypr.join("conf.d/b.conf"), "general {\n    border_size = 2\n}\n").unwrap();
-        let parsed = parse_hyprland_file(&hypr.join("hyprland.conf"), ImportOptions::default()).unwrap();
+        std::fs::write(
+            hypr.join("conf.d/a.conf"),
+            "general {\n    gaps_in = 3\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hypr.join("conf.d/b.conf"),
+            "general {\n    border_size = 2\n}\n",
+        )
+        .unwrap();
+        let parsed =
+            parse_hyprland_file(&hypr.join("hyprland.conf"), ImportOptions::default()).unwrap();
         assert!(parsed.notes.is_empty(), "{:?}", parsed.notes);
         assert_eq!(parsed.keybinds.len(), 1);
         assert_eq!((parsed.gaps_in, parsed.border_width), (Some(6), Some(2)));
@@ -2444,9 +2690,12 @@ windowrule = workspace special:music, match:class Spotify
         assert!(parsed.keybinds.iter().any(|k| {
             k.key == "D" && k.action == BindAction::ToggleSpecialWorkspace("communication".into())
         }));
-        assert!(parsed.keybinds.iter().any(|k| {
-            k.key == "Down" && k.action == BindAction::MoveToWorkspaceRelative(0)
-        }));
+        assert!(
+            parsed
+                .keybinds
+                .iter()
+                .any(|k| { k.key == "Down" && k.action == BindAction::MoveToWorkspaceRelative(0) })
+        );
         assert_eq!(parsed.rules[0].special_workspace.as_deref(), Some("music"));
 
         let lua_vars = r#"
@@ -2476,7 +2725,10 @@ return {
         let exported = export_caelestia_shell_json(12, 20, &icons, 5, false, "wt");
         let back = parse_caelestia_shell_str(&exported).unwrap();
         assert_eq!(back.bar_status_icons.as_deref(), Some(&icons[..]));
-        assert_eq!((back.frame_thickness, back.frame_rounding), (Some(12), Some(20)));
+        assert_eq!(
+            (back.frame_thickness, back.frame_rounding),
+            (Some(12), Some(20))
+        );
     }
 
     #[test]
@@ -2493,7 +2745,10 @@ bindx = SUPER, X, exec, foot
         assert!(find("minus").unwrap().repeat);
         assert!(find("equal").unwrap().repeat, "flags combine");
         let t = find("T").unwrap();
-        assert_eq!((t.action.clone(), t.repeat), (BindAction::Exec("foot".into()), false));
+        assert_eq!(
+            (t.action.clone(), t.repeat),
+            (BindAction::Exec("foot".into()), false)
+        );
         assert!(find("mouse:272").is_none() && find("X").is_none());
     }
 
@@ -2509,24 +2764,46 @@ bind = SUPER, P, pin
 bind = SUPER+ALT, L, global, caelestia:lock
 "#;
         let parsed = parse_hyprland_str(conf, ImportOptions::default());
-        let action = |key: &str| parsed.keybinds.iter().find(|k| k.key == key).map(|k| k.action.clone());
+        let action = |key: &str| {
+            parsed
+                .keybinds
+                .iter()
+                .find(|k| k.key == key)
+                .map(|k| k.action.clone())
+        };
         assert_eq!(action("1"), Some(BindAction::MoveToWorkspace(1)));
         assert_eq!(action("2"), Some(BindAction::MoveToWorkspaceSilent(2)));
         assert_eq!(action("3"), Some(BindAction::MoveToWorkspaceRelative(1)));
-        assert_eq!(action("4"), Some(BindAction::MoveToWorkspaceRelativeSilent(-1)));
+        assert_eq!(
+            action("4"),
+            Some(BindAction::MoveToWorkspaceRelativeSilent(-1))
+        );
         assert_eq!(action("C"), Some(BindAction::CenterWindow));
         assert_eq!(action("P"), Some(BindAction::Pin));
         assert_eq!(action("L"), Some(BindAction::Lock));
-        assert_eq!(parse_dispatcher("movewindow", "mon:l"), Some(BindAction::MoveWindowToMonitor(Direction::Left)));
-        assert_eq!(parse_dispatcher("movewindow", "l"), Some(BindAction::Swap(Direction::Left)));
-        assert_eq!(parse_dispatcher("focuswindow", "address:0x1a2b"), Some(BindAction::FocusWindow(WindowId(0x1a2b))));
+        assert_eq!(
+            parse_dispatcher("movewindow", "mon:l"),
+            Some(BindAction::MoveWindowToMonitor(Direction::Left))
+        );
+        assert_eq!(
+            parse_dispatcher("movewindow", "l"),
+            Some(BindAction::Swap(Direction::Left))
+        );
+        assert_eq!(
+            parse_dispatcher("focuswindow", "address:0x1a2b"),
+            Some(BindAction::FocusWindow(WindowId(0x1a2b)))
+        );
         assert_eq!(parse_dispatcher("focuswindow", "class:firefox"), None);
         assert_eq!(
             parse_dispatcher("movecurrentworkspacetomonitor", "r"),
             Some(BindAction::MoveWorkspaceToMonitor(Direction::Right))
         );
         for locker in ["hyprlock", "hyprlock --immediate", "loginctl lock-session"] {
-            assert_eq!(parse_exec_bind_action(locker), Some(BindAction::Lock), "{locker}");
+            assert_eq!(
+                parse_exec_bind_action(locker),
+                Some(BindAction::Lock),
+                "{locker}"
+            );
         }
     }
 
@@ -2534,11 +2811,31 @@ bind = SUPER+ALT, L, global, caelestia:lock
     fn reads_the_launcher_size_from_shell_and_tokens_json() {
         let shell = parse_caelestia_shell_str(r#"{"launcher":{"maxShown":9}}"#).unwrap();
         assert_eq!(shell.launcher_max_shown, Some(9));
-        let tokens = parse_caelestia_tokens_str(r#"{"sizes":{"launcher":{"itemWidth":720}}}"#).unwrap();
-        assert_eq!(tokens.launcher_item_size, Some((720, 57)), "a missing height keeps the default");
-        assert_eq!(parse_caelestia_tokens_str("{}").unwrap().launcher_item_size, None);
-        let huge = LauncherSize { item_width: 9000, item_height: 1, max_shown: 0 }.clamped();
-        assert_eq!(huge, LauncherSize { item_width: 1600, item_height: 28, max_shown: 1 });
+        let tokens =
+            parse_caelestia_tokens_str(r#"{"sizes":{"launcher":{"itemWidth":720}}}"#).unwrap();
+        assert_eq!(
+            tokens.launcher_item_size,
+            Some((720, 57)),
+            "a missing height keeps the default"
+        );
+        assert_eq!(
+            parse_caelestia_tokens_str("{}").unwrap().launcher_item_size,
+            None
+        );
+        let huge = LauncherSize {
+            item_width: 9000,
+            item_height: 1,
+            max_shown: 0,
+        }
+        .clamped();
+        assert_eq!(
+            huge,
+            LauncherSize {
+                item_width: 1600,
+                item_height: 28,
+                max_shown: 1
+            }
+        );
     }
 
     #[test]
@@ -2549,39 +2846,81 @@ bind = SUPER+ALT, L, global, caelestia:lock
             {"name":"Off","command":["x"],"enabled":false},
             {"name":"Empty","command":[]}]}}"#;
         let parsed = parse_caelestia_shell_str(json).unwrap();
-        let names: Vec<_> = parsed.launcher_actions.unwrap().into_iter().map(|a| a.name).collect();
+        let names: Vec<_> = parsed
+            .launcher_actions
+            .unwrap()
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
         assert_eq!(names, ["Lock"]);
-        let allowed = json.replace(r#"{"launcher":{"#, r#"{"launcher":{"enableDangerousActions":true,"#);
-        let names: Vec<_> = parse_caelestia_shell_str(&allowed).unwrap().launcher_actions.unwrap().into_iter().map(|a| a.name).collect();
+        let allowed = json.replace(
+            r#"{"launcher":{"#,
+            r#"{"launcher":{"enableDangerousActions":true,"#,
+        );
+        let names: Vec<_> = parse_caelestia_shell_str(&allowed)
+            .unwrap()
+            .launcher_actions
+            .unwrap()
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
         assert_eq!(names, ["Lock", "Shutdown"]);
     }
 
     #[test]
     fn reads_workspace_window_icons() {
-        let parsed = parse_caelestia_shell_str(r#"{"bar":{"workspaces":{"maxWindowIcons":3}}}"#).unwrap();
-        assert_eq!(parsed.workspace_windows, Some(WorkspaceWindows { show: true, max: 3 }));
+        let parsed =
+            parse_caelestia_shell_str(r#"{"bar":{"workspaces":{"maxWindowIcons":3}}}"#).unwrap();
+        assert_eq!(
+            parsed.workspace_windows,
+            Some(WorkspaceWindows { show: true, max: 3 })
+        );
     }
 
     #[test]
     fn reads_status_toast_switches() {
-        let parsed =
-            parse_caelestia_shell_str(r#"{"utilities":{"toasts":{"numLockChanged":false,"audioOutputChanged":false}}}"#).unwrap();
+        let parsed = parse_caelestia_shell_str(
+            r#"{"utilities":{"toasts":{"numLockChanged":false,"audioOutputChanged":false}}}"#,
+        )
+        .unwrap();
         assert_eq!(
             parsed.status_toasts,
-            Some(StatusToasts { num_lock: false, audio_output: false, ..StatusToasts::default() })
+            Some(StatusToasts {
+                num_lock: false,
+                audio_output: false,
+                ..StatusToasts::default()
+            })
         );
     }
 
     #[test]
     fn reads_bar_scroll_actions() {
-        let parsed = parse_caelestia_shell_str(r#"{"bar":{"scrollActions":{"brightness":false}}}"#).unwrap();
-        assert_eq!(parsed.bar_scroll, Some(BarScroll { workspaces: true, volume: true, brightness: false }));
+        let parsed =
+            parse_caelestia_shell_str(r#"{"bar":{"scrollActions":{"brightness":false}}}"#).unwrap();
+        assert_eq!(
+            parsed.bar_scroll,
+            Some(BarScroll {
+                workspaces: true,
+                volume: true,
+                brightness: false
+            })
+        );
     }
 
     #[test]
     fn reads_show_on_hover_with_caelestias_defaults() {
-        let parsed = parse_caelestia_shell_str(r#"{"sidebar":{"showOnHover":true},"osd":{"showOnHover":false}}"#).unwrap();
-        assert_eq!(parsed.hover_panels, Some(HoverPanels { dashboard: true, osd: false, sidebar: true }));
+        let parsed = parse_caelestia_shell_str(
+            r#"{"sidebar":{"showOnHover":true},"osd":{"showOnHover":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.hover_panels,
+            Some(HoverPanels {
+                dashboard: true,
+                osd: false,
+                sidebar: true
+            })
+        );
         assert_eq!(parse_caelestia_shell_str("{}").unwrap().hover_panels, None);
     }
 
@@ -2593,12 +2932,15 @@ bind = SUPER+ALT, L, global, caelestia:lock
         .unwrap();
         assert_eq!(
             on.desktop_clock,
-            Some(DesktopClock { enabled: true, position: "top-left".to_owned(), scale: 4.0 })
+            Some(DesktopClock {
+                enabled: true,
+                position: "top-left".to_owned(),
+                scale: 4.0
+            })
         );
         let unset = parse_caelestia_shell_str("{}").unwrap();
         assert_eq!(unset.desktop_clock, None, "no key leaves the setting alone");
     }
-
 
     #[test]
     fn caelestia_brightness_and_screenshot_globals_map_to_windows_actions() {
@@ -2620,6 +2962,4 @@ bind = SUPER+ALT, L, global, caelestia:lock
             ]
         );
     }
-
 }
-

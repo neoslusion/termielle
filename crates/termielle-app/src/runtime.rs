@@ -155,9 +155,7 @@ pub fn run() -> i32 {
         return 1;
     };
     if let Some(enabled) = cli.power {
-        if let Err(error) =
-            crate::power::PowerStore::new(directory.clone()).set_enabled(enabled)
-        {
+        if let Err(error) = crate::power::PowerStore::new(directory.clone()).set_enabled(enabled) {
             report_power_error(&format!(
                 "Couldn't change Termielle's on/off preference: {error}"
             ));

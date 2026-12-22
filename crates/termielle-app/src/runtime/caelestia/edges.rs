@@ -104,7 +104,10 @@ impl EdgeStrips {
             }
             *slot = hwnd;
         }
-        Ok(Self { hwnds, placed: [None; 3] })
+        Ok(Self {
+            hwnds,
+            placed: [None; 3],
+        })
     }
 
     /// Shows `edge`'s strip at `rect`, or hides it; moves it only on change.

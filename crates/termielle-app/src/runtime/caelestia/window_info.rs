@@ -11,22 +11,22 @@ use crate::theme::wallpaper::CaelestiaScheme;
 use termielle_wm::snapshot::{WindowId, WmSnapshot};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetWindowRect, GetWindowThreadProcessId, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostMessageW, PostThreadMessageW, SetCursor, WM_APP, WM_CLOSE, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
+    DefWindowProcW, GetWindowRect, GetWindowThreadProcessId, IDC_HAND, LoadCursorW, MA_NOACTIVATE,
+    PostMessageW, PostThreadMessageW, SetCursor, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
 use super::drawer::Drawer;
-use super::ui;
 use super::preview::LivePreview;
 use super::services::ActiveWindow;
+use super::ui;
 
 const WININFO_CLASS: PCWSTR = w!("TermielleCaelestiaWindowInfo");
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -78,7 +78,10 @@ fn push_event(ev: WindowInfoEvent) {
 
 fn point(lparam: LPARAM) -> (i32, i32) {
     let v = lparam.0 as usize;
-    (i32::from(v as u16 as i16), i32::from((v >> 16) as u16 as i16))
+    (
+        i32::from(v as u16 as i16),
+        i32::from((v >> 16) as u16 as i16),
+    )
 }
 
 unsafe extern "system" fn window_info_wndproc(
@@ -190,6 +193,9 @@ impl App {
     }
 }
 
+/// A preview's place on the card (x, y, width, height) and its window's size.
+type PreviewSlot = ((i32, i32, i32, i32), (i32, i32));
+
 pub(crate) struct WindowInfoDrawer {
     pub(super) win: Drawer,
     hits: Vec<Hit>,
@@ -201,7 +207,7 @@ pub(crate) struct WindowInfoDrawer {
     preview: Option<LivePreview>,
     /// The preview slot on the card (dp, relative to the card) and the
     /// window's size, while there is a preview to show.
-    slot: Option<((i32, i32, i32, i32), (i32, i32))>,
+    slot: Option<PreviewSlot>,
 }
 
 impl WindowInfoDrawer {
@@ -337,7 +343,10 @@ impl WindowInfoDrawer {
     }
 
     fn hit_at(&self, x: i32, y: i32) -> Option<Target> {
-        self.hits.iter().find(|h| h.contains(x, y)).map(|h| h.target)
+        self.hits
+            .iter()
+            .find(|h| h.contains(x, y))
+            .map(|h| h.target)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -400,7 +409,9 @@ impl WindowInfoDrawer {
         let source_size = active
             .hwnd
             .and_then(|hwnd| self.preview.as_mut().and_then(|p| p.attach(hwnd)));
-        let slot_h = source_size.map_or(0, |(sw, sh)| (inner_w_dp * sh / sw.max(1)).clamp(60, PREVIEW_MAX_H));
+        let slot_h = source_size.map_or(0, |(sw, sh)| {
+            (inner_w_dp * sh / sw.max(1)).clamp(60, PREVIEW_MAX_H)
+        });
         let mut h = PAD + 22 + 18 + 10 + rows.len() as i32 * ROW_H;
         if slot_h > 0 {
             h += slot_h + 10;
@@ -426,30 +437,74 @@ impl WindowInfoDrawer {
             &active.title
         };
         let mut y = PAD;
-        ui::text(&mut self.win.frame, title, (PAD, y, inner_w, 22), ui::TITLE, true, scheme.primary);
+        ui::text(
+            &mut self.win.frame,
+            title,
+            (PAD, y, inner_w, 22),
+            ui::TITLE,
+            true,
+            scheme.primary,
+        );
         y += 22;
         let app = if active.hwnd.is_none() {
             "No active window"
         } else {
             &self.app.name
         };
-        ui::text(&mut self.win.frame, app, (PAD, y, inner_w, 18), ui::CAPTION, false, scheme.secondary);
+        ui::text(
+            &mut self.win.frame,
+            app,
+            (PAD, y, inner_w, 18),
+            ui::CAPTION,
+            false,
+            scheme.secondary,
+        );
         y += 18 + 10;
         self.slot = source_size.map(|size| ((PAD, y, inner_w_dp, slot_h), size));
         if slot_h > 0 {
-            draw_rounded_rect(&mut self.win.frame, PAD, y, inner_w_dp as u32, slot_h as u32, 10, scheme.surface, ui::CLEAR);
+            draw_rounded_rect(
+                &mut self.win.frame,
+                PAD,
+                y,
+                inner_w_dp as u32,
+                slot_h as u32,
+                10,
+                scheme.surface,
+                ui::CLEAR,
+            );
             y += slot_h + 10;
         }
 
         for (label, value) in &rows {
-            ui::text(&mut self.win.frame, label, (PAD, y, 96, ROW_H as u32), ui::CAPTION, false, scheme.secondary);
-            ui::text(&mut self.win.frame, value, (PAD + 96, y, inner_w - 96, ROW_H as u32), ui::CAPTION, false, scheme.primary);
+            ui::text(
+                &mut self.win.frame,
+                label,
+                (PAD, y, 96, ROW_H as u32),
+                ui::CAPTION,
+                false,
+                scheme.secondary,
+            );
+            ui::text(
+                &mut self.win.frame,
+                value,
+                (PAD + 96, y, inner_w - 96, ROW_H as u32),
+                ui::CAPTION,
+                false,
+                scheme.primary,
+            );
             y += ROW_H;
         }
 
         if chip_rows > 0 {
             y += 12;
-            ui::text(&mut self.win.frame, "Move to workspace", (PAD, y, inner_w, 18), ui::CAPTION, true, scheme.secondary);
+            ui::text(
+                &mut self.win.frame,
+                "Move to workspace",
+                (PAD, y, inner_w, 18),
+                ui::CAPTION,
+                true,
+                scheme.secondary,
+            );
             y += 18;
             let current = client.as_ref().map(|c| c.workspace_id);
             for (i, id) in workspaces.iter().enumerate() {
@@ -463,9 +518,31 @@ impl WindowInfoDrawer {
                 } else {
                     (scheme.surface, scheme.primary)
                 };
-                draw_rounded_rect(&mut self.win.frame, x, cy, CHIP as u32, CHIP as u32, 9, fill, ui::CLEAR);
-                ui::centred(&mut self.win.frame, &id.to_string(), (x, cy, CHIP as u32, CHIP as u32), ui::CAPTION, true, ink);
-                self.hits.push(Hit { target, x, y: cy, w: CHIP, h: CHIP });
+                draw_rounded_rect(
+                    &mut self.win.frame,
+                    x,
+                    cy,
+                    CHIP as u32,
+                    CHIP as u32,
+                    9,
+                    fill,
+                    ui::CLEAR,
+                );
+                ui::centred(
+                    &mut self.win.frame,
+                    &id.to_string(),
+                    (x, cy, CHIP as u32, CHIP as u32),
+                    ui::CAPTION,
+                    true,
+                    ink,
+                );
+                self.hits.push(Hit {
+                    target,
+                    x,
+                    y: cy,
+                    w: CHIP,
+                    h: CHIP,
+                });
             }
             y += chip_rows * (CHIP + CHIP_GAP);
         }
@@ -489,9 +566,31 @@ impl WindowInfoDrawer {
                     (false, true) => (scheme.surface, ui::danger(scheme)),
                     (false, false) => (scheme.surface, scheme.primary),
                 };
-                draw_rounded_rect(&mut self.win.frame, x, y, bw as u32, BUTTON_H, BUTTON_H / 2, fill, ui::CLEAR);
-                ui::centred(&mut self.win.frame, label, (x, y, bw as u32, BUTTON_H), ui::CAPTION, true, ink);
-                self.hits.push(Hit { target: *target, x, y, w: bw, h: BUTTON_H as i32 });
+                draw_rounded_rect(
+                    &mut self.win.frame,
+                    x,
+                    y,
+                    bw as u32,
+                    BUTTON_H,
+                    BUTTON_H / 2,
+                    fill,
+                    ui::CLEAR,
+                );
+                ui::centred(
+                    &mut self.win.frame,
+                    label,
+                    (x, y, bw as u32, BUTTON_H),
+                    ui::CAPTION,
+                    true,
+                    ink,
+                );
+                self.hits.push(Hit {
+                    target: *target,
+                    x,
+                    y,
+                    w: bw,
+                    h: BUTTON_H as i32,
+                });
             }
         }
 

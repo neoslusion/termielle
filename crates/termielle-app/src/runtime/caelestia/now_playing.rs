@@ -41,7 +41,12 @@ impl NowPlaying {
     /// Must run on a thread that may block briefly (not the shell's UI loop
     /// during input), since Windows answers the first request asynchronously.
     pub(super) fn start(toast: bool) -> Option<Self> {
-        let manager = crate::tasks::block_async(Sessions::RequestAsync().ok()?, |op| op.Status(), |op| op.GetResults()).ok()?;
+        let manager = crate::tasks::block_async(
+            Sessions::RequestAsync().ok()?,
+            |op| op.Status(),
+            |op| op.GetResults(),
+        )
+        .ok()?;
         let inner = Arc::new(Inner {
             manager,
             state: Mutex::new(State::default()),
@@ -87,14 +92,22 @@ impl Drop for NowPlaying {
 
 /// Reads the track off the event thread, which must not block.
 fn check_later(inner: Arc<Inner>) {
-    let _ = std::thread::Builder::new().name("caelestia-now-playing".into()).spawn(move || check(&inner));
+    let _ = std::thread::Builder::new()
+        .name("caelestia-now-playing".into())
+        .spawn(move || check(&inner));
 }
 
 /// Follows the current player and toasts when its track changed.
 fn check(inner: &Arc<Inner>) {
     follow_current_session(inner);
     let media = crate::tasks::current_media();
-    let now = media.map(|m| Track { title: m.title, artist: m.artist, app: m.app, playing: m.playing, art: m.thumbnail });
+    let now = media.map(|m| Track {
+        title: m.title,
+        artist: m.artist,
+        app: m.app,
+        playing: m.playing,
+        art: m.thumbnail,
+    });
     if let Ok(mut slot) = inner.track.lock() {
         if *slot != now {
             *slot = now.clone();
@@ -102,7 +115,9 @@ fn check(inner: &Arc<Inner>) {
         }
     }
     let track = now.map(|t| (t.title, t.artist));
-    let Ok(mut state) = inner.state.lock() else { return };
+    let Ok(mut state) = inner.state.lock() else {
+        return;
+    };
     let first = state.last.is_none();
     if let Some(body) = toast_for(state.last.as_ref(), track.as_ref(), first) {
         if inner.toast.load(Ordering::Relaxed) {
@@ -118,17 +133,27 @@ fn check(inner: &Arc<Inner>) {
 
 /// The toast text for a change from `last` to `now`; nothing for the first
 /// look, a pause or stop, or a repeat of the same track.
-fn toast_for(last: Option<&(String, String)>, now: Option<&(String, String)>, first: bool) -> Option<String> {
+fn toast_for(
+    last: Option<&(String, String)>,
+    now: Option<&(String, String)>,
+    first: bool,
+) -> Option<String> {
     let (title, artist) = now?;
     if first || last == now {
         return None;
     }
-    Some(if artist.is_empty() { title.clone() } else { format!("{title} · {artist}") })
+    Some(if artist.is_empty() {
+        title.clone()
+    } else {
+        format!("{title} · {artist}")
+    })
 }
 
 fn follow_current_session(inner: &Arc<Inner>) {
     let current = inner.manager.GetCurrentSession().ok();
-    let Ok(mut state) = inner.state.lock() else { return };
+    let Ok(mut state) = inner.state.lock() else {
+        return;
+    };
     let same = match (&state.session, &current) {
         (Some((old, ..)), Some(new)) => old == new,
         (None, None) => true,
@@ -157,9 +182,10 @@ fn follow_current_session(inner: &Arc<Inner>) {
             Ok(())
         });
         // Track changes and play/pause both change what the island shows.
-        if let (Ok(media), Ok(playback)) =
-            (session.MediaPropertiesChanged(&on_track), session.PlaybackInfoChanged(&on_play_state))
-        {
+        if let (Ok(media), Ok(playback)) = (
+            session.MediaPropertiesChanged(&on_track),
+            session.PlaybackInfoChanged(&on_play_state),
+        ) {
             state.session = Some((session, media, playback));
         }
     }
@@ -177,10 +203,24 @@ mod tests {
     fn toasts_only_for_a_new_track() {
         let a = t("Song A", "Band");
         let b = t("Song B", "");
-        assert_eq!(toast_for(None, Some(&a), true), None, "not for what was playing at start");
-        assert_eq!(toast_for(Some(&a), Some(&a), false), None, "same track (pause, seek, art loaded)");
+        assert_eq!(
+            toast_for(None, Some(&a), true),
+            None,
+            "not for what was playing at start"
+        );
+        assert_eq!(
+            toast_for(Some(&a), Some(&a), false),
+            None,
+            "same track (pause, seek, art loaded)"
+        );
         assert_eq!(toast_for(Some(&a), None, false), None, "stopped");
-        assert_eq!(toast_for(Some(&a), Some(&b), false), Some("Song B".to_owned()));
-        assert_eq!(toast_for(Some(&t("", "")), Some(&a), false), Some("Song A · Band".to_owned()));
+        assert_eq!(
+            toast_for(Some(&a), Some(&b), false),
+            Some("Song B".to_owned())
+        );
+        assert_eq!(
+            toast_for(Some(&t("", "")), Some(&a), false),
+            Some("Song A · Band".to_owned())
+        );
     }
 }

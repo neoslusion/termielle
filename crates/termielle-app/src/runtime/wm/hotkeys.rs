@@ -25,10 +25,10 @@ use termielle_wm::geometry::Direction;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_NUMLOCK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_LCONTROL,
-    VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NEXT, VK_OEM_1, VK_OEM_COMMA, VK_OEM_MINUS,
-    VK_OEM_PLUS, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
-    VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1,
+    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NEXT, VK_NUMLOCK, VK_OEM_1,
+    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
@@ -86,11 +86,7 @@ impl ModMask {
                 _ => {}
             }
         }
-        if mask == Self::NONE {
-            Self::WIN
-        } else {
-            mask
-        }
+        if mask == Self::NONE { Self::WIN } else { mask }
     }
 }
 
@@ -132,7 +128,10 @@ impl HotkeyTable {
                 }
             }
             // Guarantee a working launcher bind if dotfiles define neither Super-tap nor a launcher chord.
-            if super_tap.is_none() && !binds.values().any(|c| matches!(c, WmCommand::ToggleLauncher))
+            if super_tap.is_none()
+                && !binds
+                    .values()
+                    .any(|c| matches!(c, WmCommand::ToggleLauncher))
             {
                 binds.insert(
                     ChordKey {
@@ -142,7 +141,11 @@ impl HotkeyTable {
                     WmCommand::ToggleLauncher,
                 );
             }
-            return Self { binds, repeating, super_tap };
+            return Self {
+                binds,
+                repeating,
+                super_tap,
+            };
         }
 
         let shift = base.union(ModMask::SHIFT);
@@ -156,18 +159,42 @@ impl HotkeyTable {
             (base, u32::from(b'J'), WmCommand::Focus(Direction::Down)),
             (base, u32::from(b'K'), WmCommand::Focus(Direction::Up)),
             (base, right_vk, WmCommand::Focus(Direction::Right)),
-            (base, u32::from(VK_LEFT.0), WmCommand::Focus(Direction::Left)),
-            (base, u32::from(VK_DOWN.0), WmCommand::Focus(Direction::Down)),
+            (
+                base,
+                u32::from(VK_LEFT.0),
+                WmCommand::Focus(Direction::Left),
+            ),
+            (
+                base,
+                u32::from(VK_DOWN.0),
+                WmCommand::Focus(Direction::Down),
+            ),
             (base, u32::from(VK_UP.0), WmCommand::Focus(Direction::Up)),
-            (base, u32::from(VK_RIGHT.0), WmCommand::Focus(Direction::Right)),
+            (
+                base,
+                u32::from(VK_RIGHT.0),
+                WmCommand::Focus(Direction::Right),
+            ),
             (shift, u32::from(b'H'), WmCommand::Swap(Direction::Left)),
             (shift, u32::from(b'J'), WmCommand::Swap(Direction::Down)),
             (shift, u32::from(b'K'), WmCommand::Swap(Direction::Up)),
             (shift, right_vk, WmCommand::Swap(Direction::Right)),
-            (shift, u32::from(VK_LEFT.0), WmCommand::Swap(Direction::Left)),
-            (shift, u32::from(VK_DOWN.0), WmCommand::Swap(Direction::Down)),
+            (
+                shift,
+                u32::from(VK_LEFT.0),
+                WmCommand::Swap(Direction::Left),
+            ),
+            (
+                shift,
+                u32::from(VK_DOWN.0),
+                WmCommand::Swap(Direction::Down),
+            ),
             (shift, u32::from(VK_UP.0), WmCommand::Swap(Direction::Up)),
-            (shift, u32::from(VK_RIGHT.0), WmCommand::Swap(Direction::Right)),
+            (
+                shift,
+                u32::from(VK_RIGHT.0),
+                WmCommand::Swap(Direction::Right),
+            ),
             (base, u32::from(b'D'), WmCommand::ToggleDashboard),
             (base, u32::from(b'N'), WmCommand::ToggleSidebar),
             (base, u32::from(b'F'), WmCommand::ToggleMonocle),
@@ -197,10 +224,7 @@ impl HotkeyTable {
             } else {
                 u32::from(b'0' + ws)
             };
-            binds.insert(
-                ChordKey { mods: base, vk },
-                WmCommand::SwitchWorkspace(ws),
-            );
+            binds.insert(ChordKey { mods: base, vk }, WmCommand::SwitchWorkspace(ws));
             binds.insert(
                 ChordKey { mods: shift, vk },
                 WmCommand::MoveToWorkspace {
@@ -229,7 +253,10 @@ impl HotkeyTable {
 
 fn insert_custom_keybind(kb: &Keybind, out: &mut HashMap<ChordKey, WmCommand>) -> Option<ChordKey> {
     let vk = parse_hypr_vk(&kb.key)?;
-    let chord = ChordKey { mods: ModMask::parse(&kb.modifiers), vk };
+    let chord = ChordKey {
+        mods: ModMask::parse(&kb.modifiers),
+        vk,
+    };
     out.insert(chord, bind_action_to_cmd(&kb.action));
     Some(chord)
 }
@@ -278,16 +305,10 @@ enum HookDecision {
     /// Swallow event (`return LRESULT(1)`) without firing a new command (repeat or matched key-up).
     SwallowOnly,
     /// Swallow event, optionally inject the dummy menu/Start mask key, and dispatch `cmd`.
-    Fire {
-        cmd: WmCommand,
-        mask_menu: bool,
-    },
+    Fire { cmd: WmCommand, mask_menu: bool },
     /// Inject menu mask + dispatch `cmd`, then pass the key-up through so modifier state stays balanced
     /// (used for solo `Super` tap `bindi = Super, Super_L, global, caelestia:launcher`).
-    FirePassThrough {
-        cmd: WmCommand,
-        mask_menu: bool,
-    },
+    FirePassThrough { cmd: WmCommand, mask_menu: bool },
 }
 
 /// Pure, unit-testable hotkey matcher state machine living inside the hook thread.
@@ -355,7 +376,10 @@ impl HookMatcher {
         // Key-down event: check whether `(held_mods, vk)` matches a registered WM chord.
         if let Some(cmd) = self.table.get(held_mods, vk).cloned() {
             if self.swallowed_vks.contains(&vk)
-                && !self.table.repeating.contains(&ChordKey { mods: held_mods, vk })
+                && !self.table.repeating.contains(&ChordKey {
+                    mods: held_mods,
+                    vk,
+                })
             {
                 // Suppress key auto-repeat while the chord stays held.
                 return HookDecision::SwallowOnly;
@@ -382,14 +406,7 @@ fn is_modifier_vk(vk: u32) -> bool {
     let vk16 = vk as u16;
     matches!(
         VIRTUAL_KEY(vk16),
-        VK_LCONTROL
-            | VK_RCONTROL
-            | VK_LMENU
-            | VK_RMENU
-            | VK_LSHIFT
-            | VK_RSHIFT
-            | VK_LWIN
-            | VK_RWIN
+        VK_LCONTROL | VK_RCONTROL | VK_LMENU | VK_RMENU | VK_LSHIFT | VK_RSHIFT | VK_LWIN | VK_RWIN
     )
 }
 
@@ -427,11 +444,7 @@ thread_local! {
     static MATCHER: RefCell<HookMatcher> = RefCell::new(HookMatcher::default());
 }
 
-unsafe extern "system" fn keyboard_hook_proc(
-    code: i32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code != HC_ACTION as i32 {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
@@ -505,8 +518,9 @@ impl HotkeyHook {
                 }
             }
 
-            let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0) }
-                .ok();
+            let hook =
+                unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0) }
+                    .ok();
 
             Ok(Box::new(move || {
                 let mut msg = MSG::default();
@@ -604,17 +618,32 @@ mod tests {
             action: termielle_wm::dotfiles::BindAction::WorkspaceRelative(1),
             repeat,
         };
-        let config = WmConfig { keybinds: vec![bind("Right", true), bind("Left", false)], ..WmConfig::default() };
+        let config = WmConfig {
+            keybinds: vec![bind("Right", true), bind("Left", false)],
+            ..WmConfig::default()
+        };
         let mut matcher = HookMatcher::default();
         matcher.set_table(HotkeyTable::from_config(&config));
         let right = u32::from(VK_RIGHT.0);
         for _ in 0..3 {
-            assert!(matches!(matcher.on_key_event(true, right, ModMask::WIN), HookDecision::Fire { .. }));
+            assert!(matches!(
+                matcher.on_key_event(true, right, ModMask::WIN),
+                HookDecision::Fire { .. }
+            ));
         }
-        assert!(matches!(matcher.on_key_event(false, right, ModMask::NONE), HookDecision::SwallowOnly));
+        assert!(matches!(
+            matcher.on_key_event(false, right, ModMask::NONE),
+            HookDecision::SwallowOnly
+        ));
         let left = u32::from(VK_LEFT.0);
-        assert!(matches!(matcher.on_key_event(true, left, ModMask::WIN), HookDecision::Fire { .. }));
-        assert!(matches!(matcher.on_key_event(true, left, ModMask::WIN), HookDecision::SwallowOnly));
+        assert!(matches!(
+            matcher.on_key_event(true, left, ModMask::WIN),
+            HookDecision::Fire { .. }
+        ));
+        assert!(matches!(
+            matcher.on_key_event(true, left, ModMask::WIN),
+            HookDecision::SwallowOnly
+        ));
     }
 
     #[test]
@@ -660,8 +689,10 @@ mod tests {
 
     #[test]
     fn supports_pure_win_super_chords_including_explorer_claimed_keys() {
-        let mut cfg = WmConfig::default();
-        cfg.modifier = "Win".into();
+        let cfg = WmConfig {
+            modifier: "Win".into(),
+            ..WmConfig::default()
+        };
         let table = HotkeyTable::from_config(&cfg);
         assert!(matches!(
             table.get(ModMask::WIN, u32::from(b'1')),

@@ -512,7 +512,9 @@ impl FileSearch {
     }
 
     pub(crate) fn search(&self, generation: u64, query: &str) {
-        let _ = self.sender.send(Command::Search(generation, query.to_owned()));
+        let _ = self
+            .sender
+            .send(Command::Search(generation, query.to_owned()));
     }
 
     /// Opened files rank higher in later searches.
@@ -545,6 +547,7 @@ pub(super) fn run(receiver: Receiver<Command>, settings: FolderSettings, publish
     );
 }
 
+#[allow(clippy::too_many_arguments)] // `run` passes the real values, the test its own.
 fn run_with(
     receiver: Receiver<Command>,
     publish: impl Fn(Reply),
@@ -640,10 +643,14 @@ fn run_with(
             completed.history = std::mem::take(&mut index.history);
             index = completed;
             last_scan = Some(Instant::now());
-            saved = cache_path.as_ref().is_some_and(|path| index.save(path).is_ok());
+            saved = cache_path
+                .as_ref()
+                .is_some_and(|path| index.save(path).is_ok());
             changed = true;
         } else if opened && scanner.is_none() {
-            saved = cache_path.as_ref().is_some_and(|path| index.save(path).is_ok());
+            saved = cache_path
+                .as_ref()
+                .is_some_and(|path| index.save(path).is_ok());
         }
         if changed || (scanner.is_some() && last_publish.elapsed() >= Duration::from_millis(500)) {
             let source = if index.documents.is_empty() {
@@ -668,7 +675,8 @@ mod tests {
     #[test]
     fn an_unloaded_index_still_finds_files_and_keeps_history() {
         // The index skips AppData and `target`, so not the temp folder.
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("files-test-{}", std::process::id()));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("files-test-{}", std::process::id()));
         let docs = dir.join("docs");
         fs::create_dir_all(&docs).unwrap();
         fs::write(docs.join("unloadtest.txt"), "x").unwrap();
@@ -685,7 +693,10 @@ mod tests {
                 (roots.clone(), None),
                 Some(cache_file),
                 &crate::paths::RuntimePaths::current(),
-                FolderSettings { extra_folders: Vec::new(), excluded_folders: Vec::new() },
+                FolderSettings {
+                    extra_folders: Vec::new(),
+                    excluded_folders: Vec::new(),
+                },
                 move |_, _| (roots.clone(), None),
                 Duration::from_millis(20),
             );
@@ -698,12 +709,18 @@ mod tests {
             }
             false
         };
-        sender.send(Command::Search(1, "unloadtest".into())).unwrap();
+        sender
+            .send(Command::Search(1, "unloadtest".into()))
+            .unwrap();
         let first = found(1);
         std::thread::sleep(Duration::from_millis(200));
-        sender.send(Command::Opened(docs.join("unloadtest.txt"))).unwrap();
+        sender
+            .send(Command::Opened(docs.join("unloadtest.txt")))
+            .unwrap();
         std::thread::sleep(Duration::from_millis(200));
-        sender.send(Command::Search(2, "unloadtest".into())).unwrap();
+        sender
+            .send(Command::Search(2, "unloadtest".into()))
+            .unwrap();
         let after_unload = found(2);
         drop(sender);
         worker.join().unwrap();

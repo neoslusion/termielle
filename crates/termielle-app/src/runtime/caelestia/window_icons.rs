@@ -36,8 +36,15 @@ pub(crate) fn icons_for(windows: &[isize], live: &HashSet<isize>) -> Vec<Arc<Fra
         return Vec::new();
     };
     cache.retain(|hwnd, _| live.contains(hwnd));
-    let missing: Vec<isize> = windows.iter().copied().filter(|h| !cache.contains_key(h)).collect();
-    let out = windows.iter().filter_map(|h| cache.get(h).cloned().flatten()).collect();
+    let missing: Vec<isize> = windows
+        .iter()
+        .copied()
+        .filter(|h| !cache.contains_key(h))
+        .collect();
+    let out = windows
+        .iter()
+        .filter_map(|h| cache.get(h).cloned().flatten())
+        .collect();
     drop(cache);
     load(missing);
     out
@@ -81,7 +88,15 @@ fn read_icon(hwnd: isize) -> Option<FrameBuffer> {
         let mut out = 0usize;
         // A hung window answers nothing within 100 ms instead of blocking.
         let _ = unsafe {
-            SendMessageTimeoutW(h, WM_GETICON, WPARAM(which as usize), LPARAM(0), SMTO_ABORTIFHUNG, 100, Some(&raw mut out))
+            SendMessageTimeoutW(
+                h,
+                WM_GETICON,
+                WPARAM(which as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                100,
+                Some(&raw mut out),
+            )
         };
         out
     };
@@ -93,8 +108,14 @@ fn read_icon(hwnd: isize) -> Option<FrameBuffer> {
     ]
     .into_iter()
     .find(|&r| r != 0)?;
-    let (width, height, pixels_pbgra) = crate::tasks::decode_icon(HICON(raw as *mut core::ffi::c_void))?;
-    let frame = FrameBuffer { width, height, pixels_pbgra, scale: 1.0 };
+    let (width, height, pixels_pbgra) =
+        crate::tasks::decode_icon(HICON(raw as *mut core::ffi::c_void))?;
+    let frame = FrameBuffer {
+        width,
+        height,
+        pixels_pbgra,
+        scale: 1.0,
+    };
     Some(if width > MAX_ICON_PX || height > MAX_ICON_PX {
         crate::animation::resample_bilinear(&frame, MAX_ICON_PX, MAX_ICON_PX)
     } else {

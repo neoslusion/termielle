@@ -89,12 +89,19 @@ fn process_file_name(pid: u32) -> Option<String> {
     let mut buffer = [0u16; 512];
     let mut length = buffer.len() as u32;
     let queried = unsafe {
-        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, windows::core::PWSTR(buffer.as_mut_ptr()), &mut length)
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
     };
     let _ = unsafe { CloseHandle(process) };
     queried.ok()?;
     let path = String::from_utf16_lossy(&buffer[..length as usize]);
-    std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned())
+    std::path::Path::new(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
 }
 
 pub fn covers_monitor(window: (i32, i32, i32, i32), monitor: (i32, i32, i32, i32)) -> bool {

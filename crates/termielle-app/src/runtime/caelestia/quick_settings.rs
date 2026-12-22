@@ -15,23 +15,22 @@ use windows::Devices::Radios::RadioKind;
 use crate::bar::shell::{self, ShellAction};
 use crate::bar::{connectivity, volume};
 use crate::theme::wallpaper::CaelestiaScheme;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IDC_HAND, LoadCursorW,
-    MA_NOACTIVATE, PostThreadMessageW, SetCursor, WM_APP,
+    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostThreadMessageW, SetCursor, WM_APP,
     WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
 };
 use windows::core::{PCWSTR, w};
 
 use super::drawer::Drawer;
-use super::ui::{self, icon};
 use super::notifications;
+use super::ui::{self, icon};
 
 const QS_CLASS: PCWSTR = w!("TermielleCaelestiaQuickSettings");
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -53,9 +52,8 @@ fn refresh_radios(toggle: Option<RadioKind>) {
     std::thread::spawn(move || {
         // One Windows Runtime apartment for every call: closing the last one
         // between radio calls leaves a cached factory dangling (a crash).
-        let _apartment = crate::apartment::Apartment::new(
-            windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED,
-        );
+        let _apartment =
+            crate::apartment::Apartment::new(windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED);
         if let Some(kind) = toggle {
             let _ = connectivity::toggle_radio(kind);
         }
@@ -392,7 +390,9 @@ impl QuickSettingsDrawer {
                         true
                     }
                     Some(QsTarget::Screenshot) => {
-                        let _ = std::process::Command::new("explorer.exe").arg("ms-screenclip:").spawn();
+                        let _ = std::process::Command::new("explorer.exe")
+                            .arg("ms-screenclip:")
+                            .spawn();
                         self.win.anim.close();
                         true
                     }
@@ -441,9 +441,23 @@ impl QuickSettingsDrawer {
         let f = &mut self.win.frame;
         ui::panel(f, QS_W_DP, QS_H_DP, scheme);
         let inner_w = QS_W_DP - 28;
-        ui::text(f, "Quick settings", (18, 10, 180, 28), ui::TITLE, true, scheme.primary);
+        ui::text(
+            f,
+            "Quick settings",
+            (18, 10, 180, 28),
+            ui::TITLE,
+            true,
+            scheme.primary,
+        );
         let close = (QS_W_DP as i32 - 40, 11, 26, 26);
-        ui::icon_button(f, icon::CLOSE, close, ui::ICON_TINY, self.hovered == Some(QsTarget::Close), scheme);
+        ui::icon_button(
+            f,
+            icon::CLOSE,
+            close,
+            ui::ICON_TINY,
+            self.hovered == Some(QsTarget::Close),
+            scheme,
+        );
         self.hits.push(QsHit::new(QsTarget::Close, close));
 
         // Volume.
@@ -456,14 +470,37 @@ impl QuickSettingsDrawer {
         let silent = vol.muted || vol.level == 0;
         let mute = (22, vol_y + 8, 30, 30);
         let hovered = self.hovered == Some(QsTarget::MuteToggle);
-        ui::icon_button(f, if silent { icon::MUTED } else { icon::VOLUME }, mute, ui::ICON_ROW, hovered, scheme);
+        ui::icon_button(
+            f,
+            if silent { icon::MUTED } else { icon::VOLUME },
+            mute,
+            ui::ICON_ROW,
+            hovered,
+            scheme,
+        );
         self.hits.push(QsHit::new(QsTarget::MuteToggle, mute));
         let (slider_x, slider_w) = (60i32, QS_W_DP - 122);
         self.slider_rect = (slider_x, slider_w);
         let level = if vol.muted { 0 } else { vol.level.min(100) };
-        ui::meter(f, (slider_x, vol_y + 18, slider_w, 10), f32::from(level) / 100.0, scheme.accent, scheme);
-        self.hits.push(QsHit::new(QsTarget::VolumeSlider, (slider_x, vol_y + 6, slider_w, 34)));
-        ui::right(f, &format!("{}%", vol.level.min(100)), (QS_W_DP as i32 - 66, vol_y + 13, 40, 20), ui::BODY, true, scheme.primary);
+        ui::meter(
+            f,
+            (slider_x, vol_y + 18, slider_w, 10),
+            f32::from(level) / 100.0,
+            scheme.accent,
+            scheme,
+        );
+        self.hits.push(QsHit::new(
+            QsTarget::VolumeSlider,
+            (slider_x, vol_y + 6, slider_w, 34),
+        ));
+        ui::right(
+            f,
+            &format!("{}%", vol.level.min(100)),
+            (QS_W_DP as i32 - 66, vol_y + 13, 40, 20),
+            ui::BODY,
+            true,
+            scheme.primary,
+        );
 
         // Toggles.
         let dnd = notifications::is_dnd();
@@ -476,14 +513,62 @@ impl QuickSettingsDrawer {
         };
         let (awake, game) = (keep_awake(), super::game_mode());
         let tiles = [
-            (QsTarget::Network, icon::WIFI, "Wi-Fi", radio_label(wifi), wifi == Some(true)),
-            (QsTarget::Bluetooth, icon::BLUETOOTH, "Bluetooth", radio_label(bluetooth), bluetooth == Some(true)),
-            (QsTarget::Mic, icon::MIC, "Microphone", mic, self.mic_muted == Some(false)),
-            (QsTarget::DoNotDisturb, icon::MOON, "Do not disturb", on_off(dnd), dnd),
-            (QsTarget::KeepAwake, icon::COFFEE, "Keep awake", on_off(awake), awake),
-            (QsTarget::GameMode, icon::GAME, "Game mode", on_off(game), game),
-            (QsTarget::Screenshot, icon::CAMERA, "Screenshot", "Select an area", false),
-            (QsTarget::Record, icon::VIDEO, "Record", "Screen video", false),
+            (
+                QsTarget::Network,
+                icon::WIFI,
+                "Wi-Fi",
+                radio_label(wifi),
+                wifi == Some(true),
+            ),
+            (
+                QsTarget::Bluetooth,
+                icon::BLUETOOTH,
+                "Bluetooth",
+                radio_label(bluetooth),
+                bluetooth == Some(true),
+            ),
+            (
+                QsTarget::Mic,
+                icon::MIC,
+                "Microphone",
+                mic,
+                self.mic_muted == Some(false),
+            ),
+            (
+                QsTarget::DoNotDisturb,
+                icon::MOON,
+                "Do not disturb",
+                on_off(dnd),
+                dnd,
+            ),
+            (
+                QsTarget::KeepAwake,
+                icon::COFFEE,
+                "Keep awake",
+                on_off(awake),
+                awake,
+            ),
+            (
+                QsTarget::GameMode,
+                icon::GAME,
+                "Game mode",
+                on_off(game),
+                game,
+            ),
+            (
+                QsTarget::Screenshot,
+                icon::CAMERA,
+                "Screenshot",
+                "Select an area",
+                false,
+            ),
+            (
+                QsTarget::Record,
+                icon::VIDEO,
+                "Record",
+                "Screen video",
+                false,
+            ),
         ];
         let tile_w = (inner_w - 8) / 2;
         for (idx, (target, glyph, title, sub, on)) in tiles.into_iter().enumerate() {
@@ -491,11 +576,36 @@ impl QuickSettingsDrawer {
             let ty = 98 + (idx / 2) as i32 * 56;
             let rect = (tx, ty, tile_w, 48);
             let (bg, ink) = ui::state(on, self.hovered == Some(target), scheme);
-            let (glyph_ink, sub_ink) = if on { (ink, ink) } else { (scheme.accent, scheme.secondary) };
+            let (glyph_ink, sub_ink) = if on {
+                (ink, ink)
+            } else {
+                (scheme.accent, scheme.secondary)
+            };
             ui::fill(f, rect, ui::CARD_RADIUS, bg);
-            ui::centred(f, glyph, (tx + 8, ty, 28, 48), ui::ICON_ROW, false, glyph_ink);
-            ui::text(f, title, (tx + 42, ty + 7, tile_w - 46, 18), ui::BODY, true, ink);
-            ui::text(f, sub, (tx + 42, ty + 24, tile_w - 46, 16), ui::CAPTION, false, sub_ink);
+            ui::centred(
+                f,
+                glyph,
+                (tx + 8, ty, 28, 48),
+                ui::ICON_ROW,
+                false,
+                glyph_ink,
+            );
+            ui::text(
+                f,
+                title,
+                (tx + 42, ty + 7, tile_w - 46, 18),
+                ui::BODY,
+                true,
+                ink,
+            );
+            ui::text(
+                f,
+                sub,
+                (tx + 42, ty + 24, tile_w - 46, 16),
+                ui::CAPTION,
+                false,
+                sub_ink,
+            );
             self.hits.push(QsHit::new(target, rect));
         }
 

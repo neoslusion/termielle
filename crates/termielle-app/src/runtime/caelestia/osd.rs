@@ -19,8 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use super::ui::{self, icon};
 use super::anim::{DrawerAnimator, slide_offset_px};
+use super::ui::{self, icon};
 
 const OSD_CLASS: PCWSTR = w!("TermielleCaelestiaOsd");
 const OSD_W_DP: u32 = 44;
@@ -145,6 +145,7 @@ impl VolumeOsd {
 
     /// Opens the pill showing `vol`. Returns true when it opened; the caller
     /// arms the hide timer.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn show(
         &mut self,
         vol: VolumeSnapshot,
@@ -156,7 +157,15 @@ impl VolumeOsd {
         scheme: CaelestiaScheme,
     ) {
         self.anim.open();
-        self.render(vol, mic, brightness, monitor, scale, right_offset_dp, scheme);
+        self.render(
+            vol,
+            mic,
+            brightness,
+            monitor,
+            scale,
+            right_offset_dp,
+            scheme,
+        );
     }
 
     /// Starts closing the pill once its hold time is over.
@@ -164,6 +173,7 @@ impl VolumeOsd {
         self.anim.close();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render(
         &mut self,
         vol: VolumeSnapshot,
@@ -186,10 +196,21 @@ impl VolumeOsd {
         self.frame.pixels_pbgra.fill(0);
 
         let [b, g, r, _] = scheme.bar_tint;
-        ui::fill(&mut self.frame, (0, 0, w_dp, OSD_H_DP), OSD_W_DP / 2, [b, g, r, 250]);
+        ui::fill(
+            &mut self.frame,
+            (0, 0, w_dp, OSD_H_DP),
+            OSD_W_DP / 2,
+            [b, g, r, 250],
+        );
 
         let muted = vol.muted || vol.level == 0;
-        self.draw_level(0, if muted { icon::MUTED } else { icon::VOLUME }, vol.level, vol.muted, scheme);
+        self.draw_level(
+            0,
+            if muted { icon::MUTED } else { icon::VOLUME },
+            vol.level,
+            vol.muted,
+            scheme,
+        );
         let mut x = OSD_W_DP as i32;
         if let Some(mic) = mic {
             self.draw_level(x, icon::MIC, mic.level, mic.muted, scheme);
@@ -227,11 +248,38 @@ impl VolumeOsd {
 
 impl VolumeOsd {
     /// One column of the pill at `x`: glyph, vertical level track, percent.
-    fn draw_level(&mut self, x: i32, glyph: &str, level: u8, dimmed: bool, scheme: CaelestiaScheme) {
-        let glyph_color = if dimmed { scheme.secondary } else { scheme.accent };
-        ui::centred(&mut self.frame, glyph, (x, 9, OSD_W_DP, 22), ui::ICON_ROW, false, glyph_color);
+    fn draw_level(
+        &mut self,
+        x: i32,
+        glyph: &str,
+        level: u8,
+        dimmed: bool,
+        scheme: CaelestiaScheme,
+    ) {
+        let glyph_color = if dimmed {
+            scheme.secondary
+        } else {
+            scheme.accent
+        };
+        ui::centred(
+            &mut self.frame,
+            glyph,
+            (x, 9, OSD_W_DP, 22),
+            ui::ICON_ROW,
+            false,
+            glyph_color,
+        );
         let (track_x, track_y, track_w, track_h) = (x + 15, 36i32, 14u32, 98u32);
-        draw_rounded_rect(&mut self.frame, track_x, track_y, track_w, track_h, 7, scheme.raised, [0; 4]);
+        draw_rounded_rect(
+            &mut self.frame,
+            track_x,
+            track_y,
+            track_w,
+            track_h,
+            7,
+            scheme.raised,
+            [0; 4],
+        );
         let fill_h = ((track_h as f32) * (level.min(100) as f32 / 100.0)).round() as u32;
         if fill_h > 0 && !dimmed {
             let fill_y = track_y + (track_h - fill_h) as i32;

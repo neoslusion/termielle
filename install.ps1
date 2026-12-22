@@ -18,14 +18,14 @@
     uses to reverse everything exactly.
 
     Usage:
-        irm https://github.com/neoslusion/termielle/releases/latest/download/install.ps1 | iex
+        irm https://raw.githubusercontent.com/neoslusion/termielle/main/install.ps1 | iex
 
     Options (via $args or -Repo): pass -Repo owner/name to override the
     source repository, -NoStart to skip launching Termielle, -NoTask to
     skip the crash-watchdog scheduled task, -NoPath to skip the PATH entry.
 
 .EXAMPLE
-    irm https://github.com/neoslusion/termielle/releases/latest/download/install.ps1 | iex
+    irm https://raw.githubusercontent.com/neoslusion/termielle/main/install.ps1 | iex
 #>
 #Requires -Version 7
 
@@ -39,14 +39,16 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# `#Requires` does nothing when the script is piped into iex.
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    throw 'Termielle needs PowerShell 7. Install it (winget install Microsoft.PowerShell), then run this command in pwsh.'
+}
 $ProgressPreference = 'SilentlyContinue'
 
 $asset = 'termielle-windows-x64.zip'
 if (-not $BaseUrl) {
     $BaseUrl = "https://github.com/$Repo/releases/latest/download"
 }
-$zipUrl = "$BaseUrl/$asset"
-$shaUrl = "$BaseUrl/$asset.sha256"
 
 $dest = Join-Path $env:LOCALAPPDATA 'Termielle'
 $bin = Join-Path $dest 'bin'
@@ -203,13 +205,9 @@ try {
     New-Item -ItemType Directory -Force -Path $temp | Out-Null
 
     Write-Step "Downloading $asset from $Repo"
-    Invoke-WebRequest -Uri $zipUrl -OutFile $zip
-    $shaResponse = Invoke-WebRequest -Uri $shaUrl -UseBasicParsing
-    $expected = if ($shaResponse.Content -is [string]) {
-        $shaResponse.Content.Trim()
-    } else {
-        [System.Text.Encoding]::UTF8.GetString($shaResponse.Content).Trim()
-    }
+    Invoke-WebRequest -Uri "$BaseUrl/$asset" -OutFile $zip
+    Invoke-WebRequest -Uri "$BaseUrl/$asset.sha256" -OutFile "$zip.sha256"
+    $expected = (Get-Content -Raw -LiteralPath "$zip.sha256").Trim()
 
     Write-Step 'Verifying SHA256 checksum'
     $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash

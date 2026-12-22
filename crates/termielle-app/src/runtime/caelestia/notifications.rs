@@ -15,9 +15,7 @@ use crate::runtime::layered::present_layered;
 use crate::theme::wallpaper::CaelestiaScheme;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_HAND, LoadCursorW,
     MA_NOACTIVATE, PostThreadMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
@@ -27,9 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use super::ui::{self, icon};
 use super::anim::{DrawerAnimator, slide_offset_px};
 use super::truncate_chars;
+use super::ui::{self, icon};
 
 const NOTIF_CLASS: PCWSTR = w!("TermielleCaelestiaNotifs");
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -234,7 +232,11 @@ pub(crate) fn set_dnd(enabled: bool) {
     if DND_TOAST.load(Ordering::Relaxed) {
         push_status_toast(
             "Do Not Disturb",
-            if enabled { "On: notifications go to the sidebar quietly" } else { "Off" },
+            if enabled {
+                "On: notifications go to the sidebar quietly"
+            } else {
+                "Off"
+            },
         );
     }
 }
@@ -253,7 +255,9 @@ pub(crate) fn push_status_toast(title: impl Into<String>, body: impl Into<String
 pub(crate) fn newest_toast() -> Option<(u64, String, String)> {
     let mut q = queue().lock().ok()?;
     q.expire(Instant::now());
-    q.items.first().map(|t| (t.id, t.title.clone(), t.body.clone()))
+    q.items
+        .first()
+        .map(|t| (t.id, t.title.clone(), t.body.clone()))
 }
 
 /// Records a notification in the history and, unless Do Not Disturb is on,
@@ -521,6 +525,7 @@ impl NotificationStack {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn poll_and_render(
         &mut self,
         enabled: bool,
@@ -610,7 +615,14 @@ impl NotificationStack {
                 false,
                 scheme.secondary,
             );
-            ui::centred(&mut self.frame, icon::CLOSE, (TOAST_W_DP as i32 - 28, y + 8, 20, 20), ui::ICON_TINY, false, scheme.secondary);
+            ui::centred(
+                &mut self.frame,
+                icon::CLOSE,
+                (TOAST_W_DP as i32 - 28, y + 8, 20, 20),
+                ui::ICON_TINY,
+                false,
+                scheme.secondary,
+            );
             self.hits.push(NotifHit {
                 target: NotifTarget::Dismiss(item.id),
                 x: 0,
@@ -625,7 +637,14 @@ impl NotificationStack {
             let cw = 92u32;
             let cx = TOAST_W_DP as i32 - cw as i32;
             let hovered = self.hovered == Some(NotifTarget::ClearAll);
-            ui::button(&mut self.frame, "Clear all", (cx, y, cw, CLEAR_ROW_H_DP), false, hovered, scheme);
+            ui::button(
+                &mut self.frame,
+                "Clear all",
+                (cx, y, cw, CLEAR_ROW_H_DP),
+                false,
+                hovered,
+                scheme,
+            );
             self.hits.push(NotifHit {
                 target: NotifTarget::ClearAll,
                 x: cx,

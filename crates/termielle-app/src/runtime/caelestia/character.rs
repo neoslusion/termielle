@@ -110,7 +110,10 @@ impl Character {
     }
 
     pub(super) fn frame(&self) -> Option<&FrameBuffer> {
-        self.clip(self.playing)?.frames.get(self.index).map(|f| &f.0)
+        self.clip(self.playing)?
+            .frames
+            .get(self.index)
+            .map(|f| &f.0)
     }
 
     /// Moves to the frame due now for `state`; true when the picture changed.
@@ -137,14 +140,21 @@ impl Character {
             self.started = Instant::now();
             changed = true;
         }
-        let index = self.clip(self.playing).map_or(0, |c| c.index_at(self.started.elapsed().as_millis()));
+        let index = self
+            .clip(self.playing)
+            .map_or(0, |c| c.index_at(self.started.elapsed().as_millis()));
         changed |= index != self.index;
         self.index = index;
         changed
     }
 
     fn clip(&self, state: VisualState) -> Option<&Clip> {
-        self.clips.iter().find(|c| c.0 == state)?.1.as_ref()?.as_ref()
+        self.clips
+            .iter()
+            .find(|c| c.0 == state)?
+            .1
+            .as_ref()?
+            .as_ref()
     }
 
     /// Decodes the clip for `state` in the background, once.
@@ -153,21 +163,30 @@ impl Character {
             return;
         }
         let (sender, height) = (self.channel.0.clone(), self.height);
-        let worker = std::thread::Builder::new().name("termielle-character".into()).spawn(move || {
-            let paths = crate::paths::RuntimePaths::current();
-            let clip = AssetCatalog::new(paths.asset_roots()).resolve(state).and_then(|path| {
-                Clip::load(&path, height).map_err(|e| eprintln!("character animation: {e}")).ok()
+        let worker = std::thread::Builder::new()
+            .name("termielle-character".into())
+            .spawn(move || {
+                let paths = crate::paths::RuntimePaths::current();
+                let clip = AssetCatalog::new(paths.asset_roots())
+                    .resolve(state)
+                    .and_then(|path| {
+                        Clip::load(&path, height)
+                            .map_err(|e| eprintln!("character animation: {e}"))
+                            .ok()
+                    });
+                let _ = sender.send((state, height, clip.filter(|c| !c.frames.is_empty())));
             });
-            let _ = sender.send((state, height, clip.filter(|c| !c.frames.is_empty())));
-        });
-        self.clips.push((state, if worker.is_ok() { None } else { Some(None) }));
+        self.clips
+            .push((state, if worker.is_ok() { None } else { Some(None) }));
     }
 }
 
 /// The first frame of a shipped animation, for previews and tests.
 #[cfg(test)]
 pub(super) fn sample(file: &str, height: u32) -> FrameBuffer {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets").join(file);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets")
+        .join(file);
     Clip::load(&path, height).unwrap().frames.remove(0).0
 }
 
@@ -189,8 +208,14 @@ mod tests {
             let clip = Clip::load(&catalog.resolve(state).unwrap(), 40).unwrap();
             assert!(clip.frames.len() > 1);
             assert_eq!(clip.frames[0].0.height, 40);
-            assert!(clip.frames[0].0.pixels_pbgra.iter().any(|v| *v > 0), "{state:?} is blank");
-            assert!(clip.frames.iter().any(|f| f.0 != clip.frames[0].0), "{state:?} stands still");
+            assert!(
+                clip.frames[0].0.pixels_pbgra.iter().any(|v| *v > 0),
+                "{state:?} is blank"
+            );
+            assert!(
+                clip.frames.iter().any(|f| f.0 != clip.frames[0].0),
+                "{state:?} stands still"
+            );
             // It loops: one full length later it is back at the first frame.
             assert_eq!(clip.index_at(0), 0);
             assert_eq!(clip.index_at(u128::from(clip.frames[0].1)), 1);

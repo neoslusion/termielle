@@ -14,14 +14,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use super::popout::PopoutKind;
+use super::services::{Clock, SystemStats};
+use super::ui::{self, icon};
 use crate::animation::FrameBuffer;
 use crate::animation::notch::draw_rounded_rect;
 use crate::runtime::layered::present_layered;
 use crate::runtime::wm::{self, WmCommand};
 use crate::theme::wallpaper::CaelestiaScheme;
-use super::ui::{self, icon};
-use super::popout::PopoutKind;
-use super::services::{Clock, SystemStats};
 use termielle_wm::snapshot::{MonitorId, WmSnapshot};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -298,7 +298,9 @@ fn wheel_action(
     }
     let up = delta > 0;
     if on_workspaces {
-        return scroll.workspaces.then_some(WheelAction::Workspace(if up { -1 } else { 1 }));
+        return scroll
+            .workspaces
+            .then_some(WheelAction::Workspace(if up { -1 } else { 1 }));
     }
     let step = if up { 10 } else { -10 };
     if upper_half {
@@ -485,12 +487,7 @@ impl VerticalBar {
                 }
                 false
             }
-            BarInputEvent::Leave => {
-                if self.hovered.take().is_some() {
-                    return true;
-                }
-                false
-            }
+            BarInputEvent::Leave => self.hovered.take().is_some(),
             BarInputEvent::Click(dx, dy) => {
                 let lx = (dx as f32 / scale).round() as i32;
                 let ly = (dy as f32 / scale).round() as i32;
@@ -515,11 +512,14 @@ impl VerticalBar {
                 unsafe {
                     let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &raw mut pt);
                 }
-                let (lx, ly) = ((pt.x as f32 / scale).round() as i32, (pt.y as f32 / scale).round() as i32);
-                let on_workspaces = self
-                    .hits
-                    .iter()
-                    .any(|z| matches!(z.target, HitTarget::Workspace(_) | HitTarget::Special(_)) && z.contains(lx, ly));
+                let (lx, ly) = (
+                    (pt.x as f32 / scale).round() as i32,
+                    (pt.y as f32 / scale).round() as i32,
+                );
+                let on_workspaces = self.hits.iter().any(|z| {
+                    matches!(z.target, HitTarget::Workspace(_) | HitTarget::Special(_))
+                        && z.contains(lx, ly)
+                });
                 let upper_half = pt.y < self.frame.height as i32 / 2;
                 self.focus_own_monitor();
                 match wheel_action(self.scroll, on_workspaces, upper_half, delta) {
@@ -533,7 +533,9 @@ impl VerticalBar {
                     }
                     Some(WheelAction::Volume(step)) => {
                         if let Ok(v) = crate::bar::volume::try_query_volume() {
-                            let _ = crate::bar::volume::set_volume((i16::from(v.level) + i16::from(step)).clamp(0, 100) as u8);
+                            let _ = crate::bar::volume::set_volume(
+                                (i16::from(v.level) + i16::from(step)).clamp(0, 100) as u8,
+                            );
                         }
                     }
                     Some(WheelAction::Brightness(step)) => {
@@ -666,7 +668,14 @@ impl VerticalBar {
             };
             let border = ui::CLEAR;
             draw_rounded_rect(&mut self.frame, pad_x, cur_y, pill_w, h, 12, fill, border);
-            ui::centred(&mut self.frame, "✦", (pad_x, cur_y, pill_w, h), ui::ICON_ROW, true, scheme.accent);
+            ui::centred(
+                &mut self.frame,
+                "✦",
+                (pad_x, cur_y, pill_w, h),
+                ui::ICON_ROW,
+                true,
+                scheme.accent,
+            );
             self.hits.push(HitZone {
                 target: HitTarget::Launcher,
                 x: pad_x,
@@ -713,7 +722,11 @@ impl VerticalBar {
             } else {
                 Vec::new()
             };
-            let slot_specs = if specials.is_empty() { slot_specs } else { Vec::new() };
+            let slot_specs = if specials.is_empty() {
+                slot_specs
+            } else {
+                Vec::new()
+            };
             for (i, name) in specials.iter().enumerate().take(usize::from(u8::MAX)) {
                 let target = HitTarget::Special(i as u8);
                 let sy = cur_y + inner_pad + i as i32 * 28;
@@ -728,11 +741,41 @@ impl VerticalBar {
                 } else {
                     scheme.raised
                 };
-                draw_rounded_rect(&mut self.frame, inner_x, sy, inner_w, 24, (inner_w / 2).min(12), fill, [0; 4]);
-                let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-                let color = if shown { scheme.on_accent } else { scheme.primary };
-                ui::centred(&mut self.frame, &letter, (inner_x, sy, inner_w, 24), ui::CAPTION, true, color);
-                self.hits.push(HitZone { target, x: pad_x, y: sy, w: pill_w, h: 24 });
+                draw_rounded_rect(
+                    &mut self.frame,
+                    inner_x,
+                    sy,
+                    inner_w,
+                    24,
+                    (inner_w / 2).min(12),
+                    fill,
+                    [0; 4],
+                );
+                let letter: String = name
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().collect())
+                    .unwrap_or_default();
+                let color = if shown {
+                    scheme.on_accent
+                } else {
+                    scheme.primary
+                };
+                ui::centred(
+                    &mut self.frame,
+                    &letter,
+                    (inner_x, sy, inner_w, 24),
+                    ui::CAPTION,
+                    true,
+                    color,
+                );
+                self.hits.push(HitZone {
+                    target,
+                    x: pad_x,
+                    y: sy,
+                    w: pill_w,
+                    h: 24,
+                });
             }
             for (id, sy, sh, active, occupied) in slot_specs {
                 let hovered = self.hovered == Some(HitTarget::Workspace(id));
@@ -769,7 +812,14 @@ impl VerticalBar {
                     );
                 }
                 let number_h = (ws_base_height(active, occupied) as u32).min(sh);
-                ui::centred(&mut self.frame, &id.to_string(), (inner_x, sy, inner_w, number_h), ui::CAPTION, active || occupied, text_col);
+                ui::centred(
+                    &mut self.frame,
+                    &id.to_string(),
+                    (inner_x, sy, inner_w, number_h),
+                    ui::CAPTION,
+                    active || occupied,
+                    text_col,
+                );
                 // App icons below the number, those that fit while the pill grows.
                 let icon_x = inner_x + (inner_w as i32 - WS_ICON_DP as i32) / 2;
                 let mut iy = sy + number_h as i32;
@@ -777,7 +827,14 @@ impl VerticalBar {
                     if iy + WS_ICON_DP as i32 > sy + sh as i32 {
                         break;
                     }
-                    crate::animation::notch::blit_scaled(&mut self.frame, icon, icon_x, iy, WS_ICON_DP, WS_ICON_DP);
+                    crate::animation::notch::blit_scaled(
+                        &mut self.frame,
+                        icon,
+                        icon_x,
+                        iy,
+                        WS_ICON_DP,
+                        WS_ICON_DP,
+                    );
                     iy += WS_ICON_STEP_DP as i32;
                 }
                 self.hits.push(HitZone {
@@ -858,7 +915,14 @@ impl VerticalBar {
                 },
                 ui::CLEAR,
             );
-            ui::centred(&mut self.frame, icon::POWER, (pad_x, bot_y, pill_w, h), ui::ICON, false, ui::danger(scheme));
+            ui::centred(
+                &mut self.frame,
+                icon::POWER,
+                (pad_x, bot_y, pill_w, h),
+                ui::ICON,
+                false,
+                ui::danger(scheme),
+            );
             self.hits.push(HitZone {
                 target: HitTarget::Power,
                 x: pad_x,
@@ -885,13 +949,38 @@ impl VerticalBar {
             let row_h = 24i32;
             let h = (rows.len() as i32 * row_h + 8) as u32;
             bot_y -= h as i32;
-            draw_rounded_rect(&mut self.frame, pad_x, bot_y, pill_w, h, 12, scheme.surface, ui::CLEAR);
+            draw_rounded_rect(
+                &mut self.frame,
+                pad_x,
+                bot_y,
+                pill_w,
+                h,
+                12,
+                scheme.surface,
+                ui::CLEAR,
+            );
             for (i, (target, glyph)) in rows.into_iter().enumerate() {
                 let y = bot_y + 4 + i as i32 * row_h;
                 if target.is_some() && self.hovered == target {
-                    draw_rounded_rect(&mut self.frame, pad_x + 3, y, pill_w - 6, row_h as u32, 9, scheme.selection, ui::CLEAR);
+                    draw_rounded_rect(
+                        &mut self.frame,
+                        pad_x + 3,
+                        y,
+                        pill_w - 6,
+                        row_h as u32,
+                        9,
+                        scheme.selection,
+                        ui::CLEAR,
+                    );
                 }
-                ui::centred(&mut self.frame, glyph, (pad_x, y, pill_w, row_h as u32), ui::ICON, false, scheme.primary);
+                ui::centred(
+                    &mut self.frame,
+                    glyph,
+                    (pad_x, y, pill_w, row_h as u32),
+                    ui::ICON,
+                    false,
+                    scheme.primary,
+                );
                 if let Some(target) = target {
                     self.hits.push(HitZone {
                         target,
@@ -916,7 +1005,16 @@ impl VerticalBar {
             if rows > 0 {
                 let h = (rows as i32 * row_h + 8) as u32;
                 bot_y -= h as i32;
-                draw_rounded_rect(&mut self.frame, pad_x, bot_y, pill_w, h, 12, scheme.surface, ui::CLEAR);
+                draw_rounded_rect(
+                    &mut self.frame,
+                    pad_x,
+                    bot_y,
+                    pill_w,
+                    h,
+                    12,
+                    scheme.surface,
+                    ui::CLEAR,
+                );
                 let frame = &mut self.frame;
                 let hovered = self.hovered;
                 let icon_x = pad_x + (pill_w as i32 - icon_dp as i32) / 2;
@@ -926,10 +1024,21 @@ impl VerticalBar {
                     }
                     let y = bot_y + 4 + shown.len() as i32 * row_h;
                     if hovered == Some(HitTarget::Tray(index as u16)) {
-                        draw_rounded_rect(frame, pad_x + 3, y, pill_w - 6, row_h as u32, 9, scheme.selection, ui::CLEAR);
+                        draw_rounded_rect(
+                            frame,
+                            pad_x + 3,
+                            y,
+                            pill_w - 6,
+                            row_h as u32,
+                            9,
+                            scheme.selection,
+                            ui::CLEAR,
+                        );
                     }
                     let top = y + (row_h - icon_dp as i32) / 2;
-                    crate::animation::notch::blit_scaled(frame, image, icon_x, top, icon_dp, icon_dp);
+                    crate::animation::notch::blit_scaled(
+                        frame, image, icon_x, top, icon_dp, icon_dp,
+                    );
                     shown.push((index, y));
                 });
                 for (index, y) in shown {
@@ -964,8 +1073,22 @@ impl VerticalBar {
                 },
                 ui::CLEAR,
             );
-            ui::centred(&mut self.frame, &format!("{mem_pct}%"), (pad_x, bot_y + 21, pill_w, 16), ui::CAPTION, false, scheme.primary);
-            ui::centred(&mut self.frame, icon::MEMORY, (pad_x, bot_y + 6, pill_w, 16), ui::ICON, false, scheme.accent_secondary);
+            ui::centred(
+                &mut self.frame,
+                &format!("{mem_pct}%"),
+                (pad_x, bot_y + 21, pill_w, 16),
+                ui::CAPTION,
+                false,
+                scheme.primary,
+            );
+            ui::centred(
+                &mut self.frame,
+                icon::MEMORY,
+                (pad_x, bot_y + 6, pill_w, 16),
+                ui::ICON,
+                false,
+                scheme.accent_secondary,
+            );
             if let Some(pct) = bat_pct {
                 let bat_col = if pct <= 15 && !charging {
                     ui::danger(scheme)
@@ -974,8 +1097,22 @@ impl VerticalBar {
                 } else {
                     scheme.primary
                 };
-                ui::centred(&mut self.frame, &format!("{pct}%"), (pad_x, bot_y + 58, pill_w, 16), ui::CAPTION, false, bat_col);
-                ui::centred(&mut self.frame, icon::BATTERY, (pad_x, bot_y + 43, pill_w, 16), ui::ICON, false, bat_col);
+                ui::centred(
+                    &mut self.frame,
+                    &format!("{pct}%"),
+                    (pad_x, bot_y + 58, pill_w, 16),
+                    ui::CAPTION,
+                    false,
+                    bat_col,
+                );
+                ui::centred(
+                    &mut self.frame,
+                    icon::BATTERY,
+                    (pad_x, bot_y + 43, pill_w, 16),
+                    ui::ICON,
+                    false,
+                    bat_col,
+                );
             }
             self.hits.push(HitZone {
                 target: HitTarget::System,
@@ -1006,8 +1143,22 @@ impl VerticalBar {
                 },
                 ui::CLEAR,
             );
-            ui::centred(&mut self.frame, &format!("{hh:02}"), (pad_x, bot_y + 3, pill_w, 20), ui::TITLE, true, scheme.primary);
-            ui::centred(&mut self.frame, &format!("{mm:02}"), (pad_x, bot_y + 22, pill_w, 20), ui::TITLE, true, scheme.accent);
+            ui::centred(
+                &mut self.frame,
+                &format!("{hh:02}"),
+                (pad_x, bot_y + 3, pill_w, 20),
+                ui::TITLE,
+                true,
+                scheme.primary,
+            );
+            ui::centred(
+                &mut self.frame,
+                &format!("{mm:02}"),
+                (pad_x, bot_y + 22, pill_w, 20),
+                ui::TITLE,
+                true,
+                scheme.accent,
+            );
             self.hits.push(HitZone {
                 target: HitTarget::Clock,
                 x: pad_x,
@@ -1025,9 +1176,25 @@ impl VerticalBar {
             if len_dp >= 40 {
                 if self.hovered == Some(HitTarget::Title) {
                     let h = (icon_h + 4 + len_dp) as u32;
-                    draw_rounded_rect(&mut self.frame, pad_x, cur_y, pill_w, h, 12, scheme.raised, ui::CLEAR);
+                    draw_rounded_rect(
+                        &mut self.frame,
+                        pad_x,
+                        cur_y,
+                        pill_w,
+                        h,
+                        12,
+                        scheme.raised,
+                        ui::CLEAR,
+                    );
                 }
-                ui::centred(&mut self.frame, icon::WINDOW, (pad_x, cur_y, pill_w, icon_h as u32), ui::ICON, false, scheme.primary);
+                ui::centred(
+                    &mut self.frame,
+                    icon::WINDOW,
+                    (pad_x, cur_y, pill_w, icon_h as u32),
+                    ui::ICON,
+                    false,
+                    scheme.primary,
+                );
                 let text = if title.is_empty() { "Desktop" } else { title };
                 let x = pad_x + (pill_w as i32 - TITLE_LINE_DP as i32) / 2;
                 let y = cur_y + icon_h + 4;
@@ -1083,7 +1250,10 @@ impl VerticalBar {
         };
         let zone = self.hits.iter().find(|z| Some(z.target) == self.hovered)?;
         let centre_dp = zone.y as f32 + zone.h as f32 / 2.0;
-        Some((kind, self.last_top + (centre_dp * self.last_scale).round() as i32))
+        Some((
+            kind,
+            self.last_top + (centre_dp * self.last_scale).round() as i32,
+        ))
     }
 }
 
@@ -1108,7 +1278,14 @@ fn draw_vertical_title(
         (TITLE_LINE_DP as f32 * scale).round() as u32,
         scale,
     );
-    ui::text(&mut strip, text, (0, 0, len_dp, TITLE_LINE_DP), ui::CAPTION, false, color);
+    ui::text(
+        &mut strip,
+        text,
+        (0, 0, len_dp, TITLE_LINE_DP),
+        ui::CAPTION,
+        false,
+        color,
+    );
     blit_rotated_cw(
         frame,
         &strip,
@@ -1140,7 +1317,8 @@ fn blit_rotated_cw(dst: &mut FrameBuffer, src: &FrameBuffer, x: i32, y: i32) {
             let d = ((dy * dw + dx) * 4) as usize;
             for c in 0..4 {
                 let under = u32::from(dst.pixels_pbgra[d + c]) * (255 - a) / 255;
-                dst.pixels_pbgra[d + c] = (u32::from(src.pixels_pbgra[s + c]) + under).min(255) as u8;
+                dst.pixels_pbgra[d + c] =
+                    (u32::from(src.pixels_pbgra[s + c]) + under).min(255) as u8;
             }
         }
     }
@@ -1216,10 +1394,16 @@ mod special_tests {
 
     #[test]
     fn special_list_adds_the_shown_empty_scratchpad() {
-        let mut snap = WmSnapshot { special_workspaces: vec!["music".into()], ..WmSnapshot::default() };
+        let mut snap = WmSnapshot {
+            special_workspaces: vec!["music".into()],
+            ..WmSnapshot::default()
+        };
         assert_eq!(special_list(&snap), vec!["music".to_string()]);
         snap.active_special_workspace = Some("special".into());
-        assert_eq!(special_list(&snap), vec!["music".to_string(), "special".to_string()]);
+        assert_eq!(
+            special_list(&snap),
+            vec!["music".to_string(), "special".to_string()]
+        );
         snap.active_special_workspace = Some("music".into());
         assert_eq!(special_list(&snap), vec!["music".to_string()]);
     }
@@ -1233,11 +1417,27 @@ mod wheel_tests {
     #[test]
     fn wheel_switches_workspaces_then_volume_above_and_brightness_below() {
         let all = BarScroll::default();
-        assert_eq!(wheel_action(all, true, true, 120), Some(WheelAction::Workspace(-1)));
-        assert_eq!(wheel_action(all, true, false, -120), Some(WheelAction::Workspace(1)));
-        assert_eq!(wheel_action(all, false, true, 120), Some(WheelAction::Volume(10)));
-        assert_eq!(wheel_action(all, false, false, -120), Some(WheelAction::Brightness(-10)));
-        let none = BarScroll { workspaces: false, volume: false, brightness: false };
+        assert_eq!(
+            wheel_action(all, true, true, 120),
+            Some(WheelAction::Workspace(-1))
+        );
+        assert_eq!(
+            wheel_action(all, true, false, -120),
+            Some(WheelAction::Workspace(1))
+        );
+        assert_eq!(
+            wheel_action(all, false, true, 120),
+            Some(WheelAction::Volume(10))
+        );
+        assert_eq!(
+            wheel_action(all, false, false, -120),
+            Some(WheelAction::Brightness(-10))
+        );
+        let none = BarScroll {
+            workspaces: false,
+            volume: false,
+            brightness: false,
+        };
         assert_eq!(wheel_action(none, true, true, 120), None);
         assert_eq!(wheel_action(all, false, true, 0), None);
     }
@@ -1266,15 +1466,45 @@ mod tests {
         bar.last_scale = 1.5;
         bar.last_top = 100;
         bar.hits = vec![
-            HitZone { target: HitTarget::Sound, x: 6, y: 600, w: 36, h: 24 },
-            HitZone { target: HitTarget::Network, x: 6, y: 624, w: 36, h: 24 },
-            HitZone { target: HitTarget::System, x: 6, y: 500, w: 36, h: 54 },
-            HitZone { target: HitTarget::Clock, x: 6, y: 700, w: 36, h: 46 },
+            HitZone {
+                target: HitTarget::Sound,
+                x: 6,
+                y: 600,
+                w: 36,
+                h: 24,
+            },
+            HitZone {
+                target: HitTarget::Network,
+                x: 6,
+                y: 624,
+                w: 36,
+                h: 24,
+            },
+            HitZone {
+                target: HitTarget::System,
+                x: 6,
+                y: 500,
+                w: 36,
+                h: 54,
+            },
+            HitZone {
+                target: HitTarget::Clock,
+                x: 6,
+                y: 700,
+                w: 36,
+                h: 46,
+            },
         ];
         let cases = [
             (Some(HitTarget::Sound), Some((PopoutKind::Sound, 100 + 918))),
-            (Some(HitTarget::Network), Some((PopoutKind::Network, 100 + 954))),
-            (Some(HitTarget::System), Some((PopoutKind::Battery, 100 + 791))),
+            (
+                Some(HitTarget::Network),
+                Some((PopoutKind::Network, 100 + 954)),
+            ),
+            (
+                Some(HitTarget::System),
+                Some((PopoutKind::Battery, 100 + 791)),
+            ),
             (Some(HitTarget::Clock), None),
             (None, None),
         ];
@@ -1289,7 +1519,7 @@ mod tests {
         let mut src = FrameBuffer::default();
         src.resize_cleared(3, 2, 1.0);
         // Top-right source pixel lands at the bottom-right of the turned image.
-        let s = ((0 * 3 + 2) * 4) as usize;
+        let s = 2 * 4;
         src.pixels_pbgra[s..s + 4].copy_from_slice(&[10, 20, 30, 255]);
         let mut dst = FrameBuffer::default();
         dst.resize_cleared(10, 10, 1.0);
@@ -1308,7 +1538,10 @@ mod tests {
             let (x0, y0, x1, y1) = ink_bounds(&frame).expect("title drew nothing");
             assert!(x0 >= 15 && x1 < 15 + TITLE_LINE_DP, "x {x0}..{x1}");
             assert!(y0 >= 40 && y1 < 240, "y {y0}..{y1}");
-            assert!(y1 - y0 > 2 * (x1 - x0), "text should run down: {x0},{y0}..{x1},{y1}");
+            assert!(
+                y1 - y0 > 2 * (x1 - x0),
+                "text should run down: {x0},{y0}..{x1},{y1}"
+            );
         }
     }
 }

@@ -26,7 +26,11 @@ pub(super) struct Drawer {
 }
 
 impl Drawer {
-    pub(super) fn new(class: PCWSTR, wndproc: WNDPROC, slide: (f32, f32)) -> windows::core::Result<Self> {
+    pub(super) fn new(
+        class: PCWSTR,
+        wndproc: WNDPROC,
+        slide: (f32, f32),
+    ) -> windows::core::Result<Self> {
         let instance: HINSTANCE = unsafe { GetModuleHandleW(None)?.into() };
         let wc = WNDCLASSW {
             lpfnWndProc: wndproc,
@@ -37,7 +41,20 @@ impl Drawer {
         let ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         let hwnd = unsafe {
             let _ = RegisterClassW(&wc);
-            CreateWindowExW(ex_style, class, w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None)?
+            CreateWindowExW(
+                ex_style,
+                class,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?
         };
         Ok(Self {
             hwnd,

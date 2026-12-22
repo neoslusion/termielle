@@ -10,9 +10,9 @@
 //!   `>layout`, `>dashboard`, `>session`, `>reload`)
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,12 +21,12 @@ use crate::animation::FrameBuffer;
 use crate::animation::notch::{blit_rounded, draw_rounded_rect};
 use crate::launcher::calc;
 use crate::launcher::files::{FileSearch, FolderSettings};
-use termielle_wm::dotfiles::LauncherSize;
-use std::os::windows::ffi::OsStrExt as _;
 use crate::runtime::layered::present_layered;
 use crate::runtime::wm::{self, WmCommand};
 use crate::theme::wallpaper::CaelestiaScheme;
+use std::os::windows::ffi::OsStrExt as _;
 use termielle_core::{load_config, save_config_atomic};
+use termielle_wm::dotfiles::LauncherSize;
 use termielle_wm::schemes::PRESETS;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Com::{
@@ -61,8 +61,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use super::ui::{self, icon};
 use super::anim::{DrawerAnimator, slide_offset_px};
+use super::ui::{self, icon};
 
 const LAUNCHER_CLASS: PCWSTR = w!("TermielleCaelestiaLauncher");
 const LAUNCHER_SLIDE_DP: f32 = 20.0;
@@ -191,7 +191,10 @@ fn push_launcher_event(ev: LauncherEvent) {
 /// A button press outside the open launcher closes it. The click still
 /// reaches what was clicked.
 unsafe extern "system" fn outside_click_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let press = matches!(wparam.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
+    let press = matches!(
+        wparam.0 as u32,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+    );
     if code == HC_ACTION as i32 && press {
         let pt = unsafe { (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt };
         let hwnd = LAUNCHER_HWND.with(|c| *c.borrow());
@@ -361,8 +364,11 @@ pub(crate) struct CaelestiaLauncher {
     size: LauncherSize,
 }
 
+/// A search's generation and the name and path of each match.
+type FileReply = (u64, Vec<(String, PathBuf)>);
+
 /// The newest file index reply, taken by the shell thread when woken.
-static FILE_REPLY: Mutex<Option<(u64, Vec<(String, PathBuf)>)>> = Mutex::new(None);
+static FILE_REPLY: Mutex<Option<FileReply>> = Mutex::new(None);
 
 type Thumbs = Arc<Mutex<HashMap<ThumbKey, Option<FrameBuffer>>>>;
 
@@ -602,7 +608,10 @@ impl CaelestiaLauncher {
         if unsafe { GetForegroundWindow() } == self.hwnd {
             self.focus_tries = 0;
         } else if self.focus_tries >= MAX_TRIES {
-            crate::runtime::log_window_error(crate::log::LogEvent::FocusFailed, i32::from(MAX_TRIES));
+            crate::runtime::log_window_error(
+                crate::log::LogEvent::FocusFailed,
+                i32::from(MAX_TRIES),
+            );
             self.focus_tries = 0;
         } else {
             self.focus_tries += 1;
@@ -838,15 +847,12 @@ impl CaelestiaLauncher {
             LauncherAction::CalcCopy(formatted) => {
                 copy_text_to_clipboard(&formatted);
             }
-            LauncherAction::Scheme(id) => {
-                match super::theming::choose_scheme(id) {
-                    Ok(_) => super::push_notification(
-                        "Theme Applied",
-                        format!("Caelestia scheme: {id}"),
-                    ),
-                    Err(error) => super::push_notification("Theme Not Applied", error),
+            LauncherAction::Scheme(id) => match super::theming::choose_scheme(id) {
+                Ok(_) => {
+                    super::push_notification("Theme Applied", format!("Caelestia scheme: {id}"))
                 }
-            }
+                Err(error) => super::push_notification("Theme Not Applied", error),
+            },
             LauncherAction::SyncWallpaper => {
                 super::theming::spawn_sync_wallpaper();
             }
@@ -888,7 +894,10 @@ impl CaelestiaLauncher {
             LauncherAction::RandomWallpaper => {
                 let walls = list_wallpapers();
                 if walls.is_empty() {
-                    super::push_notification("No wallpapers found", "Put images in Pictures\\Wallpapers");
+                    super::push_notification(
+                        "No wallpapers found",
+                        "Put images in Pictures\\Wallpapers",
+                    );
                 } else {
                     let pick = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -901,7 +910,10 @@ impl CaelestiaLauncher {
             LauncherAction::Run(command) => {
                 if let Some((program, args)) = command.split_first() {
                     if let Err(err) = std::process::Command::new(program).args(args).spawn() {
-                        super::push_notification("Launcher action failed", format!("{program}: {err}"));
+                        super::push_notification(
+                            "Launcher action failed",
+                            format!("{program}: {err}"),
+                        );
                     }
                 }
             }
@@ -1059,7 +1071,10 @@ impl CaelestiaLauncher {
             }
             out.push(LauncherEntry {
                 title: name.clone(),
-                subtitle: path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+                subtitle: path
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
                 badge: "File",
                 action: LauncherAction::OpenFile(path.clone()),
             });
@@ -1170,7 +1185,14 @@ fn paint_launcher_surface(
         } else {
             "Nothing found. Try a sum like 12*4, or > for commands"
         };
-        ui::text(frame, empty_msg, (pad + 10, pad, inner_w.saturating_sub(20), row_h), ui::TITLE, false, scheme.secondary);
+        ui::text(
+            frame,
+            empty_msg,
+            (pad + 10, pad, inner_w.saturating_sub(20), row_h),
+            ui::TITLE,
+            false,
+            scheme.secondary,
+        );
     } else {
         for (idx, entry) in results.iter().enumerate() {
             let ry = pad + (idx as i32) * (row_h as i32);
@@ -1178,13 +1200,29 @@ fn paint_launcher_surface(
             let is_hov = hovered == Some(idx);
 
             if is_sel || is_hov {
-                let bg = if is_sel { scheme.selection } else { scheme.surface };
-                ui::fill(frame, (pad, ry + 2, inner_w, row_h.saturating_sub(4)), 14, bg);
+                let bg = if is_sel {
+                    scheme.selection
+                } else {
+                    scheme.surface
+                };
+                ui::fill(
+                    frame,
+                    (pad, ry + 2, inner_w, row_h.saturating_sub(4)),
+                    14,
+                    bg,
+                );
             }
 
             let badge_w = 72u32;
             let badge_x = pad + inner_w as i32 - badge_w as i32 - 16;
-            ui::right(frame, entry.badge, (badge_x, ry, badge_w, row_h), ui::CAPTION, false, scheme.secondary);
+            ui::right(
+                frame,
+                entry.badge,
+                (badge_x, ry, badge_w, row_h),
+                ui::CAPTION,
+                false,
+                scheme.secondary,
+            );
 
             // Wallpaper rows lead with the image's thumbnail.
             let mut text_x = pad + 14;
@@ -1200,21 +1238,56 @@ fn paint_launcher_surface(
                 // App rows lead with the app's icon once it has loaded.
                 let ty = ry + ((row_h - APP_ICON_DP) / 2) as i32;
                 match thumbs.get(&ThumbKey::App(idlist.clone())) {
-                    Some(Some(image)) => crate::animation::notch::blit_scaled(frame, image, text_x, ty, APP_ICON_DP, APP_ICON_DP),
+                    Some(Some(image)) => crate::animation::notch::blit_scaled(
+                        frame,
+                        image,
+                        text_x,
+                        ty,
+                        APP_ICON_DP,
+                        APP_ICON_DP,
+                    ),
                     // The app has no icon of its own.
-                    Some(None) => ui::centred(frame, icon::WINDOW, (text_x, ry, APP_ICON_DP, row_h), ui::ICON_ROW, false, scheme.accent),
+                    Some(None) => ui::centred(
+                        frame,
+                        icon::WINDOW,
+                        (text_x, ry, APP_ICON_DP, row_h),
+                        ui::ICON_ROW,
+                        false,
+                        scheme.accent,
+                    ),
                     None => {}
                 }
                 text_x += APP_ICON_DP as i32 + 12;
             } else {
-                ui::centred(frame, badge_icon(entry.badge), (text_x, ry, APP_ICON_DP, row_h), ui::ICON_ROW, false, scheme.accent);
+                ui::centred(
+                    frame,
+                    badge_icon(entry.badge),
+                    (text_x, ry, APP_ICON_DP, row_h),
+                    ui::ICON_ROW,
+                    false,
+                    scheme.accent,
+                );
                 text_x += APP_ICON_DP as i32 + 12;
             }
 
             let text_w = (badge_x - text_x - 8).max(40) as u32;
             let line = ry + row_h as i32 / 2;
-            ui::text(frame, &entry.title, (text_x, line - 19, text_w, 20), ui::TITLE, is_sel, scheme.primary);
-            ui::text(frame, &entry.subtitle, (text_x, line + 1, text_w, 17), ui::CAPTION, false, scheme.secondary);
+            ui::text(
+                frame,
+                &entry.title,
+                (text_x, line - 19, text_w, 20),
+                ui::TITLE,
+                is_sel,
+                scheme.primary,
+            );
+            ui::text(
+                frame,
+                &entry.subtitle,
+                (text_x, line + 1, text_w, 17),
+                ui::CAPTION,
+                false,
+                scheme.secondary,
+            );
 
             row_hits.push(RowHit {
                 x: pad,
@@ -1229,12 +1302,33 @@ fn paint_launcher_surface(
     let search_y = h_dp as i32 - pad - SEARCH_BAR_H_DP as i32;
     let bar = (pad, search_y, inner_w, SEARCH_BAR_H_DP);
     ui::fill(frame, bar, SEARCH_BAR_H_DP / 2, scheme.surface);
-    ui::centred(frame, icon::SEARCH, (pad + 12, search_y, 24, SEARCH_BAR_H_DP), ui::ICON_ROW, false, scheme.accent);
+    ui::centred(
+        frame,
+        icon::SEARCH,
+        (pad + 12, search_y, 24, SEARCH_BAR_H_DP),
+        ui::ICON_ROW,
+        false,
+        scheme.accent,
+    );
     let input = (pad + 48, search_y, inner_w - 68, SEARCH_BAR_H_DP);
     if query.is_empty() {
-        ui::text(frame, "Search apps and files, or type > for commands", input, ui::TITLE, false, scheme.secondary);
+        ui::text(
+            frame,
+            "Search apps and files, or type > for commands",
+            input,
+            ui::TITLE,
+            false,
+            scheme.secondary,
+        );
     } else {
-        ui::text(frame, &format!("{query}|"), input, ui::TITLE, false, scheme.primary);
+        ui::text(
+            frame,
+            &format!("{query}|"),
+            input,
+            ui::TITLE,
+            false,
+            scheme.primary,
+        );
     }
 }
 
@@ -1271,10 +1365,15 @@ pub(crate) fn take_thumbs_ready() -> bool {
 fn read_app_icon(idlist: &[u8]) -> Option<FrameBuffer> {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-    use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromIDList, SIIGBF_ICONONLY};
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromIDList, SIIGBF_ICONONLY,
+    };
     let factory: IShellItemImageFactory =
         unsafe { SHCreateItemFromIDList(idlist.as_ptr().cast::<ITEMIDLIST>()) }.ok()?;
-    let size = SIZE { cx: APP_ICON_PX, cy: APP_ICON_PX };
+    let size = SIZE {
+        cx: APP_ICON_PX,
+        cy: APP_ICON_PX,
+    };
     let bitmap = unsafe { factory.GetImage(size, SIIGBF_ICONONLY) }.ok()?;
     crate::tasks::frame_from_bitmap(bitmap, APP_ICON_PX)
 }
@@ -1287,7 +1386,10 @@ fn read_thumbnail(path: &Path) -> Option<FrameBuffer> {
     let wide = crate::win_util::encode_wide(&path.to_string_lossy());
     let factory: IShellItemImageFactory =
         unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }.ok()?;
-    let size = SIZE { cx: THUMB_PX.0, cy: THUMB_PX.1 };
+    let size = SIZE {
+        cx: THUMB_PX.0,
+        cy: THUMB_PX.1,
+    };
     let bitmap = unsafe { factory.GetImage(size, SIIGBF_RESIZETOFIT) }.ok()?;
     let frame = crate::tasks::frame_from_bitmap(bitmap, 512)?;
     Some(crop_to_aspect(&frame, THUMB_DP.0, THUMB_DP.1))
@@ -1308,7 +1410,8 @@ fn crop_to_aspect(src: &FrameBuffer, aw: u32, ah: u32) -> FrameBuffer {
     for row in 0..ch {
         let s = (((y0 + row) * w + x0) * 4) as usize;
         let d = (row * cw * 4) as usize;
-        out.pixels_pbgra[d..d + cw as usize * 4].copy_from_slice(&src.pixels_pbgra[s..s + cw as usize * 4]);
+        out.pixels_pbgra[d..d + cw as usize * 4]
+            .copy_from_slice(&src.pixels_pbgra[s..s + cw as usize * 4]);
     }
     out
 }
@@ -1325,16 +1428,19 @@ fn list_wallpapers() -> Vec<PathBuf> {
     if !mine.is_empty() {
         return mine;
     }
-    let windir = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let windir =
+        std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     images_in(&windir.join("Web").join("Wallpaper"))
 }
 
 /// Image files in `root` and its direct subfolders, sorted by path.
 fn images_in(root: &Path) -> Vec<PathBuf> {
     let is_image = |p: &Path| {
-        p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| WALLPAPER_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+        p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            WALLPAPER_EXTENSIONS
+                .iter()
+                .any(|x| e.eq_ignore_ascii_case(x))
+        })
     };
     let mut found = Vec::new();
     let mut dirs = vec![(root.to_path_buf(), 0)];
@@ -1364,10 +1470,21 @@ fn set_light_mode(light: bool) {
         HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
     };
     let value = u32::from(light).to_le_bytes();
-    let key = windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-    for name in [windows::core::w!("AppsUseLightTheme"), windows::core::w!("SystemUsesLightTheme")] {
+    let key =
+        windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    for name in [
+        windows::core::w!("AppsUseLightTheme"),
+        windows::core::w!("SystemUsesLightTheme"),
+    ] {
         let status = unsafe {
-            RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_DWORD.0, Some(value.as_ptr().cast()), 4)
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key,
+                name,
+                REG_DWORD.0,
+                Some(value.as_ptr().cast()),
+                4,
+            )
         };
         if status.is_err() {
             super::push_notification("Could not change light/dark mode", format!("{status:?}"));
@@ -1554,7 +1671,9 @@ fn enumerate_apps_folder() -> windows::core::Result<Vec<InstalledApp>> {
 /// Opens a document with its default app, if it is still there.
 fn open_file(path: &Path) -> windows::core::Result<()> {
     if !crate::launcher::files::available(path) {
-        return Err(windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(2)));
+        return Err(windows::core::Error::from_hresult(
+            windows::core::HRESULT::from_win32(2),
+        ));
     }
     let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     unsafe {
@@ -1610,6 +1729,67 @@ fn copy_text_to_clipboard(text: &str) {
     }
 }
 
+/// A launcher image with made-up results, for the design previews.
+#[cfg(test)]
+pub(super) fn sample_frame(scheme: CaelestiaScheme, scale: f32, query: &str) -> FrameBuffer {
+    let entry = |title: &str, subtitle: &str, badge, action| LauncherEntry {
+        title: title.to_owned(),
+        subtitle: subtitle.to_owned(),
+        badge,
+        action,
+    };
+    let results = if query == "zzz" {
+        Vec::new()
+    } else {
+        vec![
+            entry(
+                "Firefox",
+                "Application",
+                "App",
+                LauncherAction::App(vec![1]),
+            ),
+            entry("Files", "Application", "App", LauncherAction::App(vec![2])),
+            entry(
+                "Retile windows",
+                "Lay the current workspace out again",
+                "Command",
+                LauncherAction::Retile,
+            ),
+            entry(
+                "Tokyo Night",
+                "Colour scheme",
+                "Theme",
+                LauncherAction::Scheme("tokyonight"),
+            ),
+            entry(
+                "quarterly-report.docx",
+                "Documents",
+                "File",
+                LauncherAction::CalcCopy(String::new()),
+            ),
+        ]
+    };
+    let size = LauncherSize::default();
+    let (w, row_h) = (size.item_width + PAD_DP * 2, size.item_height);
+    let h = PAD_DP * 2 + results.len().max(1) as u32 * row_h + 10 + SEARCH_BAR_H_DP;
+    let mut frame = FrameBuffer::default();
+    paint_launcher_surface(
+        &mut frame,
+        &mut Vec::new(),
+        &results,
+        query,
+        0,
+        Some(2),
+        &HashMap::new(),
+        w,
+        h,
+        row_h,
+        scale,
+        scheme,
+    );
+    frame
+}
+
 #[cfg(test)]
 mod tests {
     /// A launcher with no window, showing `apps`, with `files` as the file
@@ -1618,7 +1798,11 @@ mod tests {
         use super::*;
         let apps = apps
             .iter()
-            .map(|name| InstalledApp { name: (*name).into(), lower: name.to_lowercase(), idlist: Vec::new() })
+            .map(|name| InstalledApp {
+                name: (*name).into(),
+                lower: name.to_lowercase(),
+                idlist: Vec::new(),
+            })
             .collect();
         CaelestiaLauncher {
             hwnd: HWND::default(),
@@ -1639,7 +1823,10 @@ mod tests {
             frame: FrameBuffer::default(),
             walls: None,
             // Fake apps have no shell item: their icon counts as already read.
-            thumbs: Arc::new(Mutex::new(HashMap::from([(ThumbKey::App(Vec::new()), None)]))),
+            thumbs: Arc::new(Mutex::new(HashMap::from([(
+                ThumbKey::App(Vec::new()),
+                None,
+            )]))),
             user_actions: Vec::new(),
             files: None,
             folders: FolderSettings::default(),
@@ -1655,12 +1842,26 @@ mod tests {
 
     #[test]
     fn matching_files_get_rows_below_the_apps() {
-        let apps = ["Report Tool", "Report Viewer", "Reporter", "Reports", "Reportly", "Reporting", "Reportage"];
-        let mut l = launcher_with(&apps, "report", &["report.docx", "report-old.pdf", "report.xlsx", "report.txt"]);
+        let apps = [
+            "Report Tool",
+            "Report Viewer",
+            "Reporter",
+            "Reports",
+            "Reportly",
+            "Reporting",
+            "Reportage",
+        ];
+        let mut l = launcher_with(
+            &apps,
+            "report",
+            &["report.docx", "report-old.pdf", "report.xlsx", "report.txt"],
+        );
         l.rebuild_results();
         let badges: Vec<&str> = l.results.iter().map(|e| e.badge).collect();
         assert_eq!(badges, ["App", "App", "App", "App", "File", "File", "File"]);
-        assert!(matches!(&l.results[4].action, super::LauncherAction::OpenFile(p) if p.ends_with("report.docx")));
+        assert!(
+            matches!(&l.results[4].action, super::LauncherAction::OpenFile(p) if p.ends_with("report.docx"))
+        );
         assert_eq!(l.results[4].subtitle, "C:\\Docs");
 
         // With no file matches the apps keep every row.
@@ -1682,11 +1883,17 @@ mod tests {
     #[test]
     fn a_file_reply_for_an_older_query_is_dropped() {
         let mut l = launcher_with(&["Notepad"], "note", &[]);
-        *super::FILE_REPLY.lock().unwrap() = Some((0, vec![("notes.txt".into(), "C:\\notes.txt".into())]));
+        *super::FILE_REPLY.lock().unwrap() =
+            Some((0, vec![("notes.txt".into(), "C:\\notes.txt".into())]));
         assert!(!l.take_file_results(), "reply 0 is older than request 1");
-        *super::FILE_REPLY.lock().unwrap() = Some((1, vec![("notes.txt".into(), "C:\\notes.txt".into())]));
+        *super::FILE_REPLY.lock().unwrap() =
+            Some((1, vec![("notes.txt".into(), "C:\\notes.txt".into())]));
         assert!(l.take_file_results());
-        assert!(l.results.iter().any(|e| e.badge == "File" && e.title == "notes.txt"));
+        assert!(
+            l.results
+                .iter()
+                .any(|e| e.badge == "File" && e.title == "notes.txt")
+        );
     }
 
     #[test]
@@ -1694,14 +1901,34 @@ mod tests {
         use super::{LauncherAction, map_command};
         use crate::bar::shell::ShellAction;
         let cmd = |w: &[&str]| map_command(&w.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        assert!(matches!(cmd(&["loginctl", "lock-session"]), Some(LauncherAction::Shell(ShellAction::Lock))));
-        assert!(matches!(cmd(&["poweroff"]), Some(LauncherAction::Shell(ShellAction::Shutdown))));
-        assert!(matches!(cmd(&["caelestia", "wallpaper", "-r"]), Some(LauncherAction::RandomWallpaper)));
-        assert!(matches!(cmd(&["autocomplete", "wallpaper"]), Some(LauncherAction::Query(">wallpaper "))));
-        assert!(matches!(cmd(&["autocomplete", "scheme"]), Some(LauncherAction::Query(">theme "))));
-        assert!(matches!(cmd(&["setMode", "dark"]), Some(LauncherAction::SetLightMode(false))));
+        assert!(matches!(
+            cmd(&["loginctl", "lock-session"]),
+            Some(LauncherAction::Shell(ShellAction::Lock))
+        ));
+        assert!(matches!(
+            cmd(&["poweroff"]),
+            Some(LauncherAction::Shell(ShellAction::Shutdown))
+        ));
+        assert!(matches!(
+            cmd(&["caelestia", "wallpaper", "-r"]),
+            Some(LauncherAction::RandomWallpaper)
+        ));
+        assert!(matches!(
+            cmd(&["autocomplete", "wallpaper"]),
+            Some(LauncherAction::Query(">wallpaper "))
+        ));
+        assert!(matches!(
+            cmd(&["autocomplete", "scheme"]),
+            Some(LauncherAction::Query(">theme "))
+        ));
+        assert!(matches!(
+            cmd(&["setMode", "dark"]),
+            Some(LauncherAction::SetLightMode(false))
+        ));
         assert!(cmd(&["autocomplete", "variant"]).is_none());
-        assert!(matches!(cmd(&["notepad.exe", "a.txt"]), Some(LauncherAction::Run(c)) if c == ["notepad.exe", "a.txt"]));
+        assert!(
+            matches!(cmd(&["notepad.exe", "a.txt"]), Some(LauncherAction::Run(c)) if c == ["notepad.exe", "a.txt"])
+        );
         assert!(cmd(&[]).is_none());
     }
 
@@ -1790,32 +2017,4 @@ mod tests {
         let out = crop_to_aspect(&wide, 2, 1);
         assert_eq!((out.width, out.height), (10, 5));
     }
-}
-
-/// A launcher image with made-up results, for the design previews.
-#[cfg(test)]
-pub(super) fn sample_frame(scheme: CaelestiaScheme, scale: f32, query: &str) -> FrameBuffer {
-    let entry = |title: &str, subtitle: &str, badge, action| LauncherEntry {
-        title: title.to_owned(),
-        subtitle: subtitle.to_owned(),
-        badge,
-        action,
-    };
-    let results = if query == "zzz" {
-        Vec::new()
-    } else {
-        vec![
-            entry("Firefox", "Application", "App", LauncherAction::App(vec![1])),
-            entry("Files", "Application", "App", LauncherAction::App(vec![2])),
-            entry("Retile windows", "Lay the current workspace out again", "Command", LauncherAction::Retile),
-            entry("Tokyo Night", "Colour scheme", "Theme", LauncherAction::Scheme("tokyonight")),
-            entry("quarterly-report.docx", "Documents", "File", LauncherAction::CalcCopy(String::new())),
-        ]
-    };
-    let size = LauncherSize::default();
-    let (w, row_h) = (size.item_width + PAD_DP * 2, size.item_height);
-    let h = PAD_DP * 2 + results.len().max(1) as u32 * row_h + 10 + SEARCH_BAR_H_DP;
-    let mut frame = FrameBuffer::default();
-    paint_launcher_surface(&mut frame, &mut Vec::new(), &results, query, 0, Some(2), &HashMap::new(), w, h, row_h, scale, scheme);
-    frame
 }

@@ -37,7 +37,6 @@ pub(crate) struct CtlServer {
 }
 
 impl CtlServer {
-
     pub(crate) fn spawn_with_callback(on_wake: impl Fn() + Send + 'static) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
@@ -220,7 +219,10 @@ fn handle_ctl_line(line: &str, on_wake: &dyn Fn()) -> String {
         "toggle-group" => format!(r#"{{"ok":{}}}"#, wm::dispatch(WmCommand::ToggleGroup)),
         "ungroup" => format!(r#"{{"ok":{}}}"#, wm::dispatch(WmCommand::Ungroup)),
         "cycle-group" => {
-            let delta = if parts.get(1).is_some_and(|s| *s == "b" || *s == "prev" || *s == "-1") {
+            let delta = if parts
+                .get(1)
+                .is_some_and(|s| *s == "b" || *s == "prev" || *s == "-1")
+            {
                 -1
             } else {
                 1
@@ -233,7 +235,10 @@ fn handle_ctl_line(line: &str, on_wake: &dyn Fn()) -> String {
             } else {
                 1
             };
-            format!(r#"{{"ok":{}}}"#, wm::dispatch(WmCommand::CycleWindow(delta)))
+            format!(
+                r#"{{"ok":{}}}"#,
+                wm::dispatch(WmCommand::CycleWindow(delta))
+            )
         }
         "cycle-layout" => format!(r#"{{"ok":{}}}"#, wm::dispatch(WmCommand::CycleLayout)),
         "layout" => match parts.get(1).and_then(|s| LayoutMode::parse(s)) {
@@ -355,7 +360,8 @@ fn handle_hypr_dispatch(args: &[&str]) -> String {
     } else {
         String::new()
     };
-    let cmd = termielle_wm::dotfiles::parse_dispatcher(verb, &rest).map(|a| wm::bind_action_to_cmd(&a));
+    let cmd =
+        termielle_wm::dotfiles::parse_dispatcher(verb, &rest).map(|a| wm::bind_action_to_cmd(&a));
     match cmd {
         Some(c) => format!(r#"{{"ok":{}}}"#, wm::dispatch(c)),
         None => format!(r#"{{"ok":false,"error":"unsupported hyprctl dispatch: {verb}"}}"#),

@@ -11,13 +11,13 @@ use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::services::{Clock, SystemStats};
 use crate::animation::FrameBuffer;
 use crate::animation::notch::blit_rounded_pixels;
 use crate::runtime::wm::{self, WmCommand};
 use crate::tasks::MediaInfo;
 use crate::tasks::transport::{self, Command as MediaCommand, Request as MediaRequest};
 use crate::theme::wallpaper::CaelestiaScheme;
-use super::services::{Clock, SystemStats};
 use termielle_wm::snapshot::WmSnapshot;
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::SystemInformation::GetTickCount64;
@@ -26,15 +26,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IDC_HAND, LoadCursorW,
-    MA_NOACTIVATE, PostThreadMessageW, SetCursor, WM_APP,
+    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostThreadMessageW, SetCursor, WM_APP,
     WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR,
 };
 use windows::core::{PCWSTR, w};
 
 use super::drawer::Drawer;
-use super::ui::{self, icon};
 use super::truncate_chars;
+use super::ui::{self, icon};
 
 const DASH_CLASS: PCWSTR = w!("TermielleCaelestiaDash");
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -216,7 +215,11 @@ unsafe extern "system" fn dash_wndproc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as u16) as i16;
-            push_dash_event(DashEvent::Wheel(signed_lo(lparam.0 as usize), signed_hi(lparam.0 as usize), delta));
+            push_dash_event(DashEvent::Wheel(
+                signed_lo(lparam.0 as usize),
+                signed_hi(lparam.0 as usize),
+                delta,
+            ));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -257,7 +260,12 @@ pub(crate) fn placement(monitor: RECT, scale: f32, left_inset_dp: u32, top_offse
     let avail_w = (monitor.right - monitor.left - left_px - edge_px).max(w_px);
     let left = monitor.left + left_px + (avail_w - w_px) / 2;
     let top = monitor.top + edge_px + (6.0 * scale).round() as i32;
-    RECT { left, top, right: left + w_px, bottom: top + h_px }
+    RECT {
+        left,
+        top,
+        right: left + w_px,
+        bottom: top + h_px,
+    }
 }
 
 pub(crate) struct DashboardDrawer {
@@ -400,10 +408,17 @@ impl DashboardDrawer {
                 // Wheel messages carry screen coordinates.
                 let mut pt = windows::Win32::Foundation::POINT { x: sx, y: sy };
                 unsafe {
-                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.win.hwnd, &raw mut pt);
+                    let _ =
+                        windows::Win32::Graphics::Gdi::ScreenToClient(self.win.hwnd, &raw mut pt);
                 }
-                let (lx, ly) = ((pt.x as f32 / scale).round() as i32, (pt.y as f32 / scale).round() as i32);
-                let on_calendar = self.hits.iter().any(|h| h.target == DashTarget::Calendar && h.contains(lx, ly));
+                let (lx, ly) = (
+                    (pt.x as f32 / scale).round() as i32,
+                    (pt.y as f32 / scale).round() as i32,
+                );
+                let on_calendar = self
+                    .hits
+                    .iter()
+                    .any(|h| h.target == DashTarget::Calendar && h.contains(lx, ly));
                 if on_calendar && delta != 0 {
                     self.month_offset += if delta > 0 { -1 } else { 1 };
                 }
@@ -438,14 +453,15 @@ impl DashboardDrawer {
                         true
                     }
                     Some(DashTarget::MediaSeek) => {
-                        let duration = self
-                            .media_slot
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.as_ref().and_then(|m| m.timeline.as_ref().map(|t| t.duration_ms)));
+                        let duration = self.media_slot.lock().ok().and_then(|g| {
+                            g.as_ref()
+                                .and_then(|m| m.timeline.as_ref().map(|t| t.duration_ms))
+                        });
                         if let (Some(h), Some(duration)) = (hit, duration) {
                             let ratio = ((lx - h.x) as f32 / h.w.max(1) as f32).clamp(0.0, 1.0);
-                            self.send_media_command(MediaCommand::Seek((duration as f32 * ratio) as u64));
+                            self.send_media_command(MediaCommand::Seek(
+                                (duration as f32 * ratio) as u64,
+                            ));
                         }
                         true
                     }
@@ -490,7 +506,9 @@ impl DashboardDrawer {
                     }
                     // Windows' own Weather app: the shell sends nothing out.
                     Some(DashTarget::Weather) => {
-                        let _ = std::process::Command::new("explorer.exe").arg("msnweather:").spawn();
+                        let _ = std::process::Command::new("explorer.exe")
+                            .arg("msnweather:")
+                            .spawn();
                         self.win.anim.close();
                         true
                     }
@@ -500,6 +518,7 @@ impl DashboardDrawer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render(
         &mut self,
         monitor: RECT,
@@ -553,7 +572,12 @@ impl DashboardDrawer {
         let (strip_w, strip_h, tab_w) = (432u32, 32u32, 106u32);
         let (strip_x, strip_y) = ((PANEL_W_DP - strip_w) as i32 / 2, 12i32);
         let f = &mut self.win.frame;
-        ui::fill(f, (strip_x, strip_y, strip_w, strip_h), strip_h / 2, scheme.surface);
+        ui::fill(
+            f,
+            (strip_x, strip_y, strip_w, strip_h),
+            strip_h / 2,
+            scheme.surface,
+        );
         let tabs = [
             (DashTab::Dash, "Dashboard"),
             (DashTab::Media, "Media"),
@@ -562,7 +586,12 @@ impl DashboardDrawer {
         ];
         for (i, (tab, label)) in tabs.into_iter().enumerate() {
             let target = DashTarget::Tab(tab);
-            let rect = (strip_x + 4 + i as i32 * tab_w as i32, strip_y + 4, tab_w, strip_h - 8);
+            let rect = (
+                strip_x + 4 + i as i32 * tab_w as i32,
+                strip_y + 4,
+                tab_w,
+                strip_h - 8,
+            );
             let (on, hovered) = (self.active_tab == tab, self.hovered == Some(target));
             if on || hovered {
                 ui::button(f, label, rect, on, hovered, scheme);
@@ -571,10 +600,24 @@ impl DashboardDrawer {
             }
             self.hits.push(DashHit::new(target, rect));
         }
-        ui::text(f, &self.user_host, (20, strip_y, 150, strip_h), ui::CAPTION, false, scheme.secondary);
+        ui::text(
+            f,
+            &self.user_host,
+            (20, strip_y, 150, strip_h),
+            ui::CAPTION,
+            false,
+            scheme.secondary,
+        );
 
         let close = (PANEL_W_DP as i32 - 44, strip_y + 2, 28, 28);
-        ui::icon_button(f, icon::CLOSE, close, ui::ICON_TINY, self.hovered == Some(DashTarget::Close), scheme);
+        ui::icon_button(
+            f,
+            icon::CLOSE,
+            close,
+            ui::ICON_TINY,
+            self.hovered == Some(DashTarget::Close),
+            scheme,
+        );
         self.hits.push(DashHit::new(DashTarget::Close, close));
     }
 
@@ -583,16 +626,31 @@ impl DashboardDrawer {
         let (x, y, w, h) = (DASH_W_DP as i32 - 4, 54i32, CAL_COL_DP - 12, DASH_H_DP - 70);
         let f = &mut self.win.frame;
         ui::card(f, (x, y, w, h), scheme);
-        self.hits.push(DashHit::new(DashTarget::Calendar, (x, y, w, h)));
+        self.hits
+            .push(DashHit::new(DashTarget::Calendar, (x, y, w, h)));
         let c = shift_month(today, self.month_offset);
-        ui::centred(f, &format!("{} {}", month_long(c.month), c.year), (x, y + 10, w, 20), ui::TITLE, true, scheme.primary);
+        ui::centred(
+            f,
+            &format!("{} {}", month_long(c.month), c.year),
+            (x, y + 10, w, 20),
+            ui::TITLE,
+            true,
+            scheme.primary,
+        );
         let first = first_day_of_week();
         let cell_w = (w - 12) / 7;
         let grid_x = x + 6 + ((w - 12) - cell_w * 7) as i32 / 2;
         const NAMES: [&str; 7] = ["S", "M", "T", "W", "T", "F", "S"];
         for col in 0..7u16 {
             let cx = grid_x + i32::from(col) * cell_w as i32;
-            ui::centred(f, NAMES[usize::from((first + col) % 7)], (cx, y + 34, cell_w, 18), ui::CAPTION, false, scheme.secondary);
+            ui::centred(
+                f,
+                NAMES[usize::from((first + col) % 7)],
+                (cx, y + 34, cell_w, 18),
+                ui::CAPTION,
+                false,
+                scheme.secondary,
+            );
         }
         let (lead, days) = month_layout(c, first);
         let weeks = (u32::from(lead) + u32::from(days)).div_ceil(7);
@@ -604,11 +662,27 @@ impl DashboardDrawer {
             let today = self.month_offset == 0 && day == c.day;
             if today {
                 let side = cell_w.min(row_h) - 1;
-                let at = (cx + (cell_w - side) as i32 / 2, cy + (row_h - side) as i32 / 2, side, side);
+                let at = (
+                    cx + (cell_w - side) as i32 / 2,
+                    cy + (row_h - side) as i32 / 2,
+                    side,
+                    side,
+                );
                 ui::fill(f, at, side / 2, scheme.accent);
             }
-            let ink = if today { scheme.on_accent } else { scheme.primary };
-            ui::centred(f, &day.to_string(), (cx, cy, cell_w, row_h), ui::CAPTION, today, ink);
+            let ink = if today {
+                scheme.on_accent
+            } else {
+                scheme.primary
+            };
+            ui::centred(
+                f,
+                &day.to_string(),
+                (cx, cy, cell_w, row_h),
+                ui::CAPTION,
+                today,
+                ink,
+            );
         }
     }
 
@@ -629,9 +703,30 @@ impl DashboardDrawer {
             return;
         };
         ui::card(f, (x, y, w, 84), scheme);
-        ui::centred(f, weather_icon(now.code), (x + 18, y + 18, 48, 48), ui::ICON_HERO, false, scheme.accent);
-        ui::text(f, &now.temperature_text(), (x + 80, y + 18, 110, 48), ui::HERO, true, scheme.primary);
-        ui::text(f, now.description(), (x + 200, y + 20, w - 220, 24), ui::TITLE, true, scheme.primary);
+        ui::centred(
+            f,
+            weather_icon(now.code),
+            (x + 18, y + 18, 48, 48),
+            ui::ICON_HERO,
+            false,
+            scheme.accent,
+        );
+        ui::text(
+            f,
+            &now.temperature_text(),
+            (x + 80, y + 18, 110, 48),
+            ui::HERO,
+            true,
+            scheme.primary,
+        );
+        ui::text(
+            f,
+            now.description(),
+            (x + 200, y + 20, w - 220, 24),
+            ui::TITLE,
+            true,
+            scheme.primary,
+        );
         let unit = if now.fahrenheit { 'F' } else { 'C' };
         let mut details = Vec::new();
         if let Some(t) = now.feels_like {
@@ -641,9 +736,19 @@ impl DashboardDrawer {
             details.push(format!("Humidity {h}%"));
         }
         if let Some(wind) = now.wind {
-            details.push(format!("Wind {wind:.0} {}", if now.fahrenheit { "mph" } else { "km/h" }));
+            details.push(format!(
+                "Wind {wind:.0} {}",
+                if now.fahrenheit { "mph" } else { "km/h" }
+            ));
         }
-        ui::text(f, &details.join("   "), (x + 200, y + 44, w - 220, 20), ui::BODY, false, scheme.secondary);
+        ui::text(
+            f,
+            &details.join("   "),
+            (x + 200, y + 44, w - 220, 20),
+            ui::BODY,
+            false,
+            scheme.secondary,
+        );
 
         let days = now.days.len().min(7);
         if days == 0 {
@@ -659,11 +764,39 @@ impl DashboardDrawer {
                 (scheme.surface, weekday_short(u16::from(day.weekday)))
             };
             ui::fill(f, (cx, card_y, cw, card_h), ui::CARD_RADIUS, bg);
-            ui::centred(f, name, (cx, card_y + 8, cw, 18), ui::BODY, true, scheme.primary);
-            ui::centred(f, weather_icon(day.code), (cx, card_y + 30, cw, 26), ui::LARGE, false, scheme.accent);
-            ui::centred(f, super::weather::describe(day.code), (cx + 2, card_y + 60, cw - 4, 16), ui::CAPTION, false, scheme.secondary);
+            ui::centred(
+                f,
+                name,
+                (cx, card_y + 8, cw, 18),
+                ui::BODY,
+                true,
+                scheme.primary,
+            );
+            ui::centred(
+                f,
+                weather_icon(day.code),
+                (cx, card_y + 30, cw, 26),
+                ui::LARGE,
+                false,
+                scheme.accent,
+            );
+            ui::centred(
+                f,
+                super::weather::describe(day.code),
+                (cx + 2, card_y + 60, cw - 4, 16),
+                ui::CAPTION,
+                false,
+                scheme.secondary,
+            );
             let temps = format!("{:.0}\u{00B0}  {:.0}\u{00B0}", day.high, day.low);
-            ui::centred(f, &temps, (cx, card_y + card_h as i32 - 28, cw, 18), ui::BODY, true, scheme.primary);
+            ui::centred(
+                f,
+                &temps,
+                (cx, card_y + card_h as i32 - 28, cw, 18),
+                ui::BODY,
+                true,
+                scheme.primary,
+            );
         }
     }
 
@@ -683,15 +816,66 @@ impl DashboardDrawer {
         ui::card(f, (x, top, w, card_h), scheme);
         let c = t.clock;
         let (tx, tw) = (x + 18, w - 36);
-        ui::text(f, &format!("{:02}:{:02}", c.hour, c.minute), (tx, top + 14, 120, 42), ui::HERO, true, scheme.accent);
-        let date = format!("{}, {} {}", weekday_short(c.weekday), month_short(c.month), c.day);
-        ui::text(f, &date, (tx, top + 62, tw, 20), ui::TITLE, true, scheme.primary);
-        ui::text(f, &format!("Up {}", format_uptime(t.uptime_secs)), (tx, top + 82, tw, 16), ui::CAPTION, false, scheme.secondary);
-        let place = format!("Workspace {}, {}", wm_snap.active_workspace.max(1), ui::count(clients_count, "window"));
-        ui::text(f, &place, (tx, top + 100, tw, 16), ui::CAPTION, false, scheme.secondary);
+        ui::text(
+            f,
+            &format!("{:02}:{:02}", c.hour, c.minute),
+            (tx, top + 14, 120, 42),
+            ui::HERO,
+            true,
+            scheme.accent,
+        );
+        let date = format!(
+            "{}, {} {}",
+            weekday_short(c.weekday),
+            month_short(c.month),
+            c.day
+        );
+        ui::text(
+            f,
+            &date,
+            (tx, top + 62, tw, 20),
+            ui::TITLE,
+            true,
+            scheme.primary,
+        );
+        ui::text(
+            f,
+            &format!("Up {}", format_uptime(t.uptime_secs)),
+            (tx, top + 82, tw, 16),
+            ui::CAPTION,
+            false,
+            scheme.secondary,
+        );
+        let place = format!(
+            "Workspace {}, {}",
+            wm_snap.active_workspace.max(1),
+            ui::count(clients_count, "window")
+        );
+        ui::text(
+            f,
+            &place,
+            (tx, top + 100, tw, 16),
+            ui::CAPTION,
+            false,
+            scheme.secondary,
+        );
         if let Some(w) = super::weather::latest() {
-            ui::right(f, &w.temperature_text(), (tx + 120, top + 14, tw - 120, 24), ui::LARGE, true, scheme.primary);
-            ui::right(f, w.description(), (tx + 110, top + 38, tw - 110, 16), ui::CAPTION, false, scheme.secondary);
+            ui::right(
+                f,
+                &w.temperature_text(),
+                (tx + 120, top + 14, tw - 120, 24),
+                ui::LARGE,
+                true,
+                scheme.primary,
+            );
+            ui::right(
+                f,
+                w.description(),
+                (tx + 110, top + 38, tw - 110, 16),
+                ui::CAPTION,
+                false,
+                scheme.secondary,
+            );
         }
 
         // Now playing.
@@ -702,12 +886,40 @@ impl DashboardDrawer {
             Some(m) => {
                 draw_cover(f, m, (x + 14, top + 14, 60, 60), 12, scheme);
                 let (tx, tw) = (x + 88, w - 102);
-                ui::text(f, &m.title, (tx, top + 14, tw, 20), ui::TITLE, true, scheme.primary);
-                ui::text(f, &m.artist, (tx, top + 35, tw, 18), ui::BODY, false, scheme.secondary);
-                ui::text(f, &pretty_app_label(&m.app), (tx, top + 55, tw, 16), ui::CAPTION, false, scheme.secondary);
+                ui::text(
+                    f,
+                    &m.title,
+                    (tx, top + 14, tw, 20),
+                    ui::TITLE,
+                    true,
+                    scheme.primary,
+                );
+                ui::text(
+                    f,
+                    &m.artist,
+                    (tx, top + 35, tw, 18),
+                    ui::BODY,
+                    false,
+                    scheme.secondary,
+                );
+                ui::text(
+                    f,
+                    &pretty_app_label(&m.app),
+                    (tx, top + 55, tw, 16),
+                    ui::CAPTION,
+                    false,
+                    scheme.secondary,
+                );
                 self.paint_transport((x, top + 86, w, 34), m.playing, scheme);
             }
-            None => empty_state(f, (x, top, w, card_h), icon::MUSIC, "Nothing playing", "Start a song or video in any app", scheme),
+            None => empty_state(
+                f,
+                (x, top, w, card_h),
+                icon::MUSIC,
+                "Nothing playing",
+                "Start a song or video in any app",
+                scheme,
+            ),
         }
 
         // CPU, memory and power.
@@ -719,13 +931,36 @@ impl DashboardDrawer {
             None => ("Plugged in".to_owned(), 1.0),
         };
         let gauges = [
-            (icon::CPU, "CPU", format!("{}%", t.cpu_pct), t.cpu_pct as f32 / 100.0, scheme.accent),
-            (icon::MEMORY, "Memory", format!("{}%", t.mem_pct), t.mem_pct as f32 / 100.0, scheme.accent_secondary),
-            (icon::BATTERY, if t.charging { "Charging" } else { "Power" }, power, ratio, scheme.accent),
+            (
+                icon::CPU,
+                "CPU",
+                format!("{}%", t.cpu_pct),
+                t.cpu_pct as f32 / 100.0,
+                scheme.accent,
+            ),
+            (
+                icon::MEMORY,
+                "Memory",
+                format!("{}%", t.mem_pct),
+                t.mem_pct as f32 / 100.0,
+                scheme.accent_secondary,
+            ),
+            (
+                icon::BATTERY,
+                if t.charging { "Charging" } else { "Power" },
+                power,
+                ratio,
+                scheme.accent,
+            ),
         ];
         let f = &mut self.win.frame;
         for (i, (glyph, label, value, ratio, color)) in gauges.into_iter().enumerate() {
-            let rect = (16 + (i as u32 * (gauge_w + gap)) as i32, row_y, gauge_w, row_h);
+            let rect = (
+                16 + (i as u32 * (gauge_w + gap)) as i32,
+                row_y,
+                gauge_w,
+                row_h,
+            );
             draw_gauge(f, rect, glyph, label, &value, ratio, color, scheme);
         }
     }
@@ -735,7 +970,14 @@ impl DashboardDrawer {
         let f = &mut self.win.frame;
         ui::card(f, (x, y, w, h), scheme);
         let Some(m) = media.filter(|m| !m.title.is_empty()) else {
-            empty_state(f, (x, y, w, h), icon::MUSIC, "Nothing playing", "Start a song or video in any app", scheme);
+            empty_state(
+                f,
+                (x, y, w, h),
+                icon::MUSIC,
+                "Nothing playing",
+                "Start a song or video in any app",
+                scheme,
+            );
             return;
         };
         let art = h - 36;
@@ -747,27 +989,94 @@ impl DashboardDrawer {
         // Synced lyrics beside the title: the line before, the one sung now
         // and the next, as Caelestia's media page shows them.
         let timeline = m.timeline.as_ref().filter(|t| t.duration_ms > 0);
-        let lyrics = timeline.and_then(|t| Some((super::lyrics::for_track(&m.artist, &m.title, Some(t.duration_ms))?, t)));
+        let lyrics = timeline.and_then(|t| {
+            Some((
+                super::lyrics::for_track(&m.artist, &m.title, Some(t.duration_ms))?,
+                t,
+            ))
+        });
         if let Some((lyrics, t)) = lyrics {
             tw = full_w / 2 - 12;
             let (lx, lw) = (tx + tw as i32 + 24, full_w - tw - 24);
             let now = lyrics.line_at(t.position_ms);
-            let at = |i: Option<usize>| i.and_then(|i| lyrics.lines.get(i)).map_or("", |(_, s)| s.as_str());
-            ui::text(f, at(now.and_then(|i| i.checked_sub(1))), (lx, y + 18, lw, 18), ui::CAPTION, false, scheme.secondary);
-            ui::text(f, at(now), (lx, y + 38, lw, 24), ui::TITLE, true, scheme.accent);
-            ui::text(f, at(Some(now.map_or(0, |i| i + 1))), (lx, y + 64, lw, 18), ui::CAPTION, false, scheme.secondary);
+            let at = |i: Option<usize>| {
+                i.and_then(|i| lyrics.lines.get(i))
+                    .map_or("", |(_, s)| s.as_str())
+            };
+            ui::text(
+                f,
+                at(now.and_then(|i| i.checked_sub(1))),
+                (lx, y + 18, lw, 18),
+                ui::CAPTION,
+                false,
+                scheme.secondary,
+            );
+            ui::text(
+                f,
+                at(now),
+                (lx, y + 38, lw, 24),
+                ui::TITLE,
+                true,
+                scheme.accent,
+            );
+            ui::text(
+                f,
+                at(Some(now.map_or(0, |i| i + 1))),
+                (lx, y + 64, lw, 18),
+                ui::CAPTION,
+                false,
+                scheme.secondary,
+            );
         }
-        ui::text(f, &m.title, (tx, y + 16, tw, 28), ui::LARGE, true, scheme.primary);
-        ui::text(f, &m.artist, (tx, y + 45, tw, 20), ui::BODY, false, scheme.secondary);
-        ui::text(f, &pretty_app_label(&m.app), (tx, y + 66, tw, 18), ui::CAPTION, false, scheme.secondary);
+        ui::text(
+            f,
+            &m.title,
+            (tx, y + 16, tw, 28),
+            ui::LARGE,
+            true,
+            scheme.primary,
+        );
+        ui::text(
+            f,
+            &m.artist,
+            (tx, y + 45, tw, 20),
+            ui::BODY,
+            false,
+            scheme.secondary,
+        );
+        ui::text(
+            f,
+            &pretty_app_label(&m.app),
+            (tx, y + 66, tw, 18),
+            ui::CAPTION,
+            false,
+            scheme.secondary,
+        );
 
         let bar_y = y + 104;
         if let Some(t) = timeline {
             let ratio = t.position_ms as f32 / t.duration_ms as f32;
             ui::meter(f, (tx, bar_y, full_w, 6), ratio, scheme.accent, scheme);
-            ui::text(f, &format_mmss(t.position_ms), (tx, bar_y + 10, 80, 16), ui::CAPTION, false, scheme.secondary);
-            ui::right(f, &format_mmss(t.duration_ms), (tx, bar_y + 10, full_w, 16), ui::CAPTION, false, scheme.secondary);
-            self.hits.push(DashHit::new(DashTarget::MediaSeek, (tx, bar_y - 7, full_w, 20)));
+            ui::text(
+                f,
+                &format_mmss(t.position_ms),
+                (tx, bar_y + 10, 80, 16),
+                ui::CAPTION,
+                false,
+                scheme.secondary,
+            );
+            ui::right(
+                f,
+                &format_mmss(t.duration_ms),
+                (tx, bar_y + 10, full_w, 16),
+                ui::CAPTION,
+                false,
+                scheme.secondary,
+            );
+            self.hits.push(DashHit::new(
+                DashTarget::MediaSeek,
+                (tx, bar_y - 7, full_w, 20),
+            ));
         }
 
         // Shuffle left of the controls, repeat right, when the player has them.
@@ -780,7 +1089,11 @@ impl DashboardDrawer {
             crate::tasks::RepeatMode::Track => (icon::REPEAT_ONE, true),
         });
         let toggles = [
-            (m.shuffle.map(|on| (icon::SHUFFLE, on)), DashTarget::MediaShuffle, middle - 132),
+            (
+                m.shuffle.map(|on| (icon::SHUFFLE, on)),
+                DashTarget::MediaShuffle,
+                middle - 132,
+            ),
             (repeat, DashTarget::MediaRepeat, middle + 92),
         ];
         let f = &mut self.win.frame;
@@ -791,7 +1104,14 @@ impl DashboardDrawer {
                 ui::fill(f, rect, 20, scheme.selection);
                 ui::centred(f, glyph, rect, ui::ICON, false, scheme.accent);
             } else {
-                ui::icon_button(f, glyph, rect, ui::ICON, self.hovered == Some(target), scheme);
+                ui::icon_button(
+                    f,
+                    glyph,
+                    rect,
+                    ui::ICON,
+                    self.hovered == Some(target),
+                    scheme,
+                );
             }
             self.hits.push(DashHit::new(target, rect));
         }
@@ -814,16 +1134,49 @@ impl DashboardDrawer {
         };
         let memory = format!("{:.1} of {:.1} GB", t.mem_used_gb, t.mem_total_gb);
         let rows = [
-            (icon::CPU, "CPU", format!("{}%", t.cpu_pct), t.cpu_pct as f32 / 100.0, scheme.accent),
-            (icon::MEMORY, "Memory", memory, t.mem_pct as f32 / 100.0, scheme.accent_secondary),
+            (
+                icon::CPU,
+                "CPU",
+                format!("{}%", t.cpu_pct),
+                t.cpu_pct as f32 / 100.0,
+                scheme.accent,
+            ),
+            (
+                icon::MEMORY,
+                "Memory",
+                memory,
+                t.mem_pct as f32 / 100.0,
+                scheme.accent_secondary,
+            ),
             (icon::BATTERY, "Power", power, ratio, scheme.accent),
         ];
         for (i, (glyph, label, value, ratio, color)) in rows.into_iter().enumerate() {
             let rect = (x, top + i as i32 * 56, w, 48);
             ui::card(f, rect, scheme);
-            ui::centred(f, glyph, (x + 14, rect.1, 24, 48), ui::ICON_ROW, false, color);
-            ui::text(f, label, (x + 50, rect.1 + 7, 200, 18), ui::BODY, true, scheme.primary);
-            ui::right(f, &value, (x + 250, rect.1 + 7, w - 266, 18), ui::BODY, true, scheme.primary);
+            ui::centred(
+                f,
+                glyph,
+                (x + 14, rect.1, 24, 48),
+                ui::ICON_ROW,
+                false,
+                color,
+            );
+            ui::text(
+                f,
+                label,
+                (x + 50, rect.1 + 7, 200, 18),
+                ui::BODY,
+                true,
+                scheme.primary,
+            );
+            ui::right(
+                f,
+                &value,
+                (x + 250, rect.1 + 7, w - 266, 18),
+                ui::BODY,
+                true,
+                scheme.primary,
+            );
             ui::meter(f, (x + 50, rect.1 + 32, w - 66, 6), ratio, color, scheme);
         }
 
@@ -846,7 +1199,14 @@ impl DashboardDrawer {
             ui::count(clients_count, "window"),
             ui::count(monitors_count, "display"),
         );
-        ui::text(f, &summary, (x + 4, act_y, (ax - x - 16).max(0) as u32, 32), ui::CAPTION, false, scheme.secondary);
+        ui::text(
+            f,
+            &summary,
+            (x + 4, act_y, (ax - x - 16).max(0) as u32, 32),
+            ui::CAPTION,
+            false,
+            scheme.secondary,
+        );
         for (target, label, w) in actions {
             let rect = (ax, act_y, w, 32);
             ui::button(f, label, rect, false, self.hovered == Some(target), scheme);
@@ -856,10 +1216,19 @@ impl DashboardDrawer {
     }
 
     fn paint_transport(&mut self, rect: ui::Rect, playing: bool, scheme: CaelestiaScheme) {
-        let targets = [DashTarget::MediaPrev, DashTarget::MediaToggle, DashTarget::MediaNext];
+        let targets = [
+            DashTarget::MediaPrev,
+            DashTarget::MediaToggle,
+            DashTarget::MediaNext,
+        ];
         let hovered = targets.iter().position(|t| self.hovered == Some(*t));
         let rects = ui::transport(&mut self.win.frame, rect, playing, hovered, scheme);
-        self.hits.extend(targets.into_iter().zip(rects).map(|(t, r)| DashHit::new(t, r)));
+        self.hits.extend(
+            targets
+                .into_iter()
+                .zip(rects)
+                .map(|(t, r)| DashHit::new(t, r)),
+        );
     }
 
     fn sample_telemetry(&mut self, clock: Clock, system: SystemStats) -> TelemetrySnapshot {
@@ -904,15 +1273,51 @@ fn draw_gauge(
     ui::card(f, rect, scheme);
     let line = (h - 14) as i32 / 2 - 9;
     ui::centred(f, glyph, (x + 12, y + line, 18, 18), ui::ICON, false, color);
-    ui::text(f, label, (x + 36, y + line, w - 90, 18), ui::BODY, false, scheme.secondary);
-    ui::right(f, value, (x + 36, y + line, w - 50, 18), ui::TITLE, true, scheme.primary);
-    ui::meter(f, (x + 14, y + h as i32 - 18, w - 28, 6), ratio, color, scheme);
+    ui::text(
+        f,
+        label,
+        (x + 36, y + line, w - 90, 18),
+        ui::BODY,
+        false,
+        scheme.secondary,
+    );
+    ui::right(
+        f,
+        value,
+        (x + 36, y + line, w - 50, 18),
+        ui::TITLE,
+        true,
+        scheme.primary,
+    );
+    ui::meter(
+        f,
+        (x + 14, y + h as i32 - 18, w - 28, 6),
+        ratio,
+        color,
+        scheme,
+    );
 }
 
-fn draw_cover(f: &mut FrameBuffer, media: &MediaInfo, rect: ui::Rect, radius: u32, scheme: CaelestiaScheme) {
+fn draw_cover(
+    f: &mut FrameBuffer,
+    media: &MediaInfo,
+    rect: ui::Rect,
+    radius: u32,
+    scheme: CaelestiaScheme,
+) {
     let (x, y, w, h) = rect;
     match &media.thumbnail {
-        Some(art) => blit_rounded_pixels(f, &art.pixels_pbgra, art.width, art.height, x, y, w, h, radius),
+        Some(art) => blit_rounded_pixels(
+            f,
+            &art.pixels_pbgra,
+            art.width,
+            art.height,
+            x,
+            y,
+            w,
+            h,
+            radius,
+        ),
         None => {
             ui::fill(f, rect, radius, scheme.raised);
             ui::centred(f, icon::MUSIC, rect, h as i32 / 3, false, scheme.accent);
@@ -921,11 +1326,39 @@ fn draw_cover(f: &mut FrameBuffer, media: &MediaInfo, rect: ui::Rect, radius: u3
 }
 
 /// What a card shows when it has nothing to show.
-fn empty_state(f: &mut FrameBuffer, (x, y, w, h): ui::Rect, glyph: &str, title: &str, hint: &str, scheme: CaelestiaScheme) {
+fn empty_state(
+    f: &mut FrameBuffer,
+    (x, y, w, h): ui::Rect,
+    glyph: &str,
+    title: &str,
+    hint: &str,
+    scheme: CaelestiaScheme,
+) {
     let top = y + (h as i32 - 78) / 2;
-    ui::centred(f, glyph, (x, top, w, 32), ui::ICON_LARGE, false, scheme.accent);
-    ui::centred(f, title, (x, top + 38, w, 20), ui::TITLE, true, scheme.primary);
-    ui::centred(f, hint, (x + 8, top + 60, w - 16, 18), ui::CAPTION, false, scheme.secondary);
+    ui::centred(
+        f,
+        glyph,
+        (x, top, w, 32),
+        ui::ICON_LARGE,
+        false,
+        scheme.accent,
+    );
+    ui::centred(
+        f,
+        title,
+        (x, top + 38, w, 20),
+        ui::TITLE,
+        true,
+        scheme.primary,
+    );
+    ui::centred(
+        f,
+        hint,
+        (x + 8, top + 60, w - 16, 18),
+        ui::CAPTION,
+        false,
+        scheme.secondary,
+    );
 }
 
 /// Plain Unicode symbols: the icon font has no rain, snow or storm.
@@ -947,8 +1380,14 @@ fn read_cpu_sample() -> Option<CpuSample> {
     let mut idle = FILETIME::default();
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
-    unsafe { GetSystemTimes(Some(&raw mut idle), Some(&raw mut kernel), Some(&raw mut user)) }
-        .ok()?;
+    unsafe {
+        GetSystemTimes(
+            Some(&raw mut idle),
+            Some(&raw mut kernel),
+            Some(&raw mut user),
+        )
+    }
+    .ok()?;
     let idle_v = filetime_u64(idle);
     let total_v = filetime_u64(kernel).saturating_add(filetime_u64(user));
     Some(CpuSample {
@@ -991,7 +1430,13 @@ fn weekday_short(dow: u16) -> &'static str {
 fn first_day_of_week() -> u16 {
     use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IFIRSTDAYOFWEEK};
     let mut buf = [0u16; 4];
-    let n = unsafe { GetLocaleInfoEx(windows::core::PCWSTR::null(), LOCALE_IFIRSTDAYOFWEEK, Some(&mut buf)) };
+    let n = unsafe {
+        GetLocaleInfoEx(
+            windows::core::PCWSTR::null(),
+            LOCALE_IFIRSTDAYOFWEEK,
+            Some(&mut buf),
+        )
+    };
     // Windows counts 0 = Monday ... 6 = Sunday.
     match (n > 1).then(|| buf[0].wrapping_sub(u16::from(b'0'))) {
         Some(d) if d <= 6 => (d + 1) % 7,
@@ -1009,7 +1454,13 @@ fn shift_month(c: Clock, months: i32) -> Clock {
     let index = i32::from(c.year) * 12 + i32::from(c.month) - 1 + months;
     let (year, month) = (index.div_euclid(12), index.rem_euclid(12) + 1);
     let weekday = super::weather::weekday(year, month, 1).unwrap_or(0);
-    Clock { year: year.clamp(1, 9999) as u16, month: month as u16, day: 1, weekday: u16::from(weekday), ..c }
+    Clock {
+        year: year.clamp(1, 9999) as u16,
+        month: month as u16,
+        day: 1,
+        weekday: u16::from(weekday),
+        ..c
+    }
 }
 
 fn month_layout(c: Clock, first: u16) -> (u16, u16) {
@@ -1026,8 +1477,18 @@ fn month_layout(c: Clock, first: u16) -> (u16, u16) {
 
 fn month_long(m: u16) -> &'static str {
     const NAMES: [&str; 12] = [
-        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
-        "November", "December",
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
     ];
     NAMES.get(usize::from(m.max(1) - 1)).copied().unwrap_or("")
 }
@@ -1079,26 +1540,48 @@ mod calendar_tests {
     use super::{Clock, month_layout, shift_month};
 
     fn clock(year: u16, month: u16, day: u16, weekday: u16) -> Clock {
-        Clock { year, month, day, weekday, ..Clock::default() }
+        Clock {
+            year,
+            month,
+            day,
+            weekday,
+            ..Clock::default()
+        }
     }
 
     #[test]
     fn month_layout_places_the_first_and_counts_days() {
         // 16 Dec 2026 is a Wednesday; 1 Dec 2026 is a Tuesday.
         let dec = clock(2026, 12, 16, 3);
-        assert_eq!(month_layout(dec, 0), (2, 31), "Sunday-first: Sun, Mon empty");
+        assert_eq!(
+            month_layout(dec, 0),
+            (2, 31),
+            "Sunday-first: Sun, Mon empty"
+        );
         assert_eq!(month_layout(dec, 1), (1, 31), "Monday-first: Mon empty");
         // February in leap and common years; 29 Feb 2028 is a Tuesday.
         assert_eq!(month_layout(clock(2028, 2, 29, 2), 1).1, 29);
-        assert_eq!(month_layout(clock(2026, 2, 1, 0), 1), (6, 28), "1 Feb 2026 is a Sunday");
-        assert_eq!(month_layout(clock(2100, 2, 1, 1), 0).1, 28, "2100 is not a leap year");
+        assert_eq!(
+            month_layout(clock(2026, 2, 1, 0), 1),
+            (6, 28),
+            "1 Feb 2026 is a Sunday"
+        );
+        assert_eq!(
+            month_layout(clock(2100, 2, 1, 1), 0).1,
+            28,
+            "2100 is not a leap year"
+        );
     }
 
     #[test]
     fn the_wheel_turns_months_across_years() {
         let dec = clock(2026, 12, 16, 3);
         let jan = shift_month(dec, 1);
-        assert_eq!((jan.year, jan.month, jan.day, jan.weekday), (2027, 1, 1, 5), "1 Jan 2027 is a Friday");
+        assert_eq!(
+            (jan.year, jan.month, jan.day, jan.weekday),
+            (2027, 1, 1, 5),
+            "1 Jan 2027 is a Friday"
+        );
         let feb = shift_month(dec, -10);
         assert_eq!((feb.year, feb.month), (2026, 2));
         assert_eq!(month_layout(feb, 1), (6, 28), "1 Feb 2026 is a Sunday");

@@ -104,7 +104,10 @@ pub(super) fn spawn_wallpaper_changed() {
 pub(super) fn spawn_sync_wallpaper() {
     std::thread::spawn(|| match choose_scheme("dynamic") {
         Ok(path) => {
-            push_notification("Wallpaper Palette Synced", format!("Wrote {}", path.display()));
+            push_notification(
+                "Wallpaper Palette Synced",
+                format!("Wrote {}", path.display()),
+            );
         }
         Err(error) => push_notification("Wallpaper Sync Failed", error),
     });
@@ -209,7 +212,10 @@ fn preset_json(preset: &SchemePreset) -> String {
 
 fn write_dynamic(path: &Path) -> Result<(), String> {
     let light = is_light(path);
-    write_if_changed(path, &dynamic_json(wallpaper::wallpaper_scheme(light)?, light))
+    write_if_changed(
+        path,
+        &dynamic_json(wallpaper::wallpaper_scheme(light)?, light),
+    )
 }
 
 /// The file's light or dark mode, which a recolour keeps.
@@ -258,7 +264,11 @@ mod tests {
         let path = dir.join("caelestia").join("scheme.json");
         write_if_changed(&path, &preset_json(find_preset("caelestia-light").unwrap())).unwrap();
         let light = is_light(&path);
-        write_if_changed(&path, &dynamic_json(wallpaper::scheme_from_hue(200.0, light), light)).unwrap();
+        write_if_changed(
+            &path,
+            &dynamic_json(wallpaper::scheme_from_hue(200.0, light), light),
+        )
+        .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(scheme_field(&text, "name").as_deref(), Some("dynamic"));
@@ -268,6 +278,9 @@ mod tests {
     #[test]
     fn a_linux_path_is_not_taken_for_a_windows_one() {
         assert!(!wallpaper_from_text("/home/me/wall.png\n").is_absolute());
-        assert_eq!(wallpaper_from_text("C:/Pictures/wall.png\n"), Path::new(r"C:\Pictures\wall.png"));
+        assert_eq!(
+            wallpaper_from_text("C:/Pictures/wall.png\n"),
+            Path::new(r"C:\Pictures\wall.png")
+        );
     }
 }

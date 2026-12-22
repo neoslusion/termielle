@@ -40,7 +40,11 @@ unsafe extern "system" fn preview_wndproc(
             let mut rect = RECT::default();
             unsafe {
                 let _ = GetClientRect(hwnd, &raw mut rect);
-                FillRect(HDC(wparam.0 as _), &raw const rect, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+                FillRect(
+                    HDC(wparam.0 as _),
+                    &raw const rect,
+                    HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                );
             }
             LRESULT(1)
         }
@@ -171,9 +175,15 @@ impl Drop for LivePreview {
 /// The largest rectangle of `source`'s shape inside `w` x `h`, centred.
 fn fit_rect(w: i32, h: i32, (sw, sh): (i32, i32)) -> RECT {
     let (dw, dh) = if i64::from(sw) * i64::from(h) > i64::from(sh) * i64::from(w) {
-        (w, (i64::from(w) * i64::from(sh) / i64::from(sw).max(1)) as i32)
+        (
+            w,
+            (i64::from(w) * i64::from(sh) / i64::from(sw).max(1)) as i32,
+        )
     } else {
-        ((i64::from(h) * i64::from(sw) / i64::from(sh).max(1)) as i32, h)
+        (
+            (i64::from(h) * i64::from(sw) / i64::from(sh).max(1)) as i32,
+            h,
+        )
     };
     let (x, y) = ((w - dw) / 2, (h - dh) / 2);
     RECT {

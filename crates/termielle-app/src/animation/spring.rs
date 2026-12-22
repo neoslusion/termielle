@@ -172,5 +172,3 @@ impl Spring2D {
         )
     }
 }
-
-

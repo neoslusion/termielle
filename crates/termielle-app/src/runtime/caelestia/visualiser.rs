@@ -14,7 +14,8 @@ use windows::Win32::Media::Audio::{
     IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -61,7 +62,10 @@ pub(crate) struct Visualiser {
 
 impl Visualiser {
     pub(crate) fn new() -> Self {
-        let shared = Arc::new(Shared { target: Mutex::new((None, false)), wake: Condvar::new() });
+        let shared = Arc::new(Shared {
+            target: Mutex::new((None, false)),
+            wake: Condvar::new(),
+        });
         let worker = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("caelestia-visualiser".into())
@@ -72,7 +76,9 @@ impl Visualiser {
 
     /// Shows the bars in `placement`, or hides them with `None`.
     pub(crate) fn set(&self, placement: Option<Placement>) {
-        let Ok(mut t) = self.shared.target.lock() else { return };
+        let Ok(mut t) = self.shared.target.lock() else {
+            return;
+        };
         if t.0 != placement {
             t.0 = placement;
             self.shared.wake.notify_all();
@@ -108,7 +114,9 @@ fn run(shared: &Shared) {
         let mut shown = false;
         loop {
             let placement = {
-                let Ok(mut t) = shared.target.lock() else { break };
+                let Ok(mut t) = shared.target.lock() else {
+                    break;
+                };
                 // Hidden: stop listening and wait, without waking.
                 while t.0.is_none() && !t.1 {
                     if shown {
@@ -136,7 +144,10 @@ fn run(shared: &Shared) {
             if capture.is_none() {
                 capture = Capture::start().ok();
             }
-            let fresh = capture.as_mut().map(|c| c.read(&mut analyser.samples)).unwrap_or(Err(()));
+            let fresh = capture
+                .as_mut()
+                .map(|c| c.read(&mut analyser.samples))
+                .unwrap_or(Err(()));
             if fresh.is_err() {
                 // The output device went away or changed; start again.
                 capture = None;
@@ -238,12 +249,20 @@ struct Capture {
 impl Capture {
     fn start() -> windows::core::Result<Self> {
         unsafe {
-            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
             let f = format.read_unaligned();
-            let result = client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2_000_000, 0, format, None);
+            let result = client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                2_000_000,
+                0,
+                format,
+                None,
+            );
             CoTaskMemFree(Some(format.cast()));
             result?;
             let reader: IAudioCaptureClient = client.GetService()?;
@@ -269,7 +288,11 @@ impl Capture {
                 break;
             }
             let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
-            unsafe { self.reader.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }.map_err(|_| ())?;
+            unsafe {
+                self.reader
+                    .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
+            }
+            .map_err(|_| ())?;
             let count = frames as usize * self.channels;
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null();
             for i in 0..frames as usize {
@@ -325,7 +348,11 @@ impl Analyser {
         let sum: f32 = self.samples.iter().rev().take(64).map(|s| s.abs()).sum();
         let fresh = (sum - self.last_len_sum).abs() > f32::EPSILON;
         self.last_len_sum = sum;
-        self.stale_frames = if fresh { 0 } else { self.stale_frames.saturating_add(1) };
+        self.stale_frames = if fresh {
+            0
+        } else {
+            self.stale_frames.saturating_add(1)
+        };
         let target = if self.stale_frames > 3 || self.samples.len() < FFT_N {
             vec![0.0; half]
         } else {
@@ -363,8 +390,13 @@ fn bands(samples: &[f32], count: usize, rate: u32) -> Vec<f32> {
         .map(|b| {
             let f0 = lo * (hi / lo).powf(b as f32 / count as f32);
             let f1 = lo * (hi / lo).powf((b + 1) as f32 / count as f32);
-            let (k0, k1) = ((f0 / bin_hz) as usize, ((f1 / bin_hz) as usize).max((f0 / bin_hz) as usize + 1));
-            let peak = (k0..k1.min(n / 2)).map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt()).fold(0.0f32, f32::max);
+            let (k0, k1) = (
+                (f0 / bin_hz) as usize,
+                ((f1 / bin_hz) as usize).max((f0 / bin_hz) as usize + 1),
+            );
+            let peak = (k0..k1.min(n / 2))
+                .map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt())
+                .fold(0.0f32, f32::max);
             // Amplitude to dB, then 60 dB of range onto 0..1.
             let db = 20.0 * (peak * 4.0 / n as f32 + 1e-9).log10();
             ((db + 60.0) / 60.0).clamp(0.0, 1.0)
@@ -460,12 +492,21 @@ mod tests {
     #[test]
     fn a_pure_tone_lights_the_band_holding_its_frequency() {
         let rate = 48_000;
-        let tone: Vec<f32> = (0..FFT_N).map(|i| (std::f32::consts::TAU * 1_000.0 * i as f32 / rate as f32).sin() * 0.5).collect();
+        let tone: Vec<f32> = (0..FFT_N)
+            .map(|i| (std::f32::consts::TAU * 1_000.0 * i as f32 / rate as f32).sin() * 0.5)
+            .collect();
         let levels = bands(&tone, 30, rate);
-        let loudest = levels.iter().enumerate().fold((0, 0.0f32), |m, (i, v)| if *v > m.1 { (i, *v) } else { m }).0;
+        let loudest = levels
+            .iter()
+            .enumerate()
+            .fold((0, 0.0f32), |m, (i, v)| if *v > m.1 { (i, *v) } else { m })
+            .0;
         // 1 kHz on a 40 Hz..12 kHz log scale sits a little past the middle.
         let expected = ((1_000.0f32 / 40.0).ln() / (12_000.0f32 / 40.0).ln() * 30.0) as usize;
-        assert!(loudest.abs_diff(expected) <= 1, "loudest band {loudest}, expected {expected}: {levels:?}");
+        assert!(
+            loudest.abs_diff(expected) <= 1,
+            "loudest band {loudest}, expected {expected}: {levels:?}"
+        );
         assert!(levels[0] < levels[loudest] * 0.5, "bass band stays low");
         let silence = bands(&vec![0.0; FFT_N], 30, rate);
         assert!(silence.iter().all(|v| *v == 0.0));
@@ -473,7 +514,17 @@ mod tests {
 
     #[test]
     fn bars_mirror_around_the_gap_and_rise_from_the_bottom() {
-        let p = Placement { rect: RECT { left: 0, top: 0, right: 200, bottom: 50 }, bars: 4, center_gap: 0.2, color: [255, 0, 0, 255] };
+        let p = Placement {
+            rect: RECT {
+                left: 0,
+                top: 0,
+                right: 200,
+                bottom: 50,
+            },
+            bars: 4,
+            center_gap: 0.2,
+            color: [255, 0, 0, 255],
+        };
         let mut frame = FrameBuffer::default();
         draw(&mut frame, &p, &[1.0, 0.0]);
         let lit = |x: u32, y: u32| frame.pixels_pbgra[((y * 200 + x) * 4 + 3) as usize] > 0;

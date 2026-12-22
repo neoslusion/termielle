@@ -2,26 +2,26 @@
 //! rounded screen frame, 1:1 left vertical bar, fullscreen auto-hide, WM
 //! snapshot wakeups, and live dotfile hot-reloading.
 
+pub(crate) mod agents;
 mod anim;
 mod bar;
+mod brightness;
+mod character;
 mod dashboard;
 mod desktop_clock;
 mod drawer;
 mod edges;
-mod brightness;
 mod frame;
 mod island;
-pub(crate) mod agents;
-mod character;
 mod launcher;
 mod lyrics;
 mod notifications;
 mod now_playing;
 mod osd;
 mod popout;
+mod preview;
 #[cfg(test)]
 mod previews;
-mod preview;
 mod quick_settings;
 mod services;
 mod session;
@@ -31,9 +31,9 @@ mod standalone;
 pub(crate) mod theming;
 mod tray;
 mod ui;
-mod watcher;
 mod visualiser;
 mod vpn;
+mod watcher;
 mod weather;
 mod wifi;
 mod window_icons;
@@ -45,7 +45,6 @@ pub(crate) use standalone::run_standalone_shell;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use bar::{MSG_BAR_INPUT, VerticalBar, drain_bar_events, set_bar_thread_id};
-use termielle_wm::snapshot::{MonitorId, MonitorSnapshot, WmSnapshot};
 use dashboard::{DashboardDrawer, MSG_DASH_INPUT, drain_dash_events, set_dash_thread_id};
 use frame::OuterFrame;
 use island::{Island, IslandAction, MSG_ISLAND_INPUT};
@@ -54,29 +53,30 @@ use launcher::{
 };
 use notifications::{MSG_NOTIF_INPUT, NotificationStack, drain_notif_events, set_notif_thread_id};
 use osd::VolumeOsd;
-use popout::{MSG_POPOUT_DATA, MSG_POPOUT_INPUT, Popout, drain_popout_events, set_popout_thread_id};
-use quick_settings::{
-    MSG_QS_INPUT, QuickSettingsDrawer, drain_qs_events, set_qs_thread_id,
+use popout::{
+    MSG_POPOUT_DATA, MSG_POPOUT_INPUT, Popout, drain_popout_events, set_popout_thread_id,
 };
+use quick_settings::{MSG_QS_INPUT, QuickSettingsDrawer, drain_qs_events, set_qs_thread_id};
 use services::{Changes, Services};
 use session::{MSG_SESSION_INPUT, SessionDrawer, drain_session_events, set_session_thread_id};
 use settings::{MSG_SETTINGS_INPUT, SettingsDrawer, drain_settings_events, set_settings_thread_id};
 use sidebar::{MSG_SIDEBAR_INPUT, SidebarDrawer, drain_sidebar_events, set_sidebar_thread_id};
 use termielle_core::{IslandConfig, WmConfig, load_config, save_config_atomic};
+use termielle_wm::snapshot::{MonitorId, MonitorSnapshot, WmSnapshot};
 use watcher::DotfileWatcher;
 use window_info::{
     MSG_WININFO_INPUT, WindowInfoDrawer, drain_window_info_events, set_window_info_thread_id,
 };
 use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetMessageW, GetWindowRect, KillTimer,
-    MSG, PostThreadMessageW,
-    SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_TIMER,
+    MSG, PostThreadMessageW, SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_TIMER,
 };
 
 use crate::bar::volume::{VolumeNotify, VolumeSnapshot, VolumeWatcher, watch_mic, watch_volume};
@@ -394,9 +394,15 @@ fn status_toasts(
     if on.num_lock && prev.num != now.num {
         out.push(("Num Lock", state(now.num)));
     }
-    if let (true, Some((was, _)), Some((plugged, level))) = (on.charging, prev.charging, now.charging) {
+    if let (true, Some((was, _)), Some((plugged, level))) =
+        (on.charging, prev.charging, now.charging)
+    {
         if was != plugged {
-            let title = if plugged { "Charger plugged in" } else { "Charger unplugged" };
+            let title = if plugged {
+                "Charger plugged in"
+            } else {
+                "Charger unplugged"
+            };
             out.push((title, format!("Battery at {level}%")));
         }
     }
@@ -409,14 +415,22 @@ fn status_toasts(
 /// The language name Windows gives a keyboard layout, such as
 /// "English (United States)".
 fn layout_name(langid: u16) -> String {
-    use windows::Win32::Globalization::{GetLocaleInfoEx, LCIDToLocaleName, LOCALE_SLOCALIZEDDISPLAYNAME};
+    use windows::Win32::Globalization::{
+        GetLocaleInfoEx, LCIDToLocaleName, LOCALE_SLOCALIZEDDISPLAYNAME,
+    };
     let mut locale = [0u16; 85];
     let len = unsafe { LCIDToLocaleName(u32::from(langid), Some(&mut locale), 0) };
     if len <= 0 {
         return format!("{langid:04x}");
     }
     let mut name = [0u16; 128];
-    let n = unsafe { GetLocaleInfoEx(windows::core::PCWSTR(locale.as_ptr()), LOCALE_SLOCALIZEDDISPLAYNAME, Some(&mut name)) };
+    let n = unsafe {
+        GetLocaleInfoEx(
+            windows::core::PCWSTR(locale.as_ptr()),
+            LOCALE_SLOCALIZEDDISPLAYNAME,
+            Some(&mut name),
+        )
+    };
     if n <= 1 {
         return String::from_utf16_lossy(&locale[..len as usize - 1]);
     }
@@ -443,7 +457,10 @@ pub(crate) fn step_brightness(delta: i8) {
         }
         None => {
             if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                push_notification("Brightness", "No screen here lets apps change its brightness.");
+                push_notification(
+                    "Brightness",
+                    "No screen here lets apps change its brightness.",
+                );
             }
         }
     });
@@ -716,11 +733,20 @@ impl Shell {
     fn drawer_open(&self) -> bool {
         self.dash.as_ref().is_some_and(DashboardDrawer::is_open)
             || self.session.as_ref().is_some_and(SessionDrawer::is_open)
-            || self.quick_settings.as_ref().is_some_and(QuickSettingsDrawer::is_open)
-            || self.window_info.as_ref().is_some_and(WindowInfoDrawer::is_open)
+            || self
+                .quick_settings
+                .as_ref()
+                .is_some_and(QuickSettingsDrawer::is_open)
+            || self
+                .window_info
+                .as_ref()
+                .is_some_and(WindowInfoDrawer::is_open)
             || self.sidebar.as_ref().is_some_and(SidebarDrawer::is_open)
             || self.settings.as_ref().is_some_and(SettingsDrawer::is_open)
-            || self.launcher.as_ref().is_some_and(CaelestiaLauncher::is_visible)
+            || self
+                .launcher
+                .as_ref()
+                .is_some_and(CaelestiaLauncher::is_visible)
     }
 
     /// Gives every monitor besides the primary its own bar and frame, as
@@ -748,7 +774,11 @@ impl Shell {
                 if let Some(st) = self.status {
                     bar.set_locks(st.caps, st.num);
                 }
-                self.others.push(MonitorChrome { id: m.id, bar, frame });
+                self.others.push(MonitorChrome {
+                    id: m.id,
+                    bar,
+                    frame,
+                });
             }
         }
         if self.others.is_empty() {
@@ -761,7 +791,16 @@ impl Shell {
                 continue;
             };
             let suppressed = !p.show_over_fullscreen && m.fullscreen;
-            c.frame.sync(p.outer_frame, suppressed, m.rect, m.scale, left, p.frame_thickness, p.frame_rounding, s.scheme);
+            c.frame.sync(
+                p.outer_frame,
+                suppressed,
+                m.rect,
+                m.scale,
+                left,
+                p.frame_thickness,
+                p.frame_rounding,
+                s.scheme,
+            );
             c.bar.set_scroll(p.bar_scroll);
             c.bar.set_workspace_windows(p.workspace_windows);
             anim |= c.bar.render(
@@ -794,25 +833,41 @@ impl Shell {
     /// it on the main screen; hidden while the dashboard opens from its spot.
     fn sync_island(&mut self) {
         let on = self.island_on();
-        let hidden = !on || self.suppressed() || self.dash.as_ref().is_some_and(DashboardDrawer::is_open);
+        let hidden =
+            !on || self.suppressed() || self.dash.as_ref().is_some_and(DashboardDrawer::is_open);
         let s = &self.services;
         let placement = island::Placement {
             monitor: s.monitor,
             scale: s.scale,
             left_inset_dp: self.left_inset_dp(),
             right_inset_dp: self.edge_offset_dp(),
-            frame_dp: self.params.outer_frame.then_some(self.params.frame_thickness),
+            frame_dp: self
+                .params
+                .outer_frame
+                .then_some(self.params.frame_thickness),
         };
         let track = if on {
-            self.now_playing.lock().ok().and_then(|g| g.as_ref().and_then(now_playing::NowPlaying::track))
+            self.now_playing
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(now_playing::NowPlaying::track))
         } else {
             None
         };
-        let (clock, scheme) = (format!("{:02}:{:02}", s.clock.hour, s.clock.minute), s.scheme);
-        let Some(i) = self.island.as_mut() else { return };
+        let (clock, scheme) = (
+            format!("{:02}:{:02}", s.clock.hour, s.clock.minute),
+            s.scheme,
+        );
+        let Some(i) = self.island.as_mut() else {
+            return;
+        };
         i.set_clock(clock);
         i.set_track(track);
-        i.set_alert(if on { notifications::newest_toast() } else { None });
+        i.set_alert(if on {
+            notifications::newest_toast()
+        } else {
+            None
+        });
         i.sync(placement, scheme, hidden);
         let moves = i.character_moves();
         if moves && self.character_timer == 0 {
@@ -826,7 +881,9 @@ impl Shell {
     }
 
     fn on_character_timer(&mut self) {
-        let Some(i) = self.island.as_mut() else { return };
+        let Some(i) = self.island.as_mut() else {
+            return;
+        };
         if i.step_character(agents::state()) || !i.character_moves() {
             self.sync_island();
             self.sync_anim_timer(false);
@@ -835,15 +892,21 @@ impl Shell {
 
     fn on_island_input(&mut self) {
         for ev in island::drain_island_events() {
-            let Some(action) = self.island.as_mut().map(|i| i.handle_event(ev)) else { return };
+            let Some(action) = self.island.as_mut().map(|i| i.handle_event(ev)) else {
+                return;
+            };
             match action {
                 IslandAction::None | IslandAction::Redraw => {}
                 IslandAction::OpenDashboard => self.toggle_dashboard(),
                 IslandAction::OpenSidebar => self.toggle_sidebar(),
                 IslandAction::Media(command, app) => {
-                    let _ = std::thread::Builder::new().name("caelestia-island-media".into()).spawn(move || {
-                        let _ = crate::tasks::transport::execute(&crate::tasks::transport::Request { app, command });
-                    });
+                    let _ = std::thread::Builder::new()
+                        .name("caelestia-island-media".into())
+                        .spawn(move || {
+                            let _ = crate::tasks::transport::execute(
+                                &crate::tasks::transport::Request { app, command },
+                            );
+                        });
                 }
             }
         }
@@ -864,7 +927,9 @@ impl Shell {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             )
         };
-        self.tray = tray::TrayHost::start(self.thread_id).map_err(|e| eprintln!("system tray unavailable: {e}")).ok();
+        self.tray = tray::TrayHost::start(self.thread_id)
+            .map_err(|e| eprintln!("system tray unavailable: {e}"))
+            .ok();
         if self.params.forward_toasts {
             let (sender, receiver) = mpsc::channel();
             let thread_id = self.thread_id;
@@ -884,17 +949,20 @@ impl Shell {
                 MSG_VOLUME_CHANGED => self.on_volume_changed(),
                 MSG_MIC_CHANGED => self.on_mic_changed(),
                 vpn::MSG_NET_CHANGED => self.on_net_changed(),
-                MSG_WM_UPDATED | MSG_FOREGROUND | tray::MSG_TRAY_CHANGED => self.repaint(Changes::NONE),
+                MSG_WM_UPDATED | MSG_FOREGROUND | tray::MSG_TRAY_CHANGED => {
+                    self.repaint(Changes::NONE)
+                }
                 edges::MSG_EDGE_HOVER => self.on_edge_hover(msg.wParam.0),
                 MSG_TOASTS => self.on_toasts(),
                 MSG_BAR_INPUT => {
                     let mut dirty = false;
                     for (hwnd, ev) in drain_bar_events() {
-                        let bar = self
-                            .vbar
-                            .as_mut()
-                            .filter(|b| b.hwnd() == hwnd)
-                            .or_else(|| self.others.iter_mut().map(|c| &mut c.bar).find(|b| b.hwnd() == hwnd));
+                        let bar = self.vbar.as_mut().filter(|b| b.hwnd() == hwnd).or_else(|| {
+                            self.others
+                                .iter_mut()
+                                .map(|c| &mut c.bar)
+                                .find(|b| b.hwnd() == hwnd)
+                        });
                         if let Some(bar) = bar {
                             dirty |= bar.handle_input(ev);
                         }
@@ -1056,28 +1124,37 @@ impl Shell {
             self.desktop_clock = desktop_clock::DesktopClockWidget::new().ok();
         }
         if let Some(c) = self.desktop_clock.as_mut() {
-            c.sync(&p.desktop_clock, s.monitor, s.scale, left as i32, edge as i32, s.clock, s.scheme);
-        }
-        let primary = shown.iter().find(|m| m.primary);
-        let bar_anim = others_anim | self.vbar.as_mut().is_some_and(|bar| {
-            bar.set_scroll(p.bar_scroll);
-            bar.set_workspace_windows(p.workspace_windows);
-            bar.set_monitor(primary.map(|m| m.id));
-            notifications::set_dnd_toast(p.status_toasts.dnd);
-            bar.render(
-                suppressed,
-                p.reserve_space,
+            c.sync(
+                &p.desktop_clock,
                 s.monitor,
                 s.scale,
-                p.bar_width,
-                &monitor_view(&s.wm, primary),
-                s.scheme,
+                left as i32,
+                edge as i32,
                 s.clock,
-                s.system,
-                &s.active.title,
-                p.status_icons,
-            )
-        });
+                s.scheme,
+            );
+        }
+        let primary = shown.iter().find(|m| m.primary);
+        let bar_anim = others_anim
+            | self.vbar.as_mut().is_some_and(|bar| {
+                bar.set_scroll(p.bar_scroll);
+                bar.set_workspace_windows(p.workspace_windows);
+                bar.set_monitor(primary.map(|m| m.id));
+                notifications::set_dnd_toast(p.status_toasts.dnd);
+                bar.render(
+                    suppressed,
+                    p.reserve_space,
+                    s.monitor,
+                    s.scale,
+                    p.bar_width,
+                    &monitor_view(&s.wm, primary),
+                    s.scheme,
+                    s.clock,
+                    s.system,
+                    &s.active.title,
+                    p.status_icons,
+                )
+            });
         let drawer = Changes::SCREEN | Changes::FULLSCREEN | Changes::SCHEME;
         if let Some(d) = self.dash.as_mut() {
             let shows = drawer | Changes::WM | Changes::CLOCK | Changes::SYSTEM | Changes::TICK;
@@ -1085,7 +1162,9 @@ impl Shell {
                 if suppressed {
                     d.hide();
                 } else {
-                    d.render(s.panel.0, s.panel.1, left, edge, &s.wm, s.scheme, s.clock, s.system);
+                    d.render(
+                        s.panel.0, s.panel.1, left, edge, &s.wm, s.scheme, s.clock, s.system,
+                    );
                 }
             }
         }
@@ -1113,7 +1192,15 @@ impl Shell {
                 if suppressed {
                     w.hide();
                 } else {
-                    w.render(s.panel.0, s.panel.1, left, &s.active, &s.wm, s.fullscreen, s.scheme);
+                    w.render(
+                        s.panel.0,
+                        s.panel.1,
+                        left,
+                        &s.active,
+                        &s.wm,
+                        s.fullscreen,
+                        s.scheme,
+                    );
                 }
             }
         }
@@ -1147,9 +1234,12 @@ impl Shell {
         }
         // The open sidebar already lists what the toasts would show.
         // The island shows toasts itself while it is on.
-        let toasts = !self.island_on() && !self.sidebar.as_ref().is_some_and(SidebarDrawer::is_open);
+        let toasts =
+            !self.island_on() && !self.sidebar.as_ref().is_some_and(SidebarDrawer::is_open);
         if let Some(n) = self.notifs.as_mut() {
-            n.poll_and_render(toasts, suppressed, s.panel.0, s.panel.1, edge, s.scheme, false);
+            n.poll_and_render(
+                toasts, suppressed, s.panel.0, s.panel.1, edge, s.scheme, false,
+            );
         }
         self.sync_island();
         self.sync_edges();
@@ -1172,11 +1262,21 @@ impl Shell {
         };
         let dash = (on && hover.dashboard && self.dash.is_some()).then(|| {
             let p = dashboard::placement(m, scale, left, edge);
-            RECT { left: p.left, top: m.top, right: p.right, bottom: m.top + thick }
+            RECT {
+                left: p.left,
+                top: m.top,
+                right: p.right,
+                bottom: m.top + thick,
+            }
         });
         let vol = (on && hover.osd && self.vol_osd.is_some()).then(|| {
             let (top, bottom) = osd::vertical_span(m, scale);
-            RECT { left: m.right - thick, top, right: m.right, bottom }
+            RECT {
+                left: m.right - thick,
+                top,
+                right: m.right,
+                bottom,
+            }
         });
         let side = (on && hover.sidebar && self.sidebar.is_some()).then(|| RECT {
             left: m.right - thick,
@@ -1256,13 +1356,20 @@ impl Shell {
         }
         let slack = (HOVER_SLACK_DP * self.services.scale).round() as i32;
         let near = |r: RECT| {
-            pt.x >= r.left - slack && pt.x < r.right + slack && pt.y >= r.top - slack && pt.y < r.bottom + slack
+            pt.x >= r.left - slack
+                && pt.x < r.right + slack
+                && pt.y >= r.top - slack
+                && pt.y < r.bottom + slack
         };
         let on_panel = panel.is_some_and(|h| {
             let mut r = RECT::default();
             unsafe { GetWindowRect(h, &raw mut r) }.is_ok() && near(r)
         });
-        let on_strip = self.edges.as_ref().and_then(|e| e.rect(edge)).is_some_and(near);
+        let on_strip = self
+            .edges
+            .as_ref()
+            .and_then(|e| e.rect(edge))
+            .is_some_and(near);
         if !on_panel && !on_strip {
             self.end_hover();
             self.toggle_panel(edge);
@@ -1318,18 +1425,39 @@ impl Shell {
     /// Runs the 16 ms timer only while something animates.
     fn sync_anim_timer(&mut self, bar_anim: bool) {
         let any_anim = bar_anim
-            || self.dash.as_ref().is_some_and(DashboardDrawer::is_animating)
-            || self.session.as_ref().is_some_and(SessionDrawer::is_animating)
-            || self.window_info.as_ref().is_some_and(WindowInfoDrawer::is_animating)
+            || self
+                .dash
+                .as_ref()
+                .is_some_and(DashboardDrawer::is_animating)
+            || self
+                .session
+                .as_ref()
+                .is_some_and(SessionDrawer::is_animating)
+            || self
+                .window_info
+                .as_ref()
+                .is_some_and(WindowInfoDrawer::is_animating)
             || self.popout.as_ref().is_some_and(Popout::is_animating)
-            || self.sidebar.as_ref().is_some_and(SidebarDrawer::is_animating)
-            || self.settings.as_ref().is_some_and(SettingsDrawer::is_animating)
+            || self
+                .sidebar
+                .as_ref()
+                .is_some_and(SidebarDrawer::is_animating)
+            || self
+                .settings
+                .as_ref()
+                .is_some_and(SettingsDrawer::is_animating)
             || self
                 .quick_settings
                 .as_ref()
                 .is_some_and(QuickSettingsDrawer::is_animating)
-            || self.notifs.as_ref().is_some_and(NotificationStack::is_animating)
-            || self.launcher.as_ref().is_some_and(CaelestiaLauncher::is_animating)
+            || self
+                .notifs
+                .as_ref()
+                .is_some_and(NotificationStack::is_animating)
+            || self
+                .launcher
+                .as_ref()
+                .is_some_and(CaelestiaLauncher::is_animating)
             || self.vol_osd.as_ref().is_some_and(VolumeOsd::is_animating)
             || self.island.as_ref().is_some_and(Island::is_animating);
         if any_anim && self.anim_timer == 0 {
@@ -1536,17 +1664,18 @@ impl Shell {
             return;
         }
         let s = &self.services;
-        let covered = v.auto_hide
-            && {
-                let shown = wm::latest_monitors()
-                    .iter()
-                    .find(|m| m.primary)
-                    .map_or(s.wm.active_workspace, |m| m.active_workspace);
-                wm::latest_clients().iter().any(|c| {
-                    !c.floating && c.special_workspace.is_none() && c.workspace_id == shown
-                })
-            };
-        let vis = self.visualiser.get_or_insert_with(visualiser::Visualiser::new);
+        let covered = v.auto_hide && {
+            let shown = wm::latest_monitors()
+                .iter()
+                .find(|m| m.primary)
+                .map_or(s.wm.active_workspace, |m| m.active_workspace);
+            wm::latest_clients()
+                .iter()
+                .any(|c| !c.floating && c.special_workspace.is_none() && c.workspace_id == shown)
+        };
+        let vis = self
+            .visualiser
+            .get_or_insert_with(visualiser::Visualiser::new);
         if covered {
             vis.set(None);
             return;
@@ -1560,7 +1689,12 @@ impl Shell {
             right: m.right - px(edge_dp),
             bottom,
         };
-        vis.set(Some(visualiser::Placement { rect, bars: v.bars, center_gap: v.center_gap, color: s.scheme.primary }));
+        vis.set(Some(visualiser::Placement {
+            rect,
+            bars: v.bars,
+            center_gap: v.center_gap,
+            color: s.scheme.primary,
+        }));
     }
 
     /// Starts or stops following the microphone, as `osd.enableMicrophone`
@@ -1597,7 +1731,9 @@ impl Shell {
     /// Follows track changes while the now-playing toast is on.
     fn sync_now_playing(&mut self) {
         let toast = self.params.status_toasts.now_playing;
-        let Ok(mut slot) = self.now_playing.lock() else { return };
+        let Ok(mut slot) = self.now_playing.lock() else {
+            return;
+        };
         if !toast && !self.island_on() {
             *slot = None;
             return;
@@ -1608,15 +1744,19 @@ impl Shell {
         }
         drop(slot);
         let target = Arc::clone(&self.now_playing);
-        let _ = std::thread::Builder::new().name("caelestia-now-playing".into()).spawn(move || {
-            let _apartment = crate::apartment::Apartment::new(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
-            let started = now_playing::NowPlaying::start(toast);
-            if let Ok(mut slot) = target.lock() {
-                if slot.is_none() {
-                    *slot = started;
+        let _ = std::thread::Builder::new()
+            .name("caelestia-now-playing".into())
+            .spawn(move || {
+                let _apartment = crate::apartment::Apartment::new(
+                    windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+                );
+                let started = now_playing::NowPlaying::start(toast);
+                if let Ok(mut slot) = target.lock() {
+                    if slot.is_none() {
+                        *slot = started;
+                    }
                 }
-            }
-        });
+            });
     }
 
     fn on_net_changed(&mut self) {
@@ -1627,7 +1767,9 @@ impl Shell {
         if now != self.vpn {
             match (&self.vpn, &now) {
                 (_, Some(name)) => notifications::push_status_toast("VPN connected", name.clone()),
-                (Some(name), None) => notifications::push_status_toast("VPN disconnected", name.clone()),
+                (Some(name), None) => {
+                    notifications::push_status_toast("VPN disconnected", name.clone())
+                }
                 (None, None) => {}
             }
             self.vpn = now;
@@ -1667,7 +1809,15 @@ impl Shell {
         let (Some(osd), Some(vol)) = (self.vol_osd.as_mut(), s.volume) else {
             return;
         };
-        osd.show(vol, self.mic, self.brightness, s.panel.0, s.panel.1, right, s.scheme);
+        osd.show(
+            vol,
+            self.mic,
+            self.brightness,
+            s.panel.0,
+            s.panel.1,
+            right,
+            s.scheme,
+        );
         // Passing the running id restarts the hold time.
         self.osd_timer = unsafe { SetTimer(None, self.osd_timer, osd::HOLD_MS, None) };
     }
@@ -1682,7 +1832,9 @@ impl Shell {
                 dirty |= n.handle_event(ev);
             }
             if dirty {
-                n.poll_and_render(popups, suppressed, s.panel.0, s.panel.1, edge, s.scheme, true);
+                n.poll_and_render(
+                    popups, suppressed, s.panel.0, s.panel.1, edge, s.scheme, true,
+                );
             }
         }
         self.sync_anim_timer(false);
@@ -1706,7 +1858,7 @@ impl Shell {
 
     fn on_slow_tick(&mut self) {
         self.slow_ticks = self.slow_ticks.wrapping_add(1);
-        if self.slow_ticks.is_multiple_of(DOTFILE_CHECK_TICKS) {
+        if self.slow_ticks % DOTFILE_CHECK_TICKS == 0 {
             self.check_files();
         }
         self.repaint(Changes::TICK);
@@ -1755,7 +1907,9 @@ impl Shell {
                 notifications::push_status_toast(title, body);
             }
         }
-        let locks_changed = self.status.is_none_or(|p| (p.caps, p.num) != (now.caps, now.num));
+        let locks_changed = self
+            .status
+            .is_none_or(|p| (p.caps, p.num) != (now.caps, now.num));
         self.status = Some(now);
         if locks_changed {
             let others = self.others.iter_mut().map(|c| &mut c.bar);
@@ -2035,8 +2189,18 @@ mod status_tests {
         };
         let left = monitor_view(&wm, Some(&monitor(1, false)));
         assert_eq!(left.active_workspace, 1);
-        assert_eq!(left.workspaces.iter().filter(|w| w.active).map(|w| w.id).collect::<Vec<_>>(), [1]);
-        assert_eq!(left.active_special_workspace, None, "the scratchpad shows on the focused monitor only");
+        assert_eq!(
+            left.workspaces
+                .iter()
+                .filter(|w| w.active)
+                .map(|w| w.id)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(
+            left.active_special_workspace, None,
+            "the scratchpad shows on the focused monitor only"
+        );
         let right = monitor_view(&wm, Some(&monitor(2, true)));
         assert_eq!(right.active_special_workspace.as_deref(), Some("special"));
         assert_eq!(monitor_view(&wm, None), wm, "unknown monitor: shown as is");
@@ -2048,21 +2212,47 @@ mod status_tests {
         island.wm.gaps_in = 5;
         island.wm.gaps_out = 10;
         island.wm.frame_rounding = 25;
-        assert_eq!(super::with_game_mode(&island).wm.gaps_out, 10, "off: config as is");
+        assert_eq!(
+            super::with_game_mode(&island).wm.gaps_out,
+            10,
+            "off: config as is"
+        );
         super::GAME_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
         let game = super::with_game_mode(&island).into_owned();
         super::GAME_MODE.store(false, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!((game.wm.gaps_in, game.wm.gaps_out, game.wm.frame_rounding, game.wm.border_radius), (0, 0, 0, 0));
+        assert_eq!(
+            (
+                game.wm.gaps_in,
+                game.wm.gaps_out,
+                game.wm.frame_rounding,
+                game.wm.border_radius
+            ),
+            (0, 0, 0, 0)
+        );
         assert!(game.wm.minimal_animations);
-        assert_eq!(super::with_game_mode(&island).wm.gaps_out, 10, "restored when off");
+        assert_eq!(
+            super::with_game_mode(&island).wm.gaps_out,
+            10,
+            "restored when off"
+        );
     }
 
     #[test]
     fn toasts_name_each_change_and_respect_the_switches() {
-        let base = StatusState { caps: false, num: true, charging: Some((false, 40)), layout: 0x0409 };
+        let base = StatusState {
+            caps: false,
+            num: true,
+            charging: Some((false, 40)),
+            layout: 0x0409,
+        };
         let all = StatusToasts::default();
         assert!(status_toasts(base, base, all).is_empty());
-        let now = StatusState { caps: true, num: false, charging: Some((true, 41)), layout: 0x0407 };
+        let now = StatusState {
+            caps: true,
+            num: false,
+            charging: Some((true, 41)),
+            layout: 0x0407,
+        };
         let got = status_toasts(base, now, all);
         assert_eq!(
             got,
@@ -2073,10 +2263,28 @@ mod status_tests {
                 ("Keyboard layout changed", "German (Germany)".to_string()),
             ]
         );
-        let caps_only = StatusToasts { charging: false, num_lock: false, kb_layout: false, ..all };
+        let caps_only = StatusToasts {
+            charging: false,
+            num_lock: false,
+            kb_layout: false,
+            ..all
+        };
         assert_eq!(status_toasts(base, now, caps_only).len(), 1);
-        let desktop = StatusState { charging: None, ..base };
-        assert!(status_toasts(desktop, StatusState { charging: None, ..base }, all).is_empty());
+        let desktop = StatusState {
+            charging: None,
+            ..base
+        };
+        assert!(
+            status_toasts(
+                desktop,
+                StatusState {
+                    charging: None,
+                    ..base
+                },
+                all
+            )
+            .is_empty()
+        );
         // An unknown layout (no focused window) is no change.
         assert!(status_toasts(base, StatusState { layout: 0, ..base }, all).is_empty());
     }

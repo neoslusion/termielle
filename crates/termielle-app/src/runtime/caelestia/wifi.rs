@@ -44,9 +44,8 @@ impl Client {
         }
         let guids = unsafe {
             let count = (*list).dwNumberOfItems as usize;
-            let first = (&raw const (*list).InterfaceInfo).cast::<
-                windows::Win32::NetworkManagement::WiFi::WLAN_INTERFACE_INFO,
-            >();
+            let first = (&raw const (*list).InterfaceInfo)
+                .cast::<windows::Win32::NetworkManagement::WiFi::WLAN_INTERFACE_INFO>();
             (0..count).map(|i| (*first.add(i)).InterfaceGuid).collect()
         };
         unsafe { WlanFreeMemory(list.cast()) };
@@ -55,15 +54,18 @@ impl Client {
 
     fn networks(&self, interface: GUID) -> Vec<WlanEntry> {
         let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
-        let status =
-            unsafe { WlanGetAvailableNetworkList(self.0, &raw const interface, 0, None, &raw mut list) };
+        let status = unsafe {
+            WlanGetAvailableNetworkList(self.0, &raw const interface, 0, None, &raw mut list)
+        };
         if status != 0 || list.is_null() {
             return Vec::new();
         }
         let entries = unsafe {
             let count = (*list).dwNumberOfItems as usize;
             let first = (&raw const (*list).Network).cast::<WLAN_AVAILABLE_NETWORK>();
-            (0..count).map(|i| WlanEntry::from_raw(&*first.add(i), interface)).collect()
+            (0..count)
+                .map(|i| WlanEntry::from_raw(&*first.add(i), interface))
+                .collect()
         };
         unsafe { WlanFreeMemory(list.cast()) };
         entries
@@ -164,8 +166,14 @@ pub(crate) fn connect(network: &WifiNetwork) -> Result<(), String> {
         dot11BssType: dot11_BSS_type_any,
         dwFlags: 0,
     };
-    let status =
-        unsafe { WlanConnect(client.0, &raw const network.interface, &raw const params, None) };
+    let status = unsafe {
+        WlanConnect(
+            client.0,
+            &raw const network.interface,
+            &raw const params,
+            None,
+        )
+    };
     if status == 0 {
         Ok(())
     } else {

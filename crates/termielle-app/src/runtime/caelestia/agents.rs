@@ -13,26 +13,34 @@ static SESSIONS: OnceLock<Mutex<SessionReducer>> = OnceLock::new();
 
 /// Listens on `pipe` for the life of the process.
 pub(crate) fn listen(pipe: String, ready_hold_ms: u64, busy_stall_ms: u64) {
-    if SESSIONS.set(Mutex::new(SessionReducer::new(ready_hold_ms, busy_stall_ms))).is_err() {
+    if SESSIONS
+        .set(Mutex::new(SessionReducer::new(
+            ready_hold_ms,
+            busy_stall_ms,
+        )))
+        .is_err()
+    {
         return;
     }
-    let started = std::thread::Builder::new().name("termielle-agents".into()).spawn(move || {
-        let Some(server) = bind(&pipe) else { return };
-        loop {
-            match server.receive_one() {
-                // An invalid line is the sender's fault; there is no reply.
-                Ok(line) => {
-                    if let (Ok(event), Some(Ok(mut sessions))) =
-                        (decode_event_line(&line), SESSIONS.get().map(Mutex::lock))
-                    {
-                        let _ = sessions.apply_at(event, now_ms());
+    let started = std::thread::Builder::new()
+        .name("termielle-agents".into())
+        .spawn(move || {
+            let Some(server) = bind(&pipe) else { return };
+            loop {
+                match server.receive_one() {
+                    // An invalid line is the sender's fault; there is no reply.
+                    Ok(line) => {
+                        if let (Ok(event), Some(Ok(mut sessions))) =
+                            (decode_event_line(&line), SESSIONS.get().map(Mutex::lock))
+                        {
+                            let _ = sessions.apply_at(event, now_ms());
+                        }
                     }
+                    // One broken connection; do not spin if they all break.
+                    Err(_) => std::thread::sleep(Duration::from_millis(250)),
                 }
-                // One broken connection; do not spin if they all break.
-                Err(_) => std::thread::sleep(Duration::from_millis(250)),
             }
-        }
-    });
+        });
     if let Err(e) = started {
         eprintln!("agent events unavailable: {e}");
     }
@@ -64,5 +72,7 @@ pub(super) fn state() -> VisualState {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }

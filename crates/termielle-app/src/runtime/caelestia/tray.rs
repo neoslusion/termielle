@@ -11,18 +11,19 @@ use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::UI::Shell::{SHAllocShared, SHFreeShared, SHLockShared, SHUnlockShared};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Shell::{SHAllocShared, SHFreeShared, SHLockShared, SHUnlockShared};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, KillTimer, MSG, SetTimer, WM_QUIT, WM_TIMER, GetCursorPos, GetWindowThreadProcessId, HICON, HWND_BROADCAST,
-    HWND_TOPMOST, IsWindow, MSGFLT_ALLOW, PostMessageW, PostThreadMessageW, RegisterClassW,
-    RegisterWindowMessageW, SEND_MESSAGE_TIMEOUT_FLAGS, SMTO_ABORTIFHUNG, SMTO_NORMAL,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SendNotifyMessageW, SetWindowPos,
-    WM_APP, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
+    GetWindowThreadProcessId, HICON, HWND_BROADCAST, HWND_TOPMOST, IsWindow, KillTimer, MSG,
+    MSGFLT_ALLOW, PostMessageW, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW,
+    SEND_MESSAGE_TIMEOUT_FLAGS, SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SendMessageTimeoutW, SendNotifyMessageW, SetTimer, SetWindowPos, WM_APP,
+    WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{GUID, PCWSTR, w};
 
@@ -120,7 +121,11 @@ struct State {
     notify_thread: u32,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { icons: Vec::new(), generation: 0, notify_thread: 0 });
+static STATE: Mutex<State> = Mutex::new(State {
+    icons: Vec::new(),
+    generation: 0,
+    notify_thread: 0,
+});
 
 fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -152,8 +157,10 @@ pub(crate) fn for_each_visible(mut f: impl FnMut(usize, &FrameBuffer, &str)) {
 /// Clicks icon `index` the way Explorer does: button down and up, then the
 /// select or context-menu message newer apps listen for.
 pub(crate) fn activate(index: usize, right_click: bool) {
-    let Some((owner, uid, callback, version)) =
-        state().icons.get(index).map(|i| (i.owner, i.uid, i.callback, i.version))
+    let Some((owner, uid, callback, version)) = state()
+        .icons
+        .get(index)
+        .map(|i| (i.owner, i.uid, i.callback, i.version))
     else {
         return;
     };
@@ -223,7 +230,10 @@ impl TrayHost {
             })
             .map_err(|e| e.to_string())?;
         let thread_id = rx.recv().map_err(|e| e.to_string())??;
-        Ok(Self { thread_id, thread: Some(thread) })
+        Ok(Self {
+            thread_id,
+            thread: Some(thread),
+        })
     }
 }
 
@@ -275,7 +285,10 @@ impl TrayWindow {
             // Lets apps at lower integrity reach the tray, as with Explorer's.
             let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
         }
-        let window = Self { hwnd, taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) } };
+        let window = Self {
+            hwnd,
+            taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+        };
         window.claim();
         Ok(window)
     }
@@ -284,7 +297,15 @@ impl TrayWindow {
     /// icons again, so they reach this window.
     fn claim(&self) {
         unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
             let _ = SendNotifyMessageW(HWND_BROADCAST, self.taskbar_created, WPARAM(0), LPARAM(0));
         }
     }
@@ -297,7 +318,9 @@ impl TrayWindow {
         }
         let mut s = state();
         let before = s.icons.len();
-        s.icons.retain(|i| unsafe { IsWindow(Some(HWND(i.owner as *mut core::ffi::c_void))) }.as_bool());
+        s.icons.retain(|i| {
+            unsafe { IsWindow(Some(HWND(i.owner as *mut core::ffi::c_void))) }.as_bool()
+        });
         if s.icons.len() != before {
             changed(&mut s);
         }
@@ -330,7 +353,12 @@ impl TrayWindow {
     }
 }
 
-unsafe extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn tray_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     if msg != WM_COPYDATA || lparam.0 == 0 {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
@@ -338,7 +366,8 @@ unsafe extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
     let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
     if cds.dwData == COPYDATA_APPBAR {
         // Explorer's answer is the answer.
-        let result = forward_appbar_position(wparam, cds).or_else(|| forward_to_explorer(wparam, lparam));
+        let result =
+            forward_appbar_position(wparam, cds).or_else(|| forward_to_explorer(wparam, lparam));
         return LRESULT(result.unwrap_or(0) as isize);
     }
     let _ = forward_to_explorer(wparam, lparam);
@@ -351,7 +380,9 @@ unsafe extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
     // Decoded before taking the lock, so the bar never waits on it.
     let image = (data.nid.flags & NIF_ICON != 0).then(|| decode(data.nid.hicon));
     let mut s = state();
-    if apply(&mut s.icons, data.message, &data.nid, |_| image.clone().flatten()) {
+    if apply(&mut s.icons, data.message, &data.nid, |_| {
+        image.clone().flatten()
+    }) {
         changed(&mut s);
     }
     LRESULT(1)
@@ -363,7 +394,11 @@ fn read_tray_data(cds: &COPYDATASTRUCT) -> Option<TrayData> {
     if cds.lpData.is_null() || (cds.cbData as usize) < 8 {
         return None;
     }
-    let mut data = TrayData { signature: 0, message: 0, nid: NotifyIconData32::default() };
+    let mut data = TrayData {
+        signature: 0,
+        message: 0,
+        nid: NotifyIconData32::default(),
+    };
     let len = (cds.cbData as usize).min(std::mem::size_of::<TrayData>());
     // SAFETY: the sender's buffer holds cbData bytes; we copy at most that.
     unsafe {
@@ -380,7 +415,17 @@ fn forward_to_explorer(wparam: WPARAM, lparam: LPARAM) -> Option<usize> {
 fn send_copydata(to: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<usize> {
     let mut result = 0usize;
     let flags = SEND_MESSAGE_TIMEOUT_FLAGS(SMTO_ABORTIFHUNG.0 | SMTO_NORMAL.0);
-    let sent = unsafe { SendMessageTimeoutW(to, WM_COPYDATA, wparam, lparam, flags, 2_000, Some(&raw mut result)) };
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            to,
+            WM_COPYDATA,
+            wparam,
+            lparam,
+            flags,
+            2_000,
+            Some(&raw mut result),
+        )
+    };
     (sent.0 != 0).then_some(result)
 }
 
@@ -418,7 +463,13 @@ fn forward_appbar_position(wparam: WPARAM, cds: &COPYDATASTRUCT) -> Option<usize
     if request.is_null() {
         return None;
     }
-    let copy = unsafe { SHAllocShared(Some(request.cast_const()), APPBARDATA_BYTES as u32, explorer_pid) };
+    let copy = unsafe {
+        SHAllocShared(
+            Some(request.cast_const()),
+            APPBARDATA_BYTES as u32,
+            explorer_pid,
+        )
+    };
     let result = if copy.is_invalid() {
         None
     } else {
@@ -434,7 +485,11 @@ fn forward_appbar_position(wparam: WPARAM, cds: &COPYDATASTRUCT) -> Option<usize
         let answer = unsafe { SHLockShared(copy, explorer_pid) };
         if !answer.is_null() {
             unsafe {
-                std::ptr::copy_nonoverlapping(answer.cast::<u8>(), request.cast::<u8>(), APPBARDATA_BYTES);
+                std::ptr::copy_nonoverlapping(
+                    answer.cast::<u8>(),
+                    request.cast::<u8>(),
+                    APPBARDATA_BYTES,
+                );
                 let _ = SHUnlockShared(answer);
             }
         }
@@ -453,7 +508,12 @@ fn decode(hicon: u32) -> Option<FrameBuffer> {
     // 32-bit handles widen with sign extension.
     let handle = HICON(hicon as i32 as isize as *mut core::ffi::c_void);
     let (width, height, pixels_pbgra) = crate::tasks::decode_icon(handle)?;
-    let frame = FrameBuffer { width, height, pixels_pbgra, scale: 1.0 };
+    let frame = FrameBuffer {
+        width,
+        height,
+        pixels_pbgra,
+        scale: 1.0,
+    };
     Some(if width > MAX_ICON_PX || height > MAX_ICON_PX {
         crate::animation::resample_bilinear(&frame, MAX_ICON_PX, MAX_ICON_PX)
     } else {
@@ -504,7 +564,11 @@ fn apply(
         icon.image = decode(nid.hicon);
     }
     if nid.flags & NIF_TIP != 0 {
-        let end = nid.tip.iter().position(|&c| c == 0).unwrap_or(nid.tip.len());
+        let end = nid
+            .tip
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(nid.tip.len());
         icon.tip = String::from_utf16_lossy(&nid.tip[..end]);
     }
     if nid.flags & NIF_STATE != 0 && nid.state_mask & NIS_HIDDEN != 0 {
@@ -518,11 +582,21 @@ mod tests {
     use super::*;
 
     fn nid(hwnd: u32, uid: u32, flags: u32) -> NotifyIconData32 {
-        NotifyIconData32 { hwnd, uid, flags, ..Default::default() }
+        NotifyIconData32 {
+            hwnd,
+            uid,
+            flags,
+            ..Default::default()
+        }
     }
 
     fn image(_: u32) -> Option<FrameBuffer> {
-        Some(FrameBuffer { width: 1, height: 1, pixels_pbgra: vec![0; 4], ..Default::default() })
+        Some(FrameBuffer {
+            width: 1,
+            height: 1,
+            pixels_pbgra: vec![0; 4],
+            ..Default::default()
+        })
     }
 
     #[test]
@@ -532,7 +606,10 @@ mod tests {
         add.callback_message = 0x8001;
         add.tip[..3].copy_from_slice(&[u16::from(b'A'), u16::from(b'p'), u16::from(b'p')]);
         assert!(apply(&mut icons, NIM_ADD, &add, image));
-        assert_eq!((icons.len(), icons[0].callback, icons[0].tip.as_str()), (1, 0x8001, "App"));
+        assert_eq!(
+            (icons.len(), icons[0].callback, icons[0].tip.as_str()),
+            (1, 0x8001, "App")
+        );
         assert!(icons[0].image.is_some());
 
         // A second add for the same icon changes it instead of doubling it.
@@ -550,7 +627,10 @@ mod tests {
         assert!(apply(&mut icons, NIM_MODIFY, &hide, image));
         assert!(icons[0].hidden);
 
-        assert!(!apply(&mut icons, NIM_MODIFY, &nid(10, 2, NIF_TIP), image), "unknown icons are not created by a change");
+        assert!(
+            !apply(&mut icons, NIM_MODIFY, &nid(10, 2, NIF_TIP), image),
+            "unknown icons are not created by a change"
+        );
         assert!(apply(&mut icons, NIM_DELETE, &nid(10, 1, 0), image));
         assert!(icons.is_empty());
     }
@@ -564,11 +644,21 @@ mod tests {
         let mut moved = nid(20, 9, NIF_GUID | NIF_TIP);
         moved.guid = a.guid;
         apply(&mut icons, NIM_MODIFY, &moved, image);
-        assert_eq!(icons.len(), 1, "same guid from a new window is the same icon");
+        assert_eq!(
+            icons.len(),
+            1,
+            "same guid from a new window is the same icon"
+        );
 
         let pt = POINT { x: 5, y: 7 };
-        assert_eq!(callback_params(4, 3, WM_LBUTTONUP, pt), (5 | (7 << 16), (WM_LBUTTONUP | (3 << 16)) as isize));
-        assert_eq!(callback_params(0, 3, WM_LBUTTONUP, pt), (3, WM_LBUTTONUP as isize));
+        assert_eq!(
+            callback_params(4, 3, WM_LBUTTONUP, pt),
+            (5 | (7 << 16), (WM_LBUTTONUP | (3 << 16)) as isize)
+        );
+        assert_eq!(
+            callback_params(0, 3, WM_LBUTTONUP, pt),
+            (3, WM_LBUTTONUP as isize)
+        );
     }
 
     #[test]
@@ -582,7 +672,11 @@ mod tests {
     #[test]
     fn only_signed_tray_data_is_read() {
         let read = |signature: u32| {
-            let mut data = TrayData { signature, message: NIM_ADD, nid: nid(1, 2, 0) };
+            let mut data = TrayData {
+                signature,
+                message: NIM_ADD,
+                nid: nid(1, 2, 0),
+            };
             let cds = COPYDATASTRUCT {
                 dwData: COPYDATA_TRAY,
                 cbData: std::mem::size_of::<TrayData>() as u32,

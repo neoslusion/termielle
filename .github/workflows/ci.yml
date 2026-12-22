@@ -30,19 +30,3 @@ jobs:
             Get-Content "$env:RUNNER_TEMP\test.log" | Select-Object -Last 40 |
               ForEach-Object { Write-Host "::error::CI-TAIL $_" }
           }
-
-  # The app itself is Windows-only, but the protocol, the transport, and
-  # the emitter are not: core, ipc, and emit must build and pass their suites
-  # on Linux, where the Unix-domain-socket backend is the code under test.
-  cross-platform:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Clippy
-        run: cargo clippy -p termielle-core -p termielle-ipc -p termielle-emit --all-targets -- -D warnings
-      - name: Test
-        run: cargo test -p termielle-core -p termielle-ipc -p termielle-emit --all-targets

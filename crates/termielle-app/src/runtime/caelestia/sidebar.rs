@@ -12,16 +12,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IDC_HAND, LoadCursorW,
-    MA_NOACTIVATE, PostThreadMessageW, SetCursor,
+    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostThreadMessageW, SetCursor,
     WHEEL_DELTA, WM_APP, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_SETCURSOR,
 };
 use windows::core::{PCWSTR, w};
 
 use super::drawer::Drawer;
-use super::ui::{self, icon};
 use super::notifications::{self, HistoryItem};
+use super::ui::{self, icon};
 
 const SIDEBAR_CLASS: PCWSTR = w!("TermielleCaelestiaSidebar");
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -76,7 +75,10 @@ fn push_event(ev: SidebarEvent) {
 
 fn point(lparam: LPARAM) -> (i32, i32) {
     let v = lparam.0 as usize;
-    (i32::from(v as u16 as i16), i32::from((v >> 16) as u16 as i16))
+    (
+        i32::from(v as u16 as i16),
+        i32::from((v >> 16) as u16 as i16),
+    )
 }
 
 unsafe extern "system" fn sidebar_wndproc(
@@ -289,7 +291,13 @@ impl SidebarDrawer {
             .map(|h| h.target)
     }
 
-    pub(crate) fn render(&mut self, monitor: RECT, scale: f32, edge_dp: u32, scheme: CaelestiaScheme) {
+    pub(crate) fn render(
+        &mut self,
+        monitor: RECT,
+        scale: f32,
+        edge_dp: u32,
+        scheme: CaelestiaScheme,
+    ) {
         if !self.win.anim.is_active() {
             return;
         }
@@ -318,10 +326,24 @@ impl SidebarDrawer {
         let inner_w = W_DP - 2 * PAD as u32;
 
         let mut y = PAD;
-        ui::text(&mut self.win.frame, "Notifications", (PAD, y, inner_w, HEADER_H as u32), ui::TITLE, true, scheme.primary);
+        ui::text(
+            &mut self.win.frame,
+            "Notifications",
+            (PAD, y, inner_w, HEADER_H as u32),
+            ui::TITLE,
+            true,
+            scheme.primary,
+        );
         if !history.is_empty() {
             let count = history.len().to_string();
-            ui::right(&mut self.win.frame, &count, (PAD, y, inner_w - 4, HEADER_H as u32), ui::BODY, true, scheme.secondary);
+            ui::right(
+                &mut self.win.frame,
+                &count,
+                (PAD, y, inner_w - 4, HEADER_H as u32),
+                ui::BODY,
+                true,
+                scheme.secondary,
+            );
         }
         y += HEADER_H + 10;
 
@@ -334,18 +356,52 @@ impl SidebarDrawer {
         for (i, (target, label, active)) in controls.into_iter().enumerate() {
             let x = PAD + i as i32 * (bw + gap);
             let hovered = self.hovered == Some(target);
-            ui::button(&mut self.win.frame, label, (x, y, bw as u32, CONTROLS_H), active, hovered, scheme);
-            self.hits.push(Hit { target, x, y, w: bw, h: CONTROLS_H as i32 });
+            ui::button(
+                &mut self.win.frame,
+                label,
+                (x, y, bw as u32, CONTROLS_H),
+                active,
+                hovered,
+                scheme,
+            );
+            self.hits.push(Hit {
+                target,
+                x,
+                y,
+                w: bw,
+                h: CONTROLS_H as i32,
+            });
         }
         y += CONTROLS_H as i32 + 14;
 
         if history.is_empty() {
-            ui::centred(&mut self.win.frame, icon::BELL, (PAD, y + 6, inner_w, 30), ui::ICON_LARGE, false, scheme.accent);
-            ui::centred(&mut self.win.frame, "No notifications", (PAD, y + 42, inner_w, 20), ui::BODY, false, scheme.secondary);
+            ui::centred(
+                &mut self.win.frame,
+                icon::BELL,
+                (PAD, y + 6, inner_w, 30),
+                ui::ICON_LARGE,
+                false,
+                scheme.accent,
+            );
+            ui::centred(
+                &mut self.win.frame,
+                "No notifications",
+                (PAD, y + 42, inner_w, 20),
+                ui::BODY,
+                false,
+                scheme.secondary,
+            );
         }
         if newer {
             let label = format!("\u{2191} {first} newer");
-            ui::centred(&mut self.win.frame, &label, (PAD, y, inner_w, MORE_H as u32), ui::CAPTION, false, scheme.secondary);
+            ui::centred(
+                &mut self.win.frame,
+                &label,
+                (PAD, y, inner_w, MORE_H as u32),
+                ui::CAPTION,
+                false,
+                scheme.secondary,
+            );
             y += MORE_H + CARD_GAP;
         }
         for item in history.iter().skip(first).take(shown) {
@@ -355,7 +411,14 @@ impl SidebarDrawer {
         if more {
             let rest = history.len() - first - shown;
             let label = format!("+{rest} older");
-            ui::centred(&mut self.win.frame, &label, (PAD, y, inner_w, MORE_H as u32), ui::CAPTION, false, scheme.secondary);
+            ui::centred(
+                &mut self.win.frame,
+                &label,
+                (PAD, y, inner_w, MORE_H as u32),
+                ui::CAPTION,
+                false,
+                scheme.secondary,
+            );
         }
 
         let w_px = self.win.frame.width as i32;
@@ -366,12 +429,23 @@ impl SidebarDrawer {
     }
 
     fn paint_card(&mut self, item: &HistoryItem, y: i32, inner_w: u32, scheme: CaelestiaScheme) {
-        ui::card(&mut self.win.frame, (PAD, y, inner_w, CARD_H as u32), scheme);
+        ui::card(
+            &mut self.win.frame,
+            (PAD, y, inner_w, CARD_H as u32),
+            scheme,
+        );
         let text_x = PAD + 12;
         let close_x = PAD + inner_w as i32 - 8 - CLOSE_DP;
         let time_w = 40;
         let title_w = (close_x - 6 - time_w - text_x).max(0) as u32;
-        ui::text(&mut self.win.frame, &item.title, (text_x, y + 7, title_w, 20), ui::BODY, true, scheme.primary);
+        ui::text(
+            &mut self.win.frame,
+            &item.title,
+            (text_x, y + 7, title_w, 20),
+            ui::BODY,
+            true,
+            scheme.primary,
+        );
         let time = format!("{:02}:{:02}", item.time.0, item.time.1);
         ui::right(
             &mut self.win.frame,
@@ -382,7 +456,14 @@ impl SidebarDrawer {
             scheme.secondary,
         );
         let body_w = (PAD + inner_w as i32 - 12 - text_x).max(0) as u32;
-        ui::text(&mut self.win.frame, &item.body, (text_x, y + 30, body_w, 20), ui::CAPTION, false, scheme.secondary);
+        ui::text(
+            &mut self.win.frame,
+            &item.body,
+            (text_x, y + 30, body_w, 20),
+            ui::CAPTION,
+            false,
+            scheme.secondary,
+        );
 
         let target = Target::Close(item.id);
         let hovered = self.hovered == Some(target);
@@ -395,7 +476,13 @@ impl SidebarDrawer {
             hovered,
             scheme,
         );
-        self.hits.push(Hit { target, x: close_x, y: cy, w: CLOSE_DP, h: CLOSE_DP });
+        self.hits.push(Hit {
+            target,
+            x: close_x,
+            y: cy,
+            w: CLOSE_DP,
+            h: CLOSE_DP,
+        });
     }
 }
 
@@ -411,7 +498,12 @@ mod tests {
         let avail = 4 * CARD_H + 3 * CARD_GAP - 1;
         let (n, more) = fit_cards(4, avail);
         assert!(more);
-        assert!(n * CARD_H as usize + n.saturating_sub(1) * CARD_GAP as usize + (CARD_GAP + MORE_H) as usize <= avail as usize);
+        assert!(
+            n * CARD_H as usize
+                + n.saturating_sub(1) * CARD_GAP as usize
+                + (CARD_GAP + MORE_H) as usize
+                <= avail as usize
+        );
         assert_eq!(n, 3);
     }
 

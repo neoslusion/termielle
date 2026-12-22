@@ -13,8 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::animation::FrameBuffer;
 use super::ui;
+use crate::animation::FrameBuffer;
 use crate::runtime::layered::present_layered;
 use crate::theme::wallpaper::CaelestiaScheme;
 
@@ -25,10 +25,28 @@ const W_DP: f32 = 300.0;
 const H_DP: f32 = 120.0;
 /// Space between the clock and the bar or frame.
 const MARGIN_DP: f32 = 28.0;
-const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const WEEKDAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
 const MONTHS: [&str; 12] = [
-    "January", "February", "March", "April", "May", "June", "July", "August", "September",
-    "October", "November", "December",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
 ];
 
 pub(super) unsafe extern "system" fn clock_wndproc(
@@ -127,7 +145,13 @@ impl DesktopClockWidget {
             return;
         }
         let key = Key {
-            clock: (clock.hour, clock.minute, clock.weekday, clock.month, clock.day),
+            clock: (
+                clock.hour,
+                clock.minute,
+                clock.weekday,
+                clock.month,
+                clock.day,
+            ),
             monitor: (monitor.left, monitor.top, monitor.right, monitor.bottom),
             scale,
             insets: (left_inset_dp, edge_dp),
@@ -158,11 +182,32 @@ impl DesktopClockWidget {
         let width = w_dp as u32;
         // A soft offset copy under the text keeps it readable on any wallpaper.
         for (dx, ink) in [(2, shadow), (0, scheme.primary)] {
-            ui::centred(&mut self.frame, &time, (dx, dx, width, time_h), time_px, true, ink);
-            ui::centred(&mut self.frame, &date, (dx, time_h as i32 + dx, width, date_h), date_px, false, ink);
+            ui::centred(
+                &mut self.frame,
+                &time,
+                (dx, dx, width, time_h),
+                time_px,
+                true,
+                ink,
+            );
+            ui::centred(
+                &mut self.frame,
+                &date,
+                (dx, time_h as i32 + dx, width, date_h),
+                date_px,
+                false,
+                ink,
+            );
         }
 
-        let (x_dp, y_dp) = place(&cfg.position, monitor, scale, (w_dp, h_dp), left_inset_dp, edge_dp);
+        let (x_dp, y_dp) = place(
+            &cfg.position,
+            monitor,
+            scale,
+            (w_dp, h_dp),
+            left_inset_dp,
+            edge_dp,
+        );
         let origin = (
             monitor.left + (x_dp * scale).round() as i32,
             monitor.top + (y_dp * scale).round() as i32,
@@ -228,16 +273,27 @@ mod tests {
 
     #[test]
     fn places_the_clock_in_caelestias_positions() {
-        let mon = RECT { left: 0, top: 0, right: 2000, bottom: 1000 };
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 2000,
+            bottom: 1000,
+        };
         let size = (300.0, 120.0);
         // Bottom-right keeps clear of the frame edge.
-        assert_eq!(place("bottom-right", mon, 1.0, size, 60, 10), (2000.0 - 38.0 - 300.0, 1000.0 - 38.0 - 120.0));
+        assert_eq!(
+            place("bottom-right", mon, 1.0, size, 60, 10),
+            (2000.0 - 38.0 - 300.0, 1000.0 - 38.0 - 120.0)
+        );
         // Top-left keeps clear of the bar.
         assert_eq!(place("top-left", mon, 1.0, size, 60, 10), (88.0, 38.0));
         let (x, y) = place("middle-center", mon, 2.0, size, 0, 0);
         assert_eq!(y, (500.0 - 120.0) / 2.0);
         assert_eq!(x, 28.0 + (1000.0 - 56.0 - 300.0) / 2.0);
         // Unknown text falls back to bottom-right.
-        assert_eq!(place("nonsense", mon, 1.0, size, 0, 0), place("bottom-right", mon, 1.0, size, 0, 0));
+        assert_eq!(
+            place("nonsense", mon, 1.0, size, 0, 0),
+            place("bottom-right", mon, 1.0, size, 0, 0)
+        );
     }
 }

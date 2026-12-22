@@ -102,18 +102,23 @@ impl Default for FrameBuffer {
 ///
 /// Only the current frame is held. COM is initialized for this thread while
 /// decoding, so call it from a thread that has no other use for COM.
-pub fn decode(path: &Path, mut on_frame: impl FnMut(&FrameBuffer, u32)) -> Result<(), AnimationError> {
+pub fn decode(
+    path: &Path,
+    mut on_frame: impl FnMut(&FrameBuffer, u32),
+) -> Result<(), AnimationError> {
     // First, so it is dropped last: every COM object must be gone by then.
     let _com = ComInitialized::initialize()?;
     // Outlives the stream, which reads from it without copying.
     let bytes = std::fs::read(path).map_err(|_| AnimationError::ReadFailed)?;
     let factory: IWICImagingFactory =
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.map_err(win32)?;
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+            .map_err(win32)?;
     let stream = unsafe { factory.CreateStream() }.map_err(win32)?;
     unsafe { stream.InitializeFromMemory(&bytes) }.map_err(win32)?;
-    let decoder =
-        unsafe { factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand) }
-            .map_err(win32)?;
+    let decoder = unsafe {
+        factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+    }
+    .map_err(win32)?;
     let frame_count = unsafe { decoder.GetFrameCount() }.map_err(win32)?;
     if frame_count == 0 {
         return Err(AnimationError::Empty);
@@ -136,7 +141,15 @@ pub fn decode(path: &Path, mut on_frame: impl FnMut(&FrameBuffer, u32)) -> Resul
         composite(&mut canvas, &convert(&factory, &frame)?, left, top);
         on_frame(&canvas, clamp_delay(delay_hundredths));
         match disposal {
-            Disposal::Background => clear_rect(&mut canvas, Rect { left, top, width, height }),
+            Disposal::Background => clear_rect(
+                &mut canvas,
+                Rect {
+                    left,
+                    top,
+                    width,
+                    height,
+                },
+            ),
             Disposal::Previous => canvas.pixels_pbgra.copy_from_slice(&saved),
             Disposal::Keep => {}
         }
@@ -145,7 +158,10 @@ pub fn decode(path: &Path, mut on_frame: impl FnMut(&FrameBuffer, u32)) -> Resul
 }
 
 /// Converts one decoded frame to premultiplied BGRA at its native size.
-fn convert(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> Result<FrameBuffer, AnimationError> {
+fn convert(
+    factory: &IWICImagingFactory,
+    frame: &IWICBitmapFrameDecode,
+) -> Result<FrameBuffer, AnimationError> {
     let converter: IWICFormatConverter =
         unsafe { factory.CreateFormatConverter() }.map_err(win32)?;
     unsafe {

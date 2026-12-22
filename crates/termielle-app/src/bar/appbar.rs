@@ -4,7 +4,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect, SW_HIDE, SW_SHOW, ShowWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetWindowRect, SW_HIDE, SW_SHOW, ShowWindow,
+};
 use windows::core::w;
 
 /// True while this process has the native taskbar hidden.
@@ -49,7 +51,10 @@ fn show_taskbar_windows() {
 fn hide_taskbar_windows() -> bool {
     let secondary = unsafe { FindWindowW(w!("Shell_SecondaryTrayWnd"), None) }.ok();
     let mut widened = false;
-    for hwnd in [crate::win_util::explorer_taskbar(), secondary].into_iter().flatten() {
+    for hwnd in [crate::win_util::explorer_taskbar(), secondary]
+        .into_iter()
+        .flatten()
+    {
         if !hwnd.is_invalid() {
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             widened |= reclaim_taskbar_space(hwnd);
@@ -101,7 +106,9 @@ fn widened(work: RECT, monitor: RECT, taskbar: RECT) -> Option<(RECT, Side)> {
 /// its bars, and the caller re-asserts this on its re-hide tick). True when
 /// it changed the work area.
 fn reclaim_taskbar_space(taskbar: HWND) -> bool {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect,
+    };
     // Physical pixels: on a scaled monitor, other DPI modes report rounded
     // rectangles, and the taskbar no longer lines up with the work area.
     let _dpi = crate::win_util::PhysicalDpi::enter();
@@ -113,7 +120,10 @@ fn reclaim_taskbar_space(taskbar: HWND) -> bool {
     if monitor.is_invalid() {
         return false;
     }
-    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
     if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
         return false;
     }
@@ -131,12 +141,17 @@ fn reclaim_taskbar_space(taskbar: HWND) -> bool {
 
 /// Puts the taskbars' strips back out of the work areas widened above.
 fn give_back_taskbar_space() {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect,
+    };
     let _dpi = crate::win_util::PhysicalDpi::enter();
     let reclaimed = std::mem::take(&mut *RECLAIMED.lock().unwrap_or_else(|e| e.into_inner()));
     for (monitor_rect, side) in reclaimed {
         let monitor = unsafe { MonitorFromRect(&raw const monitor_rect, MONITOR_DEFAULTTONULL) };
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
         if monitor.is_invalid() || !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
             continue;
         }
@@ -157,9 +172,19 @@ fn give_back_taskbar_space() {
 /// No change broadcast: Explorer answers one by reserving its hidden
 /// taskbar's strip again, so callers lay out their own windows instead.
 fn set_work_area(work: RECT) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{SPI_SETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_SETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
     let mut work = work;
-    unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, Some((&raw mut work).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.is_ok()
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some((&raw mut work).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok()
 }
 
 #[cfg(test)]
@@ -167,7 +192,12 @@ mod taskbar_space_tests {
     use super::*;
 
     fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
-        RECT { left, top, right, bottom }
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
     }
 
     #[test]
@@ -176,10 +206,18 @@ mod taskbar_space_tests {
         // Bottom taskbar, with a left bar of our own keeping its space.
         let (work, side) = widened(r(48, 0, 1920, 1140), monitor, r(0, 1140, 1920, 1200)).unwrap();
         assert_eq!((work, side), (r(48, 0, 1920, 1200), Side::Bottom(1140)));
-        assert_eq!(widened(r(0, 48, 1920, 1200), monitor, r(0, 0, 1920, 48)).unwrap().1, Side::Top(48));
+        assert_eq!(
+            widened(r(0, 48, 1920, 1200), monitor, r(0, 0, 1920, 48))
+                .unwrap()
+                .1,
+            Side::Top(48)
+        );
         // An auto-hidden taskbar holds nothing back.
         assert_eq!(widened(monitor, monitor, r(0, 1198, 1920, 1200)), None);
         // Another bar between the taskbar and the work area keeps its space.
-        assert_eq!(widened(r(0, 0, 1920, 1100), monitor, r(0, 1140, 1920, 1200)), None);
+        assert_eq!(
+            widened(r(0, 0, 1920, 1100), monitor, r(0, 1140, 1920, 1200)),
+            None
+        );
     }
 }

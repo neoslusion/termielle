@@ -103,7 +103,10 @@ pub fn execute(request: &Request) -> Result<(), Error> {
             if !controls.IsShuffleEnabled()? {
                 return Err(Error::Unsupported);
             }
-            let on = playback.IsShuffleActive().and_then(|r| r.Value()).unwrap_or(false);
+            let on = playback
+                .IsShuffleActive()
+                .and_then(|r| r.Value())
+                .unwrap_or(false);
             Some(session.TryChangeShuffleActiveAsync(!on)?)
         }
         Command::Repeat => {
@@ -128,7 +131,11 @@ pub fn execute(request: &Request) -> Result<(), Error> {
         _ => None,
     };
     if let Some(pending) = pending {
-        return accepted(super::block_async(pending, |op| op.Status(), |op| op.GetResults())?);
+        return accepted(super::block_async(
+            pending,
+            |op| op.Status(),
+            |op| op.GetResults(),
+        )?);
     }
     let capabilities = Capabilities {
         play: controls.IsPlayEnabled()?,

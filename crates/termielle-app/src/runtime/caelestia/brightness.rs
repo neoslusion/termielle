@@ -9,8 +9,8 @@ use windows::Win32::Devices::Display::{
 use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, CoSetProxyBlanket, EOAC_NONE,
-    RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CoSetProxyBlanket, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
+    RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_I4, VT_UI1};
 use windows::Win32::System::Wmi::{
@@ -36,7 +36,15 @@ impl Panel {
             unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }.ok()?;
         let empty = BSTR::new();
         let services = unsafe {
-            locator.ConnectServer(&BSTR::from(r"root\WMI"), &empty, &empty, &empty, 0, &empty, None)
+            locator.ConnectServer(
+                &BSTR::from(r"root\WMI"),
+                &empty,
+                &empty,
+                &empty,
+                0,
+                &empty,
+                None,
+            )
         }
         .ok()?;
         impersonate(&services)?;
@@ -44,10 +52,14 @@ impl Panel {
     }
 
     fn first(&self, class: &str) -> Option<IWbemClassObject> {
-        let flags = WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0);
+        let flags =
+            WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0);
         let query = BSTR::from(format!("SELECT * FROM {class}"));
-        let rows: IEnumWbemClassObject =
-            unsafe { self.services.ExecQuery(&BSTR::from("WQL"), &query, flags, None) }.ok()?;
+        let rows: IEnumWbemClassObject = unsafe {
+            self.services
+                .ExecQuery(&BSTR::from("WQL"), &query, flags, None)
+        }
+        .ok()?;
         // The result list is a proxy of its own and needs the same setting.
         impersonate(&rows)?;
         let mut row = [None];
@@ -71,7 +83,15 @@ impl Panel {
         let path = BSTR::try_from(&path).ok()?;
         let class = self.first_class("WmiMonitorBrightnessMethods")?;
         let mut params = None;
-        unsafe { class.GetMethod(w!("WmiSetBrightness"), 0, &raw mut params, std::ptr::null_mut()) }.ok()?;
+        unsafe {
+            class.GetMethod(
+                w!("WmiSetBrightness"),
+                0,
+                &raw mut params,
+                std::ptr::null_mut(),
+            )
+        }
+        .ok()?;
         let params = unsafe { params?.SpawnInstance(0) }.ok()?;
         let timeout = int_variant(VT_I4, 0);
         let level = int_variant(VT_UI1, i32::from(percent));
@@ -79,7 +99,15 @@ impl Panel {
             params.Put(w!("Timeout"), 0, &raw const timeout, 0).ok()?;
             params.Put(w!("Brightness"), 0, &raw const level, 0).ok()?;
             self.services
-                .ExecMethod(&path, &BSTR::from("WmiSetBrightness"), WBEM_GENERIC_FLAG_TYPE(0), None, &params, None, None)
+                .ExecMethod(
+                    &path,
+                    &BSTR::from("WmiSetBrightness"),
+                    WBEM_GENERIC_FLAG_TYPE(0),
+                    None,
+                    &params,
+                    None,
+                    None,
+                )
                 .ok()?;
         }
         Some(())
@@ -89,7 +117,13 @@ impl Panel {
         let mut out = None;
         unsafe {
             self.services
-                .GetObject(&BSTR::from(class), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&raw mut out), None)
+                .GetObject(
+                    &BSTR::from(class),
+                    WBEM_GENERIC_FLAG_TYPE(0),
+                    None,
+                    Some(&raw mut out),
+                    None,
+                )
                 .ok()?;
         }
         out
@@ -142,12 +176,18 @@ impl Externals {
         }
         let mut monitors: Vec<HMONITOR> = Vec::new();
         unsafe {
-            let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM((&raw mut monitors) as isize));
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(collect),
+                LPARAM((&raw mut monitors) as isize),
+            );
         }
         let mut out = Vec::new();
         for m in monitors {
             let mut n = 0u32;
-            if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(m, &raw mut n) }.is_err() || n == 0 {
+            if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(m, &raw mut n) }.is_err() || n == 0
+            {
                 continue;
             }
             let mut list = vec![PHYSICAL_MONITOR::default(); n as usize];
@@ -165,7 +205,9 @@ impl Externals {
             .enumerate()
             .filter_map(|(i, m)| {
                 let (mut lo, mut cur, mut hi) = (0, 0, 0);
-                let ok = unsafe { GetMonitorBrightness(m.hPhysicalMonitor, &raw mut lo, &raw mut cur, &raw mut hi) } != 0;
+                let ok = unsafe {
+                    GetMonitorBrightness(m.hPhysicalMonitor, &raw mut lo, &raw mut cur, &raw mut hi)
+                } != 0;
                 (ok && hi > lo).then_some((i, lo, cur, hi))
             })
             .collect()
@@ -198,7 +240,9 @@ pub(crate) fn get() -> Option<u8> {
         return Some(level);
     }
     let ext = Externals::open();
-    ext.levels().first().map(|&(_, lo, cur, hi)| to_percent(lo, cur, hi))
+    ext.levels()
+        .first()
+        .map(|&(_, lo, cur, hi)| to_percent(lo, cur, hi))
 }
 
 /// Sets every screen that can change to `percent`; false when none could.
@@ -208,7 +252,9 @@ pub(crate) fn set(percent: u8) -> bool {
     let mut done = Panel::open().and_then(|p| p.set(percent)).is_some();
     let ext = Externals::open();
     for (i, lo, _, hi) in ext.levels() {
-        done |= unsafe { SetMonitorBrightness(ext.0[i].hPhysicalMonitor, from_percent(lo, hi, percent)) } != 0;
+        done |= unsafe {
+            SetMonitorBrightness(ext.0[i].hPhysicalMonitor, from_percent(lo, hi, percent))
+        } != 0;
     }
     done
 }

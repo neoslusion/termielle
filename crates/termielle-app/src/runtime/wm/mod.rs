@@ -18,8 +18,8 @@ mod mouse;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::path::PathBuf;
 use std::os::windows::process::CommandExt as _;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 
@@ -55,16 +55,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow,
     DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EndDeferWindowPos, EnumWindows, FindWindowExW, GA_ROOT,
-    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, EndDeferWindowPos, EnumWindows, FindWindowExW, GA_ROOT, GW_OWNER,
+    GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW,
     GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MSG, OBJID_WINDOW,
     PostMessageW, PostThreadMessageW, RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOWNA,
     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, ShowWindowAsync,
-    TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WNDCLASSW,
+    WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -80,8 +80,14 @@ const CLOAK_JOURNAL_NAME: &str = "wm-cloaked.json";
 pub(crate) enum WmCommand {
     SwitchWorkspace(u8),
     SwitchWorkspaceRelative(i8),
-    MoveToWorkspace { target: u8, follow: bool },
-    MoveToWorkspaceRelative { delta: i8, follow: bool },
+    MoveToWorkspace {
+        target: u8,
+        follow: bool,
+    },
+    MoveToWorkspaceRelative {
+        delta: i8,
+        follow: bool,
+    },
     ToggleSpecialWorkspace(String),
     MoveToSpecialWorkspace(String),
     FocusMonitor(Direction),
@@ -118,8 +124,15 @@ pub(crate) enum WmCommand {
     MediaPrev,
     AudioToggleMute,
     Brightness(i8),
-    MouseDropMove { window: WindowId, x: i32, y: i32 },
-    MouseDropResize { window: WindowId, dx: i32 },
+    MouseDropMove {
+        window: WindowId,
+        x: i32,
+        y: i32,
+    },
+    MouseDropResize {
+        window: WindowId,
+        dx: i32,
+    },
     Retile,
     Reconfigure(Box<WmConfig>),
     RefreshTheme,
@@ -524,7 +537,12 @@ impl WmRuntime {
         }
         // A window not managed yet joins the workspace shown on the monitor it
         // is already on; focus then goes back to the monitor that had it.
-        let focused = self.wm.monitors_snapshot().into_iter().find(|m| m.focused).map(|m| m.id);
+        let focused = self
+            .wm
+            .monitors_snapshot()
+            .into_iter()
+            .find(|m| m.focused)
+            .map(|m| m.id);
         for hwnd in found {
             if !self.wm.is_managed(WindowId(hwnd.0 as isize)) {
                 let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -554,7 +572,8 @@ impl WmRuntime {
             return false;
         }
         // Rules may size or place a new floating window (`size`, `move`, `center`).
-        if let Some(rect) = current_visible_rect(hwnd).and_then(|r| self.wm.rule_float_rect(id, r)) {
+        if let Some(rect) = current_visible_rect(hwnd).and_then(|r| self.wm.rule_float_rect(id, r))
+        {
             apply_placements(&[termielle_wm::snapshot::WindowPlacement { window: id, rect }]);
         }
         true
@@ -816,7 +835,10 @@ impl WmRuntime {
                 let current = focused.and_then(|w| current_visible_rect(HWND(w.0 as *mut c_void)));
                 match self.wm.center_floating(focused, current) {
                     Some((window, rect)) => {
-                        apply_placements(&[termielle_wm::snapshot::WindowPlacement { window, rect }]);
+                        apply_placements(&[termielle_wm::snapshot::WindowPlacement {
+                            window,
+                            rect,
+                        }]);
                         true
                     }
                     None => false,
@@ -1285,7 +1307,8 @@ fn inspect_window(hwnd: HWND) -> WindowDescriptor {
 
     // Windows hosts a Store app's frame; the app itself owns the window inside.
     let app_window = if class_name == STORE_FRAME_CLASS {
-        unsafe { FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), None) }.unwrap_or(hwnd)
+        unsafe { FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), None) }
+            .unwrap_or(hwnd)
     } else {
         hwnd
     };

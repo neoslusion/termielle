@@ -41,11 +41,14 @@ impl DotfileWatcher {
     /// previous poll (nothing on the initial baseline).
     pub(crate) fn poll_changed(&mut self, cfg: &DotfilesConfig) -> Changed {
         let snap = compute_fingerprint(cfg);
-        let changed = self.last.as_ref().map_or_else(Changed::default, |prev| Changed {
-            config: prev.config != snap.config,
-            scheme: prev.scheme != snap.scheme,
-            wallpaper: prev.wallpaper != snap.wallpaper,
-        });
+        let changed = self
+            .last
+            .as_ref()
+            .map_or_else(Changed::default, |prev| Changed {
+                config: prev.config != snap.config,
+                scheme: prev.scheme != snap.scheme,
+                wallpaper: prev.wallpaper != snap.wallpaper,
+            });
         self.last = Some(snap);
         changed
     }
@@ -84,11 +87,7 @@ fn record_file(map: &mut Files, path: &Path) {
     }
 }
 
-fn record_dir_shallow(
-    map: &mut Files,
-    dir: &Path,
-    depth: u8,
-) {
+fn record_dir_shallow(map: &mut Files, dir: &Path, depth: u8) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -126,7 +125,10 @@ fn compute_fingerprint(cfg: &DotfilesConfig) -> Fingerprint {
         record_file(entries, &shell.with_file_name("shell-tokens.json"));
     }
     // User overrides that Caelestia's hyprland.lua loads.
-    for rel in [r".config\caelestia\hypr-vars.lua", r".config\caelestia\hypr-user.lua"] {
+    for rel in [
+        r".config\caelestia\hypr-vars.lua",
+        r".config\caelestia\hypr-user.lua",
+    ] {
         if let Some(path) = candidate_path(None, rel) {
             record_file(entries, &path);
         }
@@ -163,7 +165,19 @@ mod tests {
         let config = watcher.poll_changed(&cfg);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(first, Changed::default());
-        assert_eq!(theme, Changed { scheme: true, ..Default::default() });
-        assert_eq!(config, Changed { config: true, ..Default::default() });
+        assert_eq!(
+            theme,
+            Changed {
+                scheme: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            config,
+            Changed {
+                config: true,
+                ..Default::default()
+            }
+        );
     }
 }

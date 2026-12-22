@@ -137,25 +137,39 @@ pub fn lua_config_to_conf(path: &Path) -> Result<(String, Vec<String>), String> 
     let source = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let dir = path.parent().unwrap_or(Path::new("."));
     let lua = Lua::new();
-    lua.set_memory_limit(MEMORY_LIMIT).map_err(|e| e.to_string())?;
+    lua.set_memory_limit(MEMORY_LIMIT)
+        .map_err(|e| e.to_string())?;
     let budget = std::cell::Cell::new(0u64);
-    lua.set_hook(HookTriggers::new().every_nth_instruction(100_000), move |_, _| {
-        budget.set(budget.get() + 100_000);
-        if budget.get() > INSTRUCTION_BUDGET {
-            return Err(mlua::Error::runtime("config ran too long"));
-        }
-        Ok(VmState::Continue)
-    })
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(100_000),
+        move |_, _| {
+            budget.set(budget.get() + 100_000);
+            if budget.get() > INSTRUCTION_BUDGET {
+                return Err(mlua::Error::runtime("config ran too long"));
+            }
+            Ok(VmState::Continue)
+        },
+    )
     .map_err(|e| e.to_string())?;
     setup(&lua, dir).map_err(|e| e.to_string())?;
-    lua.load(PRELUDE).set_name("termielle prelude").exec().map_err(|e| e.to_string())?;
+    lua.load(PRELUDE)
+        .set_name("termielle prelude")
+        .exec()
+        .map_err(|e| e.to_string())?;
 
     let mut notes = Vec::new();
-    if let Err(err) = lua.load(&source).set_name(format!("@{}", path.display())).exec() {
+    if let Err(err) = lua
+        .load(&source)
+        .set_name(format!("@{}", path.display()))
+        .exec()
+    {
         // What ran before the error is still used.
         notes.push(format!("hyprland.lua stopped early: {err}"));
     }
-    let rec: Table = lua.globals().get("__termielle").map_err(|e| e.to_string())?;
+    let rec: Table = lua
+        .globals()
+        .get("__termielle")
+        .map_err(|e| e.to_string())?;
     let conf = to_conf(&rec, &mut notes).map_err(|e| e.to_string())?;
     Ok((conf, notes))
 }
@@ -170,7 +184,10 @@ fn setup(lua: &Lua, dir: &Path) -> mlua::Result<()> {
     let getinfo = lua.create_function(|lua, (level, _what): (usize, Option<String>)| {
         let source = lua.inspect_stack(level, |d| {
             let s = d.source();
-            (s.source.map(|c| c.into_owned()), s.short_src.map(|c| c.into_owned()))
+            (
+                s.source.map(|c| c.into_owned()),
+                s.short_src.map(|c| c.into_owned()),
+            )
         });
         let Some((source, short_src)) = source else {
             return Ok(None);
@@ -182,7 +199,10 @@ fn setup(lua: &Lua, dir: &Path) -> mlua::Result<()> {
     })?;
     let debug = lua.create_table()?;
     debug.set("getinfo", getinfo)?;
-    debug.set("traceback", lua.create_function(|_, msg: Option<String>| Ok(msg.unwrap_or_default()))?)?;
+    debug.set(
+        "traceback",
+        lua.create_function(|_, msg: Option<String>| Ok(msg.unwrap_or_default()))?,
+    )?;
     globals.set("debug", debug)?;
     let package: Table = globals.get("package")?;
     let dir = dir.to_string_lossy().replace('\\', "/");
@@ -194,11 +214,17 @@ fn setup(lua: &Lua, dir: &Path) -> mlua::Result<()> {
         .filter(|&i| dir.is_char_boundary(i) && dir[i..].eq_ignore_ascii_case("/.config/hypr"))
         .map(|i| dir[..i].to_owned());
     let getenv = lua.create_function(move |_, name: String| {
-        let profile = || std::env::var("USERPROFILE").ok().map(|h| h.replace('\\', "/"));
+        let profile = || {
+            std::env::var("USERPROFILE")
+                .ok()
+                .map(|h| h.replace('\\', "/"))
+        };
         let home = || config_home.clone().or_else(profile);
         Ok(match name.as_str() {
             "HOME" => home(),
-            "XDG_CONFIG_HOME" => std::env::var(&name).ok().or_else(|| home().map(|h| format!("{h}/.config"))),
+            "XDG_CONFIG_HOME" => std::env::var(&name)
+                .ok()
+                .or_else(|| home().map(|h| format!("{h}/.config"))),
             _ => std::env::var(&name).ok(),
         })
     })?;
@@ -232,7 +258,10 @@ fn to_conf(rec: &Table, notes: &mut Vec<String>) -> mlua::Result<String> {
         }
     }
     if !unmapped.is_empty() {
-        notes.push(format!("hyprland.lua: skipped binds for {}", unmapped.join(", ")));
+        notes.push(format!(
+            "hyprland.lua: skipped binds for {}",
+            unmapped.join(", ")
+        ));
     }
     let rules: Table = rec.get("rules")?;
     for line in rule_lines(&rules)? {
@@ -265,7 +294,10 @@ fn write_block(out: &mut String, table: &Table, depth: usize) -> mlua::Result<()
                 }
             }
             Value::Table(t) if is_list(t) => {
-                let items: Vec<String> = t.sequence_values::<Value>().filter_map(|v| v.ok().as_ref().and_then(scalar)).collect();
+                let items: Vec<String> = t
+                    .sequence_values::<Value>()
+                    .filter_map(|v| v.ok().as_ref().and_then(scalar))
+                    .collect();
                 let _ = writeln!(out, "{pad}{key} = {}", items.join(" "));
             }
             Value::Table(t) => {
@@ -306,7 +338,11 @@ fn field(args: &Value, name: &str) -> Option<String> {
 
 /// `"SUPER + SHIFT + left"` and a dispatcher as a `.conf` `bind` line.
 fn bind_line(key: &str, dsp: &str, args: &Value, repeat: bool) -> Option<String> {
-    let parts: Vec<&str> = key.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
+    let parts: Vec<&str> = key
+        .split('+')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
     let (&key, mods) = parts.split_last()?;
     if key.to_ascii_lowercase().starts_with("mouse") {
         return None;
@@ -325,7 +361,14 @@ fn bind_line(key: &str, dsp: &str, args: &Value, repeat: bool) -> Option<String>
                 ("movewindow", d)
             } else if let Some(w) = field(args, "workspace") {
                 let silent = field(args, "follow").as_deref() == Some("false");
-                (if silent { "movetoworkspacesilent" } else { "movetoworkspace" }, w)
+                (
+                    if silent {
+                        "movetoworkspacesilent"
+                    } else {
+                        "movetoworkspace"
+                    },
+                    w,
+                )
             } else if field(args, "out_of_group").as_deref() == Some("true") {
                 ("moveoutofgroup", String::new())
             } else {
@@ -363,7 +406,10 @@ fn bind_line(key: &str, dsp: &str, args: &Value, repeat: bool) -> Option<String>
         _ => return None,
     };
     let flag = if repeat { "e" } else { "" };
-    Some(format!("bind{flag} = {}, {key}, {name}, {arg}", mods.join(" ")))
+    Some(format!(
+        "bind{flag} = {}, {key}, {name}, {arg}",
+        mods.join(" ")
+    ))
 }
 
 /// Window rules as `windowrule` lines in Hyprland's own form, so one reader
@@ -405,7 +451,8 @@ mod tests {
     fn run(files: &[(&str, &str)]) -> (String, Vec<String>) {
         static RUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("termielle-hypr-lua-{}-{n}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("termielle-hypr-lua-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for (name, text) in files {
             let path = dir.join(name);
@@ -415,14 +462,19 @@ mod tests {
         let result = lua_config_to_conf(&dir.join("hyprland.lua")).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let home = std::env::var("USERPROFILE").unwrap();
-        assert!(!Path::new(&home).join("never-written.lua").exists(), "the config wrote to disk");
+        assert!(
+            !Path::new(&home).join("never-written.lua").exists(),
+            "the config wrote to disk"
+        );
         result
     }
 
     #[test]
     fn records_settings_binds_rules_and_start_commands() {
         let (conf, notes) = run(&[
-            ("hyprland.lua", r#"
+            (
+                "hyprland.lua",
+                r#"
                 local vars = require("variables")
                 local f = io.open(os.getenv("HOME") .. "/never-written.lua", "w")
                 f:write("return 1"); f:close()
@@ -443,7 +495,8 @@ mod tests {
                 hl.window_rule({ match = { class = "btop" }, workspace = "special:sysmon" })
                 hl.env("XCURSOR_SIZE", "24")
                 hl.monitor({ output = "" })
-            "#),
+            "#,
+            ),
             ("variables.lua", "return { gap = 5 }"),
         ]);
         for want in [
@@ -462,20 +515,37 @@ mod tests {
         assert!(!conf.contains("mouse"), "mouse binds are skipped");
         // Rules reach the conf reader, which resolves the tag and applies
         // nothing for the opacity rule on a condition it can't check.
-        let rules = crate::dotfiles::parse_hyprland_str(&conf, crate::dotfiles::ImportOptions::default()).rules;
-        let float = |r: &&crate::rules::WindowRule| r.action == Some(crate::rules::RuleAction::Float);
+        let rules =
+            crate::dotfiles::parse_hyprland_str(&conf, crate::dotfiles::ImportOptions::default())
+                .rules;
+        let float =
+            |r: &&crate::rules::WindowRule| r.action == Some(crate::rules::RuleAction::Float);
         assert_eq!(rules.iter().filter(float).count(), 2, "{rules:?}");
-        assert!(rules.iter().any(|r| r.process.as_deref() == Some("foot|equibop")));
-        assert!(rules.iter().any(|r| r.title_contains.as_deref() == Some("^(?:.* Properties)$")));
-        assert!(rules.iter().any(|r| r.process.as_deref() == Some("btop") && r.special_workspace.as_deref() == Some("sysmon")));
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.process.as_deref() == Some("foot|equibop"))
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.title_contains.as_deref() == Some("^(?:.* Properties)$"))
+        );
+        assert!(rules.iter().any(|r| r.process.as_deref() == Some("btop")
+            && r.special_workspace.as_deref() == Some("sysmon")));
         assert_eq!(rules.len(), 3, "{rules:?}");
-        assert!(notes.iter().any(|n| n.contains("something.new")), "{notes:?}");
+        assert!(
+            notes.iter().any(|n| n.contains("something.new")),
+            "{notes:?}"
+        );
     }
 
     #[test]
     fn rules_switched_off_are_left_out_and_configs_can_find_their_folder() {
         // ML4W floats every window only in its "floating" mode.
-        let (conf, notes) = run(&[("hyprland.lua", r#"
+        let (conf, notes) = run(&[(
+            "hyprland.lua",
+            r#"
             local here = debug.getinfo(1, "S").source:match("^@(.*)[/\\]")
             assert(here, "no source path")
             local all = hl.window_rule({ match = { class = ".*" }, float = true })
@@ -484,7 +554,8 @@ mod tests {
             -- Calls the reader doesn't know keep working: handles and queries.
             hl.layer_rule({ match = { namespace = "rofi" }, blur = true }):set_enabled(false)
             assert(hl.get_active_special_workspace() == nil)
-        "#)]);
+        "#,
+        )]);
         assert!(notes.is_empty(), "{notes:?}");
         assert!(!conf.contains(".*"), "{conf}");
         assert!(conf.contains("match:class mpv"), "{conf}");
@@ -492,7 +563,10 @@ mod tests {
 
     #[test]
     fn a_failing_config_keeps_what_ran_and_runaway_loops_stop() {
-        let (conf, notes) = run(&[("hyprland.lua", "hl.config({ general = { gaps_out = 7 } })\nerror('boom')")]);
+        let (conf, notes) = run(&[(
+            "hyprland.lua",
+            "hl.config({ general = { gaps_out = 7 } })\nerror('boom')",
+        )]);
         assert!(conf.contains("gaps_out = 7"));
         assert!(notes.iter().any(|n| n.contains("boom")));
         let (_, notes) = run(&[("hyprland.lua", "while true do end")]);
@@ -504,7 +578,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("termielle-hypr-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("variables.lua"), "return {\n    terminal = \"foot\",\n    windowGapsOut = 4,\n}\n").unwrap();
+        std::fs::write(
+            dir.join("variables.lua"),
+            "return {\n    terminal = \"foot\",\n    windowGapsOut = 4,\n}\n",
+        )
+        .unwrap();
         std::fs::write(
             dir.join("hyprland.lua"),
             "local v = require('variables')\nhl.config({ general = { gaps_out = 9 } })\n\
@@ -512,13 +590,19 @@ mod tests {
              hl.bind('SUPER + Q', hl.dsp.window.close())\n",
         )
         .unwrap();
-        let imp = crate::dotfiles::parse_hyprland_lua_dir(&dir, crate::dotfiles::ImportOptions::default()).unwrap();
+        let imp = crate::dotfiles::parse_hyprland_lua_dir(
+            &dir,
+            crate::dotfiles::ImportOptions::default(),
+        )
+        .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(imp.terminal.as_deref(), Some("foot"));
         assert_eq!(imp.gaps_out, Some(9), "the run wins over variables.lua");
-        assert!(imp.exec_once.is_empty(), "Linux-only commands are dropped: {:?}", imp.exec_once);
+        assert!(
+            imp.exec_once.is_empty(),
+            "Linux-only commands are dropped: {:?}",
+            imp.exec_once
+        );
         assert_eq!(imp.keybinds.len(), 1);
     }
-
 }
-
