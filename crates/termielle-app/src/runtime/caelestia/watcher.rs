@@ -1,0 +1,169 @@
+//! Lightweight, lock-free dotfile change detector for `~/.config/hypr/`,
+//! `~/.config/caelestia/shell.json`, and Caelestia's theme and wallpaper files
+//! in `~/.local/state/caelestia`.
+//!
+//! Uses metadata mtime + byte-size fingerprinting instead of holding open
+//! directory handles so Windows editors never hit sharing violations on save.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use termielle_core::DotfilesConfig;
+
+use super::theming::{SCHEME_FILE, WALLPAPER_FILE};
+
+type Files = BTreeMap<PathBuf, (Option<SystemTime>, u64)>;
+
+#[derive(Default)]
+struct Fingerprint {
+    config: Files,
+    scheme: Files,
+    wallpaper: Files,
+}
+
+/// Which files changed since the last look.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Changed {
+    pub config: bool,
+    pub scheme: bool,
+    pub wallpaper: bool,
+}
+
+/// Tracks Hyprland + Caelestia dotfile modifications and signals when to hot-reload.
+#[derive(Default)]
+pub(crate) struct DotfileWatcher {
+    last: Option<Fingerprint>,
+}
+
+impl DotfileWatcher {
+    /// Captures the current dotfile state; returns what changed since the
+    /// previous poll (nothing on the initial baseline).
+    pub(crate) fn poll_changed(&mut self, cfg: &DotfilesConfig) -> Changed {
+        let snap = compute_fingerprint(cfg);
+        let changed = self.last.as_ref().map_or_else(Changed::default, |prev| Changed {
+            config: prev.config != snap.config,
+            scheme: prev.scheme != snap.scheme,
+            wallpaper: prev.wallpaper != snap.wallpaper,
+        });
+        self.last = Some(snap);
+        changed
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.last = None;
+    }
+}
+
+pub(super) fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+pub(super) fn candidate_path(configured: Option<&str>, fallback_rel: &str) -> Option<PathBuf> {
+    if let Some(raw) = configured {
+        return Some(expand_tilde(raw));
+    }
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join(fallback_rel))
+}
+
+fn record_file(map: &mut Files, path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.is_file() {
+            map.insert(path.to_path_buf(), (meta.modified().ok(), meta.len()));
+        }
+    }
+}
+
+fn record_dir_shallow(
+    map: &mut Files,
+    dir: &Path,
+    depth: u8,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("conf") || e.eq_ignore_ascii_case("json")
+                }) {
+                    map.insert(path, (meta.modified().ok(), meta.len()));
+                }
+            } else if meta.is_dir() && depth > 0 {
+                record_dir_shallow(map, &path, depth - 1);
+            }
+        }
+    }
+}
+
+fn compute_fingerprint(cfg: &DotfilesConfig) -> Fingerprint {
+    let mut snap = Fingerprint::default();
+    let entries = &mut snap.config;
+    if let Some(hypr) = candidate_path(cfg.hyprland_conf.as_deref(), r".config\hypr\hyprland.conf")
+    {
+        record_file(entries, &hypr);
+        if let Some(parent) = hypr.parent() {
+            record_dir_shallow(entries, parent, 2);
+        }
+    }
+    if let Some(shell) = candidate_path(
+        cfg.caelestia_shell_json.as_deref(),
+        r".config\caelestia\shell.json",
+    ) {
+        record_file(entries, &shell);
+        record_file(entries, &shell.with_file_name("shell-tokens.json"));
+    }
+    // User overrides that Caelestia's hyprland.lua loads.
+    for rel in [r".config\caelestia\hypr-vars.lua", r".config\caelestia\hypr-user.lua"] {
+        if let Some(path) = candidate_path(None, rel) {
+            record_file(entries, &path);
+        }
+    }
+    if let Some(scheme) = candidate_path(cfg.caelestia_scheme_json.as_deref(), SCHEME_FILE) {
+        record_file(&mut snap.scheme, &scheme);
+    }
+    if let Some(wallpaper) = candidate_path(None, WALLPAPER_FILE) {
+        record_file(&mut snap.wallpaper, &wallpaper);
+    }
+    snap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_theme_change_is_told_apart_from_a_config_change() {
+        let dir = std::env::temp_dir().join(format!("termielle-watcher-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("hypr")).unwrap();
+        let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let cfg = DotfilesConfig {
+            hyprland_conf: Some(file("hypr/hyprland.conf")),
+            caelestia_shell_json: Some(file("shell.json")),
+            caelestia_scheme_json: Some(file("scheme.json")),
+            ..Default::default()
+        };
+        let mut watcher = DotfileWatcher::default();
+        let first = watcher.poll_changed(&cfg);
+        std::fs::write(dir.join("scheme.json"), "{}").unwrap();
+        let theme = watcher.poll_changed(&cfg);
+        std::fs::write(dir.join("hypr/hyprland.conf"), "x").unwrap();
+        let config = watcher.poll_changed(&cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(first, Changed::default());
+        assert_eq!(theme, Changed { scheme: true, ..Default::default() });
+        assert_eq!(config, Changed { config: true, ..Default::default() });
+    }
+}

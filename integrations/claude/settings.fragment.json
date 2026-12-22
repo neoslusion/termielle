@@ -1,0 +1,124 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termielle-emit.exe",
+            "args": [
+              "--source",
+              "claude",
+              "--event",
+              "session_started",
+              "--input",
+              "stdin"
+            ],
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termielle-emit.exe",
+            "args": [
+              "--source",
+              "claude",
+              "--event",
+              "prompt_submitted",
+              "--input",
+              "stdin"
+            ],
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termielle-emit.exe",
+            "args": [
+              "--source",
+              "claude",
+              "--event",
+              "needs_input",
+              "--input",
+              "stdin"
+            ],
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termielle-emit.exe",
+            "args": [
+              "--source",
+              "claude",
+              "--event",
+              "turn_completed",
+              "--input",
+              "stdin"
+            ],
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termielle-emit.exe",
+            "args": [
+              "--source",
+              "claude",
+              "--event",
+              "turn_failed",
+              "--input",
+              "stdin"
+            ],
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termielle-emit.exe",
+            "args": [
+              "--source",
+              "claude",
+              "--event",
+              "session_ended",
+              "--input",
+              "stdin"
+            ],
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,2625 @@
+//! Hyprland (`hyprland.conf`) and Caelestia (`shell.json`, `scheme.json`) dotfile
+//! parser, translator, and exporter for seamless Linux <-> Windows workflows.
+//!
+//! Pure Rust with zero OS dependencies so it builds and tests cleanly on both
+//! Windows and Linux CI.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::geometry::Direction;
+use crate::rules::{RuleAction, RuleLen, WindowRule};
+use crate::snapshot::{LayoutMode, WindowId};
+
+/// A portable WM keybinding parsed from Hyprland `bind = MOD, KEY, DISPATCHER, ARG`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Keybind {
+    /// Modifier chord (e.g. `"Alt"`, `"Alt+Shift"`, `"Win"`, `"Ctrl+Alt"`).
+    pub modifiers: String,
+    /// Key name (e.g. `"H"`, `"1"`, `"Return"`, `"Space"`, `"minus"`, `"equal"`).
+    pub key: String,
+    /// Action dispatched when pressed.
+    pub action: BindAction,
+    /// Fires again while the key is held (Hyprland's `e` flag, Caelestia's `repeating`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub repeat: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Supported Hyprland dispatchers translated to Termielle WM actions.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "arg", rename_all = "snake_case")]
+pub enum BindAction {
+    Focus(Direction),
+    Swap(Direction),
+    Workspace(u8),
+    WorkspaceRelative(i8),
+    MoveToWorkspace(u8),
+    MoveToWorkspaceRelative(i8),
+    /// `movetoworkspacesilent N`: moves the window but stays on this workspace.
+    MoveToWorkspaceSilent(u8),
+    MoveToWorkspaceRelativeSilent(i8),
+    /// `centerwindow`: centres the focused floating window.
+    CenterWindow,
+    /// `pin`: keeps the focused floating window on every workspace.
+    Pin,
+    ToggleSpecialWorkspace(String),
+    MoveToSpecialWorkspace(String),
+    FocusMonitor(Direction),
+    /// Hyprland's `focuswindow address:0x…`.
+    FocusWindow(WindowId),
+    /// Hyprland's `movewindow mon:<dir>`: the window goes to that monitor.
+    MoveWindowToMonitor(Direction),
+    /// Hyprland's `movecurrentworkspacetomonitor <dir>`.
+    MoveWorkspaceToMonitor(Direction),
+    CycleWindow(i8),
+    ToggleGroup,
+    Ungroup,
+    CycleGroup(i8),
+    ToggleFloat,
+    ToggleMonocle,
+    ToggleSplit,
+    CycleLayout,
+    SetLayout(LayoutMode),
+    Resize(i32),
+    CloseActive,
+    Retile,
+    Exec(String),
+    ToggleLauncher,
+    ToggleDashboard,
+    ToggleSession,
+    /// Lock the PC, through the shell's lock screen.
+    Lock,
+    ToggleSidebar,
+    ClearNotifs,
+    MediaToggle,
+    MediaNext,
+    MediaPrev,
+    AudioToggleMute,
+    /// Screen brightness up or down by this many percent.
+    Brightness(i8),
+}
+
+/// Optional Material You / Caelestia color scheme loaded from `scheme.json`
+/// (BGRA `[b, g, r, a]`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ImportedScheme {
+    pub light: bool,
+    pub bar_tint: [u8; 4],
+    pub surface: [u8; 4],
+    pub raised: [u8; 4],
+    pub border: [u8; 4],
+    pub hover_border: [u8; 4],
+    pub primary: [u8; 4],
+    pub secondary: [u8; 4],
+    pub accent: [u8; 4],
+    pub accent_secondary: [u8; 4],
+    pub selection: [u8; 4],
+    pub on_accent: [u8; 4],
+}
+
+/// Unified settings extracted from Hyprland + Caelestia dotfiles.
+/// Caelestia's desktop clock (`shell.json` `background.desktopClock`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopClock {
+    pub enabled: bool,
+    /// `"bottom-right"`, `"top-left"`, `"middle-center"`, ...
+    pub position: String,
+    pub scale: f32,
+}
+
+impl Default for DesktopClock {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            position: "bottom-right".to_owned(),
+            scale: 1.0,
+        }
+    }
+}
+
+/// Caelestia's audio visualiser on the desktop (`shell.json`
+/// `background.visualiser` and `services.visualiserBars`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Visualiser {
+    pub enabled: bool,
+    /// Show it only while the workspace has no tiled windows.
+    pub auto_hide: bool,
+    pub bars: u16,
+    /// Share of the width left empty in the middle.
+    pub center_gap: f32,
+}
+
+impl Default for Visualiser {
+    fn default() -> Self {
+        Self { enabled: false, auto_hide: true, bars: 60, center_gap: 0.2 }
+    }
+}
+
+/// Which panels open when the pointer touches their screen edge
+/// (`shell.json` `dashboard`/`osd`/`sidebar.showOnHover`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HoverPanels {
+    pub dashboard: bool,
+    pub osd: bool,
+    pub sidebar: bool,
+}
+
+impl Default for HoverPanels {
+    /// Caelestia's defaults.
+    fn default() -> Self {
+        Self { dashboard: true, osd: true, sidebar: false }
+    }
+}
+
+/// A launcher action from `shell.json` `launcher.actions`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LauncherActionDef {
+    pub name: String,
+    pub description: String,
+    /// Program and arguments, as Caelestia's `command` list.
+    pub command: Vec<String>,
+}
+
+/// App icons under each workspace number (`shell.json` `bar.workspaces`
+/// `showWindows` and `maxWindowIcons`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceWindows {
+    pub show: bool,
+    pub max: u8,
+}
+
+impl Default for WorkspaceWindows {
+    fn default() -> Self {
+        Self { show: true, max: 5 }
+    }
+}
+
+/// The launcher's size, in logical pixels: Caelestia's `shell-tokens.json`
+/// `sizes.launcher.itemWidth` / `itemHeight` and `shell.json` `launcher.maxShown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LauncherSize {
+    /// Width of a result row.
+    pub item_width: u32,
+    /// Height of a result row.
+    pub item_height: u32,
+    /// Result rows shown at most.
+    pub max_shown: u8,
+}
+
+impl Default for LauncherSize {
+    fn default() -> Self {
+        Self { item_width: 600, item_height: 57, max_shown: 7 }
+    }
+}
+
+impl LauncherSize {
+    /// Within sizes that still draw and fit on a screen.
+    pub fn clamped(self) -> Self {
+        Self {
+            item_width: self.item_width.clamp(300, 1600),
+            item_height: self.item_height.clamp(28, 120),
+            max_shown: self.max_shown.clamp(1, 20),
+        }
+    }
+}
+
+/// What the mouse wheel does over the bar (`shell.json` `bar.scrollActions`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarScroll {
+    /// Over the workspaces: switch workspace.
+    pub workspaces: bool,
+    /// Top half of the bar: volume.
+    pub volume: bool,
+    /// Bottom half of the bar: brightness.
+    pub brightness: bool,
+}
+
+impl Default for BarScroll {
+    fn default() -> Self {
+        Self { workspaces: true, volume: true, brightness: true }
+    }
+}
+
+/// Which short status toasts show (`shell.json` `utilities.toasts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatusToasts {
+    pub charging: bool,
+    pub dnd: bool,
+    pub caps_lock: bool,
+    pub num_lock: bool,
+    pub audio_output: bool,
+    pub audio_input: bool,
+    pub kb_layout: bool,
+    pub vpn: bool,
+    /// Off by default, as in Caelestia.
+    pub now_playing: bool,
+    pub game_mode: bool,
+}
+
+impl Default for StatusToasts {
+    fn default() -> Self {
+        Self { charging: true, dnd: true, caps_lock: true, num_lock: true, audio_output: true, audio_input: true, kb_layout: true, vpn: true, now_playing: false, game_mode: true }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DotfileImport {
+    pub gaps_in: Option<i32>,
+    pub gaps_out: Option<i32>,
+    pub border_width: Option<u32>,
+    pub border_radius: Option<u32>,
+    pub frame_thickness: Option<u32>,
+    pub frame_rounding: Option<u32>,
+    pub show_over_fullscreen: Option<bool>,
+    pub active_border_colors: Option<([u8; 4], [u8; 4])>,
+    pub default_layout: Option<LayoutMode>,
+    pub default_split_ratio: Option<f32>,
+    pub no_gaps_when_only: Option<bool>,
+    pub minimal_animations: Option<bool>,
+    pub workspace_count: Option<u8>,
+    /// Ids of the status icons `shell.json` turns on (`bar.statusIcons`), in order.
+    pub bar_status_icons: Option<Vec<String>>,
+    pub desktop_clock: Option<DesktopClock>,
+    pub visualiser: Option<Visualiser>,
+    pub hover_panels: Option<HoverPanels>,
+    pub bar_scroll: Option<BarScroll>,
+    pub status_toasts: Option<StatusToasts>,
+    /// `osd.enableMicrophone`: the microphone level in the volume pop-up.
+    pub osd_microphone: Option<bool>,
+    pub workspace_windows: Option<WorkspaceWindows>,
+    /// `launcher.maxShown`: result rows in the launcher.
+    pub launcher_max_shown: Option<u8>,
+    /// `shell-tokens.json` `sizes.launcher.itemWidth` / `itemHeight`.
+    pub launcher_item_size: Option<(u32, u32)>,
+    /// Enabled launcher actions; dangerous ones only with
+    /// `launcher.enableDangerousActions`.
+    pub launcher_actions: Option<Vec<LauncherActionDef>>,
+    pub terminal: Option<String>,
+    pub modifier: Option<String>,
+    pub rules: Vec<WindowRule>,
+    pub keybinds: Vec<Keybind>,
+    pub exec_once: Vec<String>,
+    pub scheme: Option<ImportedScheme>,
+    /// Human-readable warnings for unmapped or skipped directives.
+    pub notes: Vec<String>,
+}
+
+/// Options controlling Linux -> Windows translation.
+/// How Hyprland's `SUPER` / `$mainMod = SUPER` is translated on Windows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SuperMapping {
+    /// `Win+Alt` (recommended: avoids Windows' `Win+*` AND terminal/mux `Alt+*` like herdr/tmux).
+    WinAlt,
+    /// `Alt` (classic single-modifier remap; may overlap with terminal `Alt+*`).
+    Alt,
+    /// `Ctrl+Alt`.
+    CtrlAlt,
+    /// Keep `Win` unchanged.
+    Win,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ImportOptions {
+    /// Remap Hyprland `SUPER` / `$mainMod = SUPER` on Windows so bindings
+    /// don't collide with Windows' hardcoded `Win+L`, `Win+D`, `Win+1..9` or
+    /// terminal multiplexers' `Alt+*`.
+    pub super_mapping: SuperMapping,
+}
+
+impl ImportOptions {
+    pub fn from_modifier(modifier: &str, remap_super: bool) -> Self {
+        if !remap_super {
+            return Self {
+                super_mapping: SuperMapping::Win,
+            };
+        }
+        let lower = modifier.to_ascii_lowercase();
+        let has_win = lower.contains("win") || lower.contains("super");
+        let has_alt = lower.contains("alt");
+        let has_ctrl = lower.contains("ctrl");
+        let super_mapping = if has_win && has_alt {
+            SuperMapping::WinAlt
+        } else if has_ctrl && has_alt {
+            SuperMapping::CtrlAlt
+        } else if has_alt {
+            SuperMapping::Alt
+        } else if has_win {
+            SuperMapping::Win
+        } else {
+            SuperMapping::WinAlt
+        };
+        Self { super_mapping }
+    }
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self {
+            super_mapping: SuperMapping::Win,
+        }
+    }
+}
+
+/// Parses a `hyprland.conf` file from disk, recursively resolving `source = ...` includes.
+pub fn parse_hyprland_file(path: &Path, opts: ImportOptions) -> Result<DotfileImport, String> {
+    let mut visited = HashSet::new();
+    let mut vars = home_vars(path.parent().unwrap_or(Path::new(".")));
+    let mut out = DotfileImport::default();
+    let mut rules = Vec::new();
+    parse_hyprland_recursive(path, opts, &mut visited, &mut vars, &mut rules, &mut out)?;
+    let resolved = resolve_rules(rules, &mut out.notes);
+    out.rules.extend(resolved);
+    Ok(out)
+}
+
+/// The home folder a config's paths start from: the folder holding
+/// `.config/hypr` when the config lives there, else the Windows profile.
+pub fn config_home(dir: &Path) -> Option<PathBuf> {
+    let hypr = dir.file_name()?.to_string_lossy().eq_ignore_ascii_case("hypr");
+    let parent = dir.parent()?;
+    let dot_config = parent.file_name()?.to_string_lossy().eq_ignore_ascii_case(".config");
+    if hypr && dot_config {
+        return parent.parent().map(Path::to_path_buf);
+    }
+    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
+}
+
+/// `$HOME` and `$XDG_CONFIG_HOME`, which configs build their paths from.
+fn home_vars(dir: &Path) -> HashMap<String, String> {
+    let mut vars = HashMap::new();
+    if let Some(home) = config_home(dir) {
+        let home = home.to_string_lossy().replace('\\', "/");
+        vars.insert("XDG_CONFIG_HOME".to_owned(), format!("{home}/.config"));
+        vars.insert("HOME".to_owned(), home);
+    }
+    vars
+}
+
+
+
+fn parse_hyprland_recursive(
+    path: &Path,
+    opts: ImportOptions,
+    visited: &mut HashSet<PathBuf>,
+    vars: &mut HashMap<String, String>,
+    rules: &mut Vec<ParsedRule>,
+    out: &mut DotfileImport,
+) -> Result<(), String> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canonical) {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    parse_hyprland_into(&text, Some(base_dir), opts, visited, vars, rules, out);
+    Ok(())
+}
+
+/// Parses raw `hyprland.conf` text without touching the filesystem (ideal for tests).
+pub fn parse_hyprland_str(text: &str, opts: ImportOptions) -> DotfileImport {
+    let mut visited = HashSet::new();
+    let mut vars = HashMap::new();
+    let mut out = DotfileImport::default();
+    let mut rules = Vec::new();
+    parse_hyprland_into(text, None, opts, &mut visited, &mut vars, &mut rules, &mut out);
+    let resolved = resolve_rules(rules, &mut out.notes);
+    out.rules.extend(resolved);
+    out
+}
+
+fn parse_hyprland_into(
+    text: &str,
+    base_dir: Option<&Path>,
+    opts: ImportOptions,
+    visited: &mut HashSet<PathBuf>,
+    vars: &mut HashMap<String, String>,
+    rules: &mut Vec<ParsedRule>,
+    out: &mut DotfileImport,
+) {
+    let mut sections: Vec<String> = Vec::new();
+    // The lines of a `windowrule { ... }` block being read.
+    let mut rule_block: Option<Vec<String>> = None;
+    for raw_line in text.lines() {
+        let line = strip_hypr_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(block) = rule_block.as_mut() {
+            if line == "}" {
+                let joined = rule_block.take().unwrap_or_default().join(", ");
+                match parse_window_rule(&joined, true) {
+                    Ok(Some(rule)) => rules.push(rule),
+                    Ok(None) => {}
+                    Err(note) => out.notes.push(note),
+                }
+            } else if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                if !k.eq_ignore_ascii_case("name") {
+                    block.push(format!("{k} {}", expand_vars(v.trim(), vars)));
+                }
+            }
+            continue;
+        }
+        if line == "}" {
+            sections.pop();
+            continue;
+        }
+        if sections.is_empty() && line.strip_suffix('{').is_some_and(|h| h.trim().eq_ignore_ascii_case("windowrule")) {
+            rule_block = Some(Vec::new());
+            continue;
+        }
+        if let Some(header) = line.strip_suffix('{') {
+            let name = header.trim().to_ascii_lowercase();
+            if !name.is_empty() {
+                sections.push(name);
+            }
+            continue;
+        }
+
+        // Variable assignment: `$mainMod = SUPER`
+        if let Some(rest) = line.strip_prefix('$') {
+            if let Some((name, val)) = rest.split_once('=') {
+                let key = name.trim().to_owned();
+                let expanded = expand_vars(val.trim(), vars);
+                if key.eq_ignore_ascii_case("mainMod") {
+                    out.modifier = Some(translate_mods(&expanded, opts));
+                } else if key.eq_ignore_ascii_case("terminal") {
+                    out.terminal = Some(expanded.clone());
+                }
+                vars.insert(key, expanded);
+                continue;
+            }
+        }
+
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let val = expand_vars(raw_val.trim(), vars);
+        let section_path = sections.join(".");
+
+        if key == "source" {
+            if let Some(dir) = base_dir {
+                let target = resolve_source_path(&val, dir, vars);
+                let files = expand_source_glob(&target);
+                if files.is_empty() {
+                    out.notes
+                        .push(format!("skipped missing source: {}", target.display()));
+                }
+                for file in files {
+                    let _ = parse_hyprland_recursive(&file, opts, visited, vars, rules, out);
+                }
+            }
+            continue;
+        }
+
+        // Handle colon-prefixed keys like `general:gaps_in = 5` as well as nested blocks.
+        let (eff_sec, eff_key) = if let Some((s, k)) = key.split_once(':') {
+            (s.to_owned(), k.to_owned())
+        } else {
+            (section_path, key)
+        };
+
+        match (eff_sec.as_str(), eff_key.as_str()) {
+            ("general", "gaps_in") => {
+                if let Some(v) = parse_first_i32(&val) {
+                    // Hyprland gaps_in is half-gap per window edge; double for inter-window gap.
+                    out.gaps_in = Some((v * 2).clamp(0, 64));
+                }
+            }
+            ("general", "gaps_out") => {
+                if let Some(v) = parse_first_i32(&val) {
+                    out.gaps_out = Some(v.clamp(0, 96));
+                }
+            }
+            ("general", "border_size") => {
+                if let Some(v) = parse_first_i32(&val) {
+                    out.border_width = Some(v.clamp(0, 8) as u32);
+                }
+            }
+            ("general", "layout") => {
+                if let Some(mode) = LayoutMode::parse(&val) {
+                    out.default_layout = Some(mode);
+                }
+            }
+            ("general", "col.active_border") => {
+                let colors: Vec<[u8; 4]> = val
+                    .split_whitespace()
+                    .filter_map(parse_hypr_color_bgra)
+                    .collect();
+                if colors.len() >= 2 {
+                    out.active_border_colors = Some((colors[0], colors[1]));
+                } else if colors.len() == 1 {
+                    out.active_border_colors = Some((colors[0], colors[0]));
+                }
+            }
+            ("decoration", "rounding") => {
+                if let Some(v) = parse_first_i32(&val) {
+                    out.border_radius = Some(v.clamp(0, 24) as u32);
+                }
+            }
+            ("animations", "enabled") => {
+                if let Some(enabled) = parse_hypr_bool(&val) {
+                    out.minimal_animations = Some(!enabled);
+                }
+            }
+            ("dwindle", "default_split_ratio") => {
+                if let Ok(v) = val.parse::<f32>() {
+                    // Hyprland uses 0.1..1.9 centered at 1.0 (50/50).
+                    out.default_split_ratio = Some((v * 0.5).clamp(0.2, 0.8));
+                }
+            }
+            ("dwindle", "no_gaps_when_only") | ("master", "no_gaps_when_only") => {
+                if let Some(v) = parse_hypr_bool(&val) {
+                    out.no_gaps_when_only = Some(v);
+                }
+            }
+            ("master", "mfact") => {
+                if let Ok(v) = val.parse::<f32>() {
+                    out.default_split_ratio = Some(v.clamp(0.2, 0.8));
+                }
+            }
+            ("", "windowrule") | ("", "windowrulev2") => {
+                match parse_window_rule(&val, eff_key == "windowrulev2") {
+                    Ok(Some(rule)) => rules.push(rule),
+                    Ok(None) => {}
+                    Err(note) => out.notes.push(note),
+                }
+            }
+            // Plugins are Linux libraries Hyprland loads into itself.
+            ("", "plugin") => out.notes.push(format!("skipped Hyprland plugin (Linux only): {val}")),
+            ("", "exec-once") => {
+                let cleaned = strip_exec_wrappers(&val);
+                if !is_linux_only_exec(cleaned)
+                    && !out.exec_once.iter().any(|existing| existing == cleaned)
+                {
+                    out.exec_once.push(cleaned.to_owned());
+                }
+            }
+            ("", kw) if kw.starts_with("bind") => {
+                let bind = BindFlags::parse(&kw[4..]).and_then(|flags| parse_hypr_bind(&val, opts, flags));
+                if let Some(bind) = bind {
+                    push_unique_keybind(&mut out.keybinds, bind);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parses Caelestia `shell.json` (from `~/.config/caelestia/shell.json`) into `DotfileImport`.
+/// Reads Caelestia's `shell-tokens.json`: the launcher's row size; a size it
+/// leaves out keeps Caelestia's default.
+pub fn parse_caelestia_tokens_str(json: &str) -> Result<DotfileImport, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid shell-tokens.json: {e}"))?;
+    let mut out = DotfileImport::default();
+    if let Some(launcher) = root.pointer("/sizes/launcher") {
+        let d = LauncherSize::default();
+        let size = |key: &str, default: u32| {
+            launcher
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .map_or(default, |n| n.min(u64::from(u32::MAX)) as u32)
+        };
+        out.launcher_item_size = Some((size("itemWidth", d.item_width), size("itemHeight", d.item_height)));
+    }
+    Ok(out)
+}
+
+pub fn parse_caelestia_shell_str(json: &str) -> Result<DotfileImport, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid shell.json: {e}"))?;
+    let mut out = DotfileImport::default();
+
+    // `border.thickness` -> Caelestia outer screen frame thickness, `border.rounding` -> concave corner radius
+    if let Some(border) = root.get("border") {
+        if let Some(thick) = border.get("thickness").and_then(serde_json::Value::as_i64) {
+            out.frame_thickness = Some(thick.clamp(0, 28) as u32);
+        }
+        if let Some(round) = border.get("rounding").and_then(serde_json::Value::as_u64) {
+            out.frame_rounding = Some(round.clamp(0, 40) as u32);
+        }
+    }
+    if let Some(show_fs) = root
+        .pointer("/general/showOverFullscreen")
+        .and_then(serde_json::Value::as_bool)
+    {
+        out.show_over_fullscreen = Some(show_fs);
+    }
+
+    // `appearance.anim.durations.scale`
+    if let Some(app) = root.get("appearance") {
+        if let Some(scale) = app
+            .pointer("/anim/durations/scale")
+            .and_then(serde_json::Value::as_f64)
+        {
+            out.minimal_animations = Some(scale <= 0.5);
+        }
+    }
+
+    // `bar.workspaces.shown` + `bar.status`
+    if let Some(bar) = root.get("bar") {
+        if let Some(shown) = bar
+            .pointer("/workspaces/shown")
+            .and_then(serde_json::Value::as_u64)
+        {
+            out.workspace_count = Some((shown as u8).clamp(1, crate::MAX_WORKSPACES));
+        }
+        // `bar.statusIcons`: a list of `{ id, enabled }`. Older configs used
+        // `bar.status.show*` flags.
+        let icons: Option<Vec<String>> = if let Some(list) = bar.get("statusIcons").and_then(serde_json::Value::as_array) {
+            Some(
+                list.iter()
+                    .filter(|e| e.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(true))
+                    .filter_map(|e| e.get("id").and_then(serde_json::Value::as_str).map(str::to_owned))
+                    .collect(),
+            )
+        } else {
+            bar.get("status").map(|status| {
+                let on = |key: &str| status.get(key).and_then(serde_json::Value::as_bool).unwrap_or(true);
+                [("showAudio", "audio"), ("showNetwork", "network"), ("showBattery", "battery")]
+                    .into_iter()
+                    .filter(|(key, _)| on(key))
+                    .map(|(_, id)| id.to_owned())
+                    .collect()
+            })
+        };
+        if let Some(icons) = icons {
+            out.bar_status_icons = Some(icons);
+        }
+    }
+
+    // `background.desktopClock`
+    if let Some(clock) = root.pointer("/background/desktopClock") {
+        let mut dc = DesktopClock::default();
+        if let Some(v) = clock.get("enabled").and_then(serde_json::Value::as_bool) {
+            dc.enabled = v;
+        }
+        if let Some(v) = clock.get("position").and_then(serde_json::Value::as_str) {
+            dc.position = v.to_owned();
+        }
+        if let Some(v) = clock.get("scale").and_then(serde_json::Value::as_f64) {
+            dc.scale = (v as f32).clamp(0.25, 4.0);
+        }
+        out.desktop_clock = Some(dc);
+    }
+
+    // `background.visualiser`, `services.visualiserBars`
+    let vis = root.pointer("/background/visualiser");
+    let bars = root.pointer("/services/visualiserBars").and_then(serde_json::Value::as_u64);
+    if vis.is_some() || bars.is_some() {
+        let mut v = Visualiser::default();
+        let flag = |key: &str| vis.and_then(|o| o.get(key)).and_then(serde_json::Value::as_bool);
+        v.enabled = flag("enabled").unwrap_or(v.enabled);
+        v.auto_hide = flag("autoHide").unwrap_or(v.auto_hide);
+        if let Some(gap) = vis.and_then(|o| o.get("centerGap")).and_then(serde_json::Value::as_f64) {
+            v.center_gap = (gap as f32).clamp(0.0, 0.9);
+        }
+        if let Some(n) = bars {
+            v.bars = n.clamp(4, 200) as u16;
+        }
+        out.visualiser = Some(v);
+    }
+
+    // `launcher.actions`
+    if let Some(list) = root.pointer("/launcher/actions").and_then(serde_json::Value::as_array) {
+        let dangerous_ok = root
+            .pointer("/launcher/enableDangerousActions")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let flag = |a: &serde_json::Value, key: &str, default: bool| a.get(key).and_then(serde_json::Value::as_bool).unwrap_or(default);
+        let text = |a: &serde_json::Value, key: &str| a.get(key).and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+        out.launcher_actions = Some(
+            list.iter()
+                .filter(|a| flag(a, "enabled", true) && (dangerous_ok || !flag(a, "dangerous", false)))
+                .filter_map(|a| {
+                    let command: Vec<String> = a
+                        .get("command")?
+                        .as_array()?
+                        .iter()
+                        .filter_map(|c| c.as_str().map(str::to_owned))
+                        .collect();
+                    (!command.is_empty()).then(|| LauncherActionDef {
+                        name: text(a, "name"),
+                        description: text(a, "description"),
+                        command,
+                    })
+                })
+                .collect(),
+        );
+    }
+
+    // `bar.workspaces.showWindows` / `maxWindowIcons`
+    if let Some(ws) = root.pointer("/bar/workspaces") {
+        let d = WorkspaceWindows::default();
+        out.workspace_windows = Some(WorkspaceWindows {
+            show: ws.get("showWindows").and_then(serde_json::Value::as_bool).unwrap_or(d.show),
+            max: ws
+                .get("maxWindowIcons")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(d.max, |n| n.min(9) as u8),
+        });
+    }
+
+    if let Some(mic) = root.pointer("/osd/enableMicrophone").and_then(serde_json::Value::as_bool) {
+        out.osd_microphone = Some(mic);
+    }
+    if let Some(rows) = root.pointer("/launcher/maxShown").and_then(serde_json::Value::as_u64) {
+        out.launcher_max_shown = Some(rows.min(u64::from(u8::MAX)) as u8);
+    }
+
+    // `utilities.toasts`
+    if let Some(toasts) = root.pointer("/utilities/toasts") {
+        let d = StatusToasts::default();
+        let on = |key: &str, default: bool| toasts.get(key).and_then(serde_json::Value::as_bool).unwrap_or(default);
+        out.status_toasts = Some(StatusToasts {
+            charging: on("chargingChanged", d.charging),
+            dnd: on("dndChanged", d.dnd),
+            caps_lock: on("capsLockChanged", d.caps_lock),
+            num_lock: on("numLockChanged", d.num_lock),
+            audio_output: on("audioOutputChanged", d.audio_output),
+            audio_input: on("audioInputChanged", d.audio_input),
+            kb_layout: on("kbLayoutChanged", d.kb_layout),
+            vpn: on("vpnChanged", d.vpn),
+            now_playing: on("nowPlaying", d.now_playing),
+            game_mode: on("gameModeChanged", d.game_mode),
+        });
+    }
+
+    // `bar.scrollActions`
+    if let Some(actions) = root.pointer("/bar/scrollActions") {
+        let d = BarScroll::default();
+        let on = |key: &str, default: bool| actions.get(key).and_then(serde_json::Value::as_bool).unwrap_or(default);
+        out.bar_scroll = Some(BarScroll {
+            workspaces: on("workspaces", d.workspaces),
+            volume: on("volume", d.volume),
+            brightness: on("brightness", d.brightness),
+        });
+    }
+
+    // `<panel>.showOnHover`
+    let hover = |panel: &str| root.pointer(&format!("/{panel}/showOnHover")).and_then(serde_json::Value::as_bool);
+    let (dash, osd, side) = (hover("dashboard"), hover("osd"), hover("sidebar"));
+    if dash.is_some() || osd.is_some() || side.is_some() {
+        let d = HoverPanels::default();
+        out.hover_panels = Some(HoverPanels {
+            dashboard: dash.unwrap_or(d.dashboard),
+            osd: osd.unwrap_or(d.osd),
+            sidebar: side.unwrap_or(d.sidebar),
+        });
+    }
+
+    // `general.apps.terminal`
+    if let Some(term) = root.pointer("/general/apps/terminal") {
+        if let Some(first) = term
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| term.as_str())
+        {
+            if !first.trim().is_empty() {
+                out.terminal = Some(first.trim().to_owned());
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Parses Caelestia's dynamic color scheme (`~/.local/state/caelestia/scheme.json`).
+pub fn parse_caelestia_scheme_str(json: &str) -> Result<ImportedScheme, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid scheme.json: {e}"))?;
+    let light = root
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|m| m.eq_ignore_ascii_case("light"));
+    let colours = root
+        .get("colours")
+        .or_else(|| root.get("colors"))
+        .ok_or_else(|| "scheme.json missing `colours` object".to_owned())?;
+
+    let hex = |key: &str, alpha: u8, fallback: [u8; 4]| -> [u8; 4] {
+        colours
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| parse_hex_rgb_bgra(s, alpha))
+            .unwrap_or(fallback)
+    };
+
+    let accent = hex("primary", 255, [255, 197, 180, 255]);
+    let accent_secondary = hex("tertiary", 255, hex("secondary", 255, accent));
+    let bar_tint = hex("surface", 218, [24, 19, 18, 218]);
+    let surface = hex("surfaceContainer", 232, [37, 31, 30, 232]);
+    let raised = hex("surfaceContainerHigh", 246, [47, 42, 40, 246]);
+    let border = hex("outline", 56, [154, 144, 143, 56]);
+    let hover_border = hex("primary", 128, [accent[0], accent[1], accent[2], 128]);
+    let primary = hex("onSurface", 255, [233, 226, 227, 255]);
+    let secondary = hex("onSurfaceVariant", 255, [208, 198, 197, 255]);
+    let selection = hex("primaryContainer", 240, [120, 68, 51, 240]);
+    let on_accent = hex("onPrimary", 255, [96, 45, 27, 255]);
+
+    Ok(ImportedScheme {
+        light,
+        bar_tint,
+        surface,
+        raised,
+        border,
+        hover_border,
+        primary,
+        secondary,
+        accent,
+        accent_secondary,
+        selection,
+        on_accent,
+    })
+}
+
+/// Merges two imports (`overlay` wins on any `Some(...)`, rules/binds append).
+pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> DotfileImport {
+    macro_rules! take_opt {
+        ($field:ident) => {
+            if overlay.$field.is_some() {
+                base.$field = overlay.$field;
+            }
+        };
+    }
+    take_opt!(gaps_in);
+    take_opt!(gaps_out);
+    take_opt!(border_width);
+    take_opt!(border_radius);
+    take_opt!(frame_thickness);
+    take_opt!(frame_rounding);
+    take_opt!(show_over_fullscreen);
+    take_opt!(active_border_colors);
+    take_opt!(default_layout);
+    take_opt!(default_split_ratio);
+    take_opt!(no_gaps_when_only);
+    take_opt!(minimal_animations);
+    take_opt!(workspace_count);
+    take_opt!(bar_status_icons);
+    take_opt!(desktop_clock);
+    take_opt!(visualiser);
+    take_opt!(hover_panels);
+    take_opt!(bar_scroll);
+    take_opt!(status_toasts);
+    take_opt!(osd_microphone);
+    take_opt!(workspace_windows);
+    take_opt!(launcher_max_shown);
+    take_opt!(launcher_item_size);
+    take_opt!(launcher_actions);
+    take_opt!(terminal);
+    take_opt!(modifier);
+    take_opt!(scheme);
+    base.rules.extend(overlay.rules);
+    for bind in overlay.keybinds {
+        push_unique_keybind(&mut base.keybinds, bind);
+    }
+    for cmd in overlay.exec_once {
+        if !base.exec_once.iter().any(|e| e == &cmd) {
+            base.exec_once.push(cmd);
+        }
+    }
+    base.notes.extend(overlay.notes);
+    base
+}
+
+/// Parameters exported into a Linux-compatible `hyprland.conf`.
+#[derive(Clone, Debug)]
+pub struct HyprExport<'a> {
+    pub gaps_in: i32,
+    pub gaps_out: i32,
+    pub border_width: u32,
+    pub border_radius: u32,
+    pub layout: LayoutMode,
+    pub split_ratio: f32,
+    pub no_gaps_when_only: bool,
+    pub minimal_animations: bool,
+    pub terminal: &'a str,
+    pub active_colors: Option<([u8; 4], [u8; 4])>,
+    pub rules: &'a [WindowRule],
+}
+
+/// Generates a clean, Linux-compatible `hyprland.conf` snippet from Termielle's WM settings.
+pub fn export_hyprland_conf(params: &HyprExport<'_>) -> String {
+    let mut out = String::new();
+    out.push_str("# Exported by Termielle (compatible with Hyprland + Caelestia)\n");
+    out.push_str("$mainMod = SUPER\n");
+    out.push_str(&format!("$terminal = {}\n\n", params.terminal));
+
+    out.push_str("general {\n");
+    out.push_str(&format!("    gaps_in = {}\n", (params.gaps_in / 2).max(0)));
+    out.push_str(&format!("    gaps_out = {}\n", params.gaps_out));
+    out.push_str(&format!("    border_size = {}\n", params.border_width));
+    let layout_name = match params.layout {
+        LayoutMode::Master => "master",
+        LayoutMode::Dwindle | LayoutMode::Monocle => "dwindle",
+    };
+    out.push_str(&format!("    layout = {layout_name}\n"));
+    if let Some((c1, c2)) = params.active_colors {
+        out.push_str(&format!(
+            "    col.active_border = {} {} 45deg\n",
+            bgra_to_hypr_rgba(c1),
+            bgra_to_hypr_rgba(c2)
+        ));
+    }
+    out.push_str("}\n\n");
+
+    out.push_str("decoration {\n");
+    out.push_str(&format!("    rounding = {}\n", params.border_radius));
+    out.push_str("}\n\n");
+
+    out.push_str("animations {\n");
+    out.push_str(&format!("    enabled = {}\n", !params.minimal_animations));
+    out.push_str("}\n\n");
+
+    out.push_str("dwindle {\n");
+    out.push_str(&format!(
+        "    default_split_ratio = {:.2}\n",
+        params.split_ratio * 2.0
+    ));
+    out.push_str(&format!(
+        "    no_gaps_when_only = {}\n",
+        u8::from(params.no_gaps_when_only)
+    ));
+    out.push_str("}\n\n");
+
+    out.push_str("# Core Hyprland bindings\n");
+    out.push_str("bind = $mainMod, Return, exec, $terminal\n");
+    out.push_str("bind = $mainMod, Q, killactive,\n");
+    out.push_str("bind = $mainMod, F, togglefloating,\n");
+    out.push_str("bind = $mainMod, M, fullscreen, 1\n");
+    out.push_str("bind = $mainMod, V, togglesplit,\n");
+    out.push_str("bind = $mainMod, H, movefocus, l\n");
+    out.push_str("bind = $mainMod, J, movefocus, d\n");
+    out.push_str("bind = $mainMod, K, movefocus, u\n");
+    out.push_str("bind = $mainMod, L, movefocus, r\n");
+    out.push_str("bind = $mainMod SHIFT, H, swapwindow, l\n");
+    out.push_str("bind = $mainMod SHIFT, J, swapwindow, d\n");
+    out.push_str("bind = $mainMod SHIFT, K, swapwindow, u\n");
+    out.push_str("bind = $mainMod SHIFT, L, swapwindow, r\n");
+    for ws in 1..=9 {
+        out.push_str(&format!("bind = $mainMod, {ws}, workspace, {ws}\n"));
+        out.push_str(&format!(
+            "bind = $mainMod SHIFT, {ws}, movetoworkspace, {ws}\n"
+        ));
+    }
+
+    if !params.rules.is_empty() {
+        out.push_str("\n# Window rules\n");
+        for rule in params.rules {
+            let mut conds = Vec::new();
+            if let Some(proc_name) = &rule.process {
+                conds.push(format!("class:^({proc_name})$"));
+            } else if let Some(class) = &rule.class {
+                conds.push(format!("class:^({class})$"));
+            }
+            if let Some(title) = &rule.title_contains {
+                conds.push(format!("title:({title})"));
+            }
+            if conds.is_empty() {
+                continue;
+            }
+            let cond_str = conds.join(", ");
+            if let Some(action) = rule.action {
+                let verb = match action {
+                    RuleAction::Float => "float",
+                    RuleAction::Tile => "tile",
+                    RuleAction::Ignore => "float",
+                };
+                out.push_str(&format!("windowrulev2 = {verb}, {cond_str}\n"));
+            }
+            if let Some(ws) = rule.workspace {
+                out.push_str(&format!("windowrulev2 = workspace {ws}, {cond_str}\n"));
+            }
+            if let Some((w, h)) = rule.size {
+                out.push_str(&format!("windowrulev2 = size {} {}, {cond_str}\n", w.to_hypr(), h.to_hypr()));
+            }
+            if let Some((x, y)) = rule.position {
+                out.push_str(&format!("windowrulev2 = move {} {}, {cond_str}\n", x.to_hypr(), y.to_hypr()));
+            }
+            if rule.center {
+                out.push_str(&format!("windowrulev2 = center 1, {cond_str}\n"));
+            }
+            if rule.pin {
+                out.push_str(&format!("windowrulev2 = pin, {cond_str}\n"));
+            }
+        }
+    }
+
+    out
+}
+
+/// Generates a Caelestia-compatible `shell.json` from Termielle settings.
+pub fn export_caelestia_shell_json(
+    frame_thickness: u32,
+    frame_rounding: u32,
+    status_icons: &[String],
+    workspace_count: u8,
+    minimal_animations: bool,
+    terminal: &str,
+) -> String {
+    let obj = serde_json::json!({
+        "appearance": {
+            "anim": {
+                "durations": {
+                    "scale": if minimal_animations { 0.3 } else { 1.0 }
+                }
+            }
+        },
+        "border": {
+            "thickness": frame_thickness,
+            "rounding": frame_rounding
+        },
+        "bar": {
+            "persistent": true,
+            "workspaces": {
+                "shown": workspace_count,
+                "activeIndicator": true,
+                "occupiedBg": true
+            },
+            "statusIcons": status_icons
+                .iter()
+                .map(|id| serde_json::json!({ "id": id, "enabled": true }))
+                .collect::<Vec<_>>()
+        },
+        "general": {
+            "apps": {
+                "terminal": [terminal]
+            }
+        }
+    });
+    serde_json::to_string_pretty(&obj).unwrap_or_else(|_| "{}".into())
+}
+
+// ---- Helpers --------------------------------------------------------------
+
+fn strip_hypr_comment(line: &str) -> &str {
+    // Hyprland uses `#` for comments (`##` escapes literal `#`).
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'#' {
+                i += 2;
+                continue;
+            }
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn expand_vars(input: &str, vars: &HashMap<String, String>) -> String {
+    // Replace longest variable names first so `$mainModShift` beats `$mainMod`.
+    let mut keys: Vec<&String> = vars.keys().collect();
+    keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
+    let mut out = input.to_owned();
+    for key in keys {
+        let needle = format!("${key}");
+        if out.contains(&needle) {
+            out = out.replace(&needle, &vars[key]);
+        }
+    }
+    out
+}
+
+fn resolve_source_path(raw: &str, base_dir: &Path, vars: &HashMap<String, String>) -> PathBuf {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    let expanded = expand_vars(&trimmed.replace("${", "$").replace('}', ""), vars);
+    if let Some(rest) = expanded
+        .strip_prefix("~/")
+        .or_else(|| expanded.strip_prefix("~\\"))
+    {
+        if let Some(home) = vars.get("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    let p = PathBuf::from(&expanded);
+    if p.is_absolute() { p } else { base_dir.join(p) }
+}
+
+/// The files a `source` path names: itself, or the matches when its last
+/// part has `*` wildcards (Hyprland allows `source = conf.d/*.conf`).
+fn expand_source_glob(target: &Path) -> Vec<PathBuf> {
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if !name.contains('*') {
+        return if target.is_file() { vec![target.to_path_buf()] } else { Vec::new() };
+    }
+    let Some(dir) = target.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .filter(|p| p.file_name().is_some_and(|n| wildcard_match(&name, &n.to_string_lossy())))
+        .collect();
+    files.sort();
+    files
+}
+
+/// `*` matches any run of characters; everything else matches itself.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or("");
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    for (i, part) in parts.iter().enumerate() {
+        if i + 1 == parts.len() {
+            return rest.ends_with(part);
+        }
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.is_empty()
+}
+
+fn parse_first_i32(val: &str) -> Option<i32> {
+    val.split(|c: char| c.is_whitespace() || c == ',')
+        .find(|tok| !tok.is_empty())
+        .and_then(|tok| tok.parse::<i32>().ok())
+}
+
+fn parse_hypr_bool(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parses `rgba(rrggbbaa)`, `rgb(rrggbb)`, or `0xAARRGGBB` into BGRA `[b, g, r, a]`.
+pub fn parse_hypr_color_bgra(token: &str) -> Option<[u8; 4]> {
+    let tok = token.trim();
+    if let Some(inner) = tok.strip_prefix("rgba(").and_then(|s| s.strip_suffix(')')) {
+        let hex = inner.trim().trim_start_matches('#');
+        if hex.len() == 8 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            return Some([b, g, r, a]);
+        }
+    }
+    if let Some(inner) = tok.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
+        return parse_hex_rgb_bgra(inner, 255);
+    }
+    if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+        if hex.len() == 8 {
+            let a = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let r = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let g = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let b = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            return Some([b, g, r, a]);
+        }
+    }
+    None
+}
+
+fn parse_hex_rgb_bgra(raw: &str, alpha: u8) -> Option<[u8; 4]> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() < 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    let a = if hex.len() == 8 {
+        u8::from_str_radix(&hex[6..8], 16).ok()?
+    } else {
+        alpha
+    };
+    Some([b, g, r, a])
+}
+
+fn bgra_to_hypr_rgba(bgra: [u8; 4]) -> String {
+    format!(
+        "rgba({:02x}{:02x}{:02x}{:02x})",
+        bgra[2], bgra[1], bgra[0], bgra[3]
+    )
+}
+
+fn push_unique_keybind(list: &mut Vec<Keybind>, bind: Keybind) {
+    let chord = canonical_chord(&bind.modifiers, &bind.key);
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|existing| canonical_chord(&existing.modifiers, &existing.key) == chord)
+    {
+        // Later binds (e.g. `hypr-user.conf` user overrides) replace earlier defaults, matching Hyprland.
+        *existing = bind;
+    } else {
+        list.push(bind);
+    }
+}
+
+/// Normalizes a modifier+key chord (e.g. `"Shift+Alt"`, `"space"`) into canonical
+/// order (`"Alt+Shift"`, `"space"`) for collision detection across WM & shell shortcuts.
+pub fn canonical_chord(modifiers: &str, key: &str) -> (String, String) {
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut win = false;
+    for tok in modifiers.split(|c: char| c.is_whitespace() || c == '+' || c == '_') {
+        match tok.trim().to_ascii_uppercase().as_str() {
+            "CTRL" | "CONTROL" => ctrl = true,
+            "ALT" | "MOD1" => alt = true,
+            "SHIFT" => shift = true,
+            "WIN" | "SUPER" | "MOD4" | "LOGO" | "META" => win = true,
+            _ => {}
+        }
+    }
+    let mut mods = Vec::new();
+    if ctrl {
+        mods.push("Ctrl");
+    }
+    if alt {
+        mods.push("Alt");
+    }
+    if shift {
+        mods.push("Shift");
+    }
+    if win {
+        mods.push("Win");
+    }
+    let norm_key = match key.trim().to_ascii_lowercase().as_str() {
+        "enter" | "kp_enter" => "return".to_owned(),
+        "esc" => "escape".to_owned(),
+        ";" => "semicolon".to_owned(),
+        other => other.to_owned(),
+    };
+    (mods.join("+"), norm_key)
+}
+
+fn translate_mods(raw: &str, opts: ImportOptions) -> String {
+    let mut has_super = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+    let mut has_ctrl = false;
+    for tok in raw.split(|c: char| c.is_whitespace() || c == '+' || c == '_') {
+        match tok.trim().to_ascii_uppercase().as_str() {
+            "SUPER" | "WIN" | "MOD4" | "LOGO" | "META" => has_super = true,
+            "ALT" | "MOD1" => has_alt = true,
+            "SHIFT" => has_shift = true,
+            "CTRL" | "CONTROL" => has_ctrl = true,
+            _ => {}
+        }
+    }
+
+    let (ctrl, win, alt, shift) = match opts.super_mapping {
+        SuperMapping::WinAlt => {
+            if has_super && has_alt {
+                // Keep `Super+Alt` distinct from `Super` (`Win+Alt`):
+                // promote the extra Alt to `Shift` (`Win+Alt+Shift`), or add `Ctrl` if Shift was already set.
+                if has_shift {
+                    (true, true, true, true)
+                } else {
+                    (has_ctrl, true, true, true)
+                }
+            } else if has_super {
+                (has_ctrl, true, true, has_shift)
+            } else {
+                (has_ctrl, false, has_alt, has_shift)
+            }
+        }
+        SuperMapping::Alt => {
+            if has_super && has_alt {
+                if has_shift {
+                    (true, false, true, true)
+                } else {
+                    (has_ctrl, false, true, true)
+                }
+            } else {
+                (has_ctrl, false, has_super || has_alt, has_shift)
+            }
+        }
+        SuperMapping::CtrlAlt => {
+            if has_super && (has_alt || has_ctrl) {
+                (true, false, true, true)
+            } else if has_super {
+                (true, false, true, has_shift)
+            } else {
+                (has_ctrl, false, has_alt, has_shift)
+            }
+        }
+        SuperMapping::Win => (has_ctrl, has_super, has_alt, has_shift),
+    };
+
+    let mut mods: Vec<&'static str> = Vec::new();
+    if ctrl {
+        mods.push("Ctrl");
+    }
+    if win {
+        mods.push("Win");
+    }
+    if alt {
+        mods.push("Alt");
+    }
+    if shift {
+        mods.push("Shift");
+    }
+    mods.join("+")
+}
+
+fn is_supported_bind_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.starts_with("mouse")
+        || lower.starts_with("xf86")
+        || matches!(lower.as_str(), "catchall" | "print")
+    {
+        return false;
+    }
+    if matches!(lower.as_str(), "super_l" | "super_r") {
+        return true;
+    }
+    if lower.len() == 1 && lower.as_bytes()[0].is_ascii_alphanumeric() {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        "return"
+            | "enter"
+            | "kp_enter"
+            | "space"
+            | "tab"
+            | "escape"
+            | "esc"
+            | "backspace"
+            | "delete"
+            | "left"
+            | "right"
+            | "up"
+            | "down"
+            | "page_up"
+            | "page_down"
+            | "prior"
+            | "next"
+            | "minus"
+            | "-"
+            | "equal"
+            | "plus"
+            | "="
+            | "+"
+            | "semicolon"
+            | ";"
+            | "comma"
+            | ","
+    ) {
+        return true;
+    }
+    lower
+        .strip_prefix('f')
+        .and_then(|n| n.parse::<u32>().ok())
+        .is_some_and(|n| (1..=12).contains(&n))
+}
+
+fn is_reserved_windows_chord(modifiers: &str, key: &str) -> bool {
+    let (m, k) = canonical_chord(modifiers, key);
+    matches!(
+        (m.as_str(), k.as_str()),
+        ("Ctrl+Shift", "escape")
+            | ("Ctrl+Alt", "delete")
+            | ("Win", "l")
+            | ("Alt", "f4")
+            | ("Alt", "tab")
+            | ("Alt+Shift", "tab")
+    )
+}
+
+fn parse_exact_workspace(arg: &str) -> Option<u8> {
+    let trimmed = arg.trim();
+    if trimmed.starts_with('+') || trimmed.starts_with('-') {
+        return None;
+    }
+    let ws = trimmed.parse::<u8>().ok()?;
+    (1..=crate::MAX_WORKSPACES).contains(&ws).then_some(ws)
+}
+
+fn parse_resize_active(arg: &str) -> Option<i32> {
+    let mut parts = arg.split_whitespace();
+    let first = parts.next()?;
+    if first.eq_ignore_ascii_case("exact") {
+        return None;
+    }
+    let parse_delta = |tok: &str| -> Option<i32> {
+        let stripped = tok.trim().trim_end_matches('%');
+        stripped.parse::<i32>().ok()
+    };
+    let dx = parse_delta(first).unwrap_or(0);
+    if dx != 0 {
+        return Some(dx.clamp(-40, 40));
+    }
+    let dy = parts.next().and_then(parse_delta).unwrap_or(0);
+    (dy != 0).then(|| dy.clamp(-40, 40))
+}
+
+fn strip_exec_wrappers(raw: &str) -> &str {
+    let mut s = raw.trim();
+    for prefix in ["app2unit -- ", "uwsm app -- ", "uwsm-app -- "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
+    s
+}
+
+fn is_linux_only_exec(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains(';')
+        || trimmed.contains("$(")
+    {
+        return true;
+    }
+    let exe = trimmed.split_whitespace().next().unwrap_or("");
+    let lower = exe.to_ascii_lowercase();
+    if [".fish", ".sh", ".py", ".lua"].iter().any(|ext| lower.ends_with(ext))
+        || lower.starts_with("/usr/")
+        || lower.contains("polkit")
+        || lower.starts_with("xdg-desktop-portal")
+        || lower.starts_with("dbus-")
+    {
+        return true;
+    }
+    let base = Path::new(&lower)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or(lower);
+    matches!(
+        base.as_str(),
+        "caelestia"
+            | "qs"
+            | "quickshell"
+            | "wpctl"
+            | "pactl"
+            | "amixer"
+            | "brightnessctl"
+            | "playerctl"
+            | "systemctl"
+            | "loginctl"
+            | "pkill"
+            | "killall"
+            | "ydotool"
+            | "xdotool"
+            | "hyprpicker"
+            | "hyprctl"
+            | "hyprlock"
+            | "notify-send"
+            | "cliphist"
+            | "wl-copy"
+            | "wl-paste"
+            | "grim"
+            | "slurp"
+            | "swappy"
+            | "sleep"
+            | "qps"
+            | "gsettings"
+            | "gnome-keyring-daemon"
+            | "trash-empty"
+            | "mpris-proxy"
+            | "gammastep"
+            | "bash"
+            | "sh"
+            | "fish"
+            | "zsh"
+            // Linux desktop parts that Termielle itself stands in for (bar,
+            // notifications, wallpaper, idle, tray applets, launchers).
+            | "waybar"
+            | "swaync"
+            | "swaync-client"
+            | "mako"
+            | "dunst"
+            | "hyprpaper"
+            | "hypridle"
+            | "hyprsunset"
+            | "hyprpm"
+            | "swww"
+            | "swww-daemon"
+            | "awww"
+            | "awww-daemon"
+            | "swaybg"
+            | "waypaper"
+            | "wallust"
+            | "matugen"
+            | "wlsunset"
+            | "wl-clip-persist"
+            | "nm-applet"
+            | "nm-tray"
+            | "blueman-applet"
+            | "udiskie"
+            | "easyeffects"
+            | "uwsm"
+            | "hyde-shell"
+            | "ags"
+            | "eww"
+            | "rofi"
+            | "wofi"
+            | "fuzzel"
+            | "walker"
+            | "pypr"
+    )
+}
+
+/// Snipping Tool's documented launch URIs (`ms-screenclip:`).
+const SNIP_SCREENSHOT: &str = "explorer.exe ms-screenclip:";
+/// Quoted: explorer.exe ignores this link without quotes.
+const SNIP_RECORD: &str = r#"explorer.exe "ms-screenclip://capture/video?user-agent=Termielle""#;
+
+fn parse_exec_bind_action(arg: &str) -> Option<BindAction> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // Linux lockers lock through the shell's lock screen.
+    if lower == "loginctl lock-session" || lower.split_whitespace().next() == Some("hyprlock") {
+        return Some(BindAction::Lock);
+    }
+
+    // Recognize Caelestia's `$wsaction workspace N` / `$wsaction movetoworkspace N` wrapper
+    // (skipping `-g` workspace groups).
+    if lower.contains("wsaction") && !lower.contains(" -g ") {
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.len() >= 3 {
+            let verb = tokens[tokens.len() - 2].to_ascii_lowercase();
+            if let Some(ws) = parse_exact_workspace(tokens[tokens.len() - 1]) {
+                if verb == "workspace" {
+                    return Some(BindAction::Workspace(ws));
+                }
+                if verb == "movetoworkspace" {
+                    return Some(BindAction::MoveToWorkspace(ws));
+                }
+                if verb == "movetoworkspacesilent" {
+                    return Some(BindAction::MoveToWorkspaceSilent(ws));
+                }
+            }
+        }
+        return None;
+    }
+
+    // Recognize Caelestia's `caelestia toggle <specialws|sysmon|music|communication|todo>`
+    if let Some(rest) = lower.strip_prefix("caelestia toggle ") {
+        let name = rest.split_whitespace().next().unwrap_or("special").trim();
+        if !name.is_empty() {
+            return Some(BindAction::ToggleSpecialWorkspace(name.to_owned()));
+        }
+    }
+
+    // Caelestia's `caelestia record [-s|-r]` and `caelestia screenshot`: the
+    // Windows Snipping Tool, which records or snips a region the user picks.
+    if lower.starts_with("caelestia record") {
+        return Some(BindAction::Exec(SNIP_RECORD.to_owned()));
+    }
+    if lower.starts_with("caelestia screenshot") {
+        return Some(BindAction::Exec(SNIP_SCREENSHOT.to_owned()));
+    }
+
+    // Recognize Caelestia's audio mute chord (`wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle`).
+    if lower.contains("wpctl") && lower.contains("set-mute") && lower.contains("audio_sink") {
+        return Some(BindAction::AudioToggleMute);
+    }
+
+    // Launcher shortcuts (excluding `pkill fuzzel || ...` clipboard/emoji tools).
+    if (lower.contains("launcher") && !lower.contains("interrupt"))
+        || lower.starts_with("rofi")
+        || lower.starts_with("wofi")
+        || lower.starts_with("fuzzel")
+        || lower.starts_with("anyrun")
+    {
+        return Some(BindAction::ToggleLauncher);
+    }
+
+    let cleaned = strip_exec_wrappers(trimmed);
+    if is_linux_only_exec(cleaned) {
+        return None;
+    }
+    Some(BindAction::Exec(cleaned.to_owned()))
+}
+
+/// The flag letters after `bind` that change how a bind is read.
+#[derive(Clone, Copy, Default)]
+struct BindFlags {
+    /// `e`: repeats while held.
+    repeat: bool,
+    /// `d`: a description comes before the dispatcher.
+    described: bool,
+}
+
+impl BindFlags {
+    /// Reads `binde`, `bindel`, `bindd`... `None` for mouse binds (`m`) and
+    /// unknown letters.
+    fn parse(letters: &str) -> Option<Self> {
+        let mut flags = Self::default();
+        for c in letters.chars() {
+            match c {
+                'e' => flags.repeat = true,
+                'd' => flags.described = true,
+                // Hyprland's other flags (locked, release, non-consuming...)
+                // don't change what the bind does here.
+                'l' | 'r' | 'o' | 'n' | 't' | 'i' | 's' | 'p' | 'c' | 'g' | 'u' => {}
+                _ => return None,
+            }
+        }
+        Some(flags)
+    }
+}
+
+fn parse_hypr_bind(val: &str, opts: ImportOptions, flags: BindFlags) -> Option<Keybind> {
+    let mut parts = val.splitn(if flags.described { 5 } else { 4 }, ',').map(str::trim);
+    let mods_raw = parts.next()?;
+    let key_raw = parts.next()?;
+    if flags.described {
+        parts.next()?;
+    }
+    let dispatcher = parts.next()?.to_ascii_lowercase();
+    let arg = parts.next().unwrap_or("").trim();
+
+    if !is_supported_bind_key(key_raw) {
+        return None;
+    }
+    let modifiers = translate_mods(mods_raw, opts);
+    if modifiers.is_empty() || is_reserved_windows_chord(&modifiers, key_raw) {
+        return None;
+    }
+
+    Some(Keybind {
+        modifiers,
+        key: key_raw.to_owned(),
+        action: parse_dispatcher(&dispatcher, arg)?,
+        repeat: flags.repeat,
+    })
+}
+
+/// Maps a Hyprland dispatcher and its argument (`movetoworkspace`, `+1`) to a
+/// WM action. Used for binds and `--ctl dispatch`.
+pub fn parse_dispatcher(dispatcher: &str, arg: &str) -> Option<BindAction> {
+    let dispatcher = dispatcher.trim().to_ascii_lowercase();
+    let arg = arg.trim();
+    let action = match dispatcher.as_str() {
+        "movefocus" => BindAction::Focus(Direction::parse(arg)?),
+        "movewindow" if arg.to_ascii_lowercase().starts_with("mon:") => {
+            BindAction::MoveWindowToMonitor(Direction::parse(&arg[4..])?)
+        }
+        "swapwindow" | "movewindow" => BindAction::Swap(Direction::parse(arg)?),
+        "movecurrentworkspacetomonitor" => BindAction::MoveWorkspaceToMonitor(Direction::parse(arg)?),
+        // Only by address: Windows class and title matching differ from Wayland's.
+        "focuswindow" => {
+            let hex = arg.strip_prefix("address:")?.trim().trim_start_matches("0x");
+            BindAction::FocusWindow(WindowId(isize::from_str_radix(hex, 16).ok()?))
+        }
+        "focusmonitor" => BindAction::FocusMonitor(Direction::parse(arg)?),
+        "workspace" => {
+            // Caelestia's scratchpad keys focus `special:<name>` to show it
+            // and again to hide it, which is a toggle.
+            if let Some(sp) = parse_special_workspace_arg(arg) {
+                BindAction::ToggleSpecialWorkspace(sp)
+            } else if let Some(ws) = parse_exact_workspace(arg) {
+                BindAction::Workspace(ws)
+            } else {
+                BindAction::WorkspaceRelative(parse_relative_workspace(arg)?)
+            }
+        }
+        "movetoworkspace" | "movetoworkspacesilent" => {
+            // Hyprland follows the window unless the dispatcher is `...silent`.
+            let silent = dispatcher == "movetoworkspacesilent";
+            if let Some(sp) = parse_special_workspace_arg(arg) {
+                BindAction::MoveToSpecialWorkspace(sp)
+            } else if let Some(ws) = parse_exact_workspace(arg) {
+                if silent { BindAction::MoveToWorkspaceSilent(ws) } else { BindAction::MoveToWorkspace(ws) }
+            } else if matches!(arg.trim().to_ascii_lowercase().as_str(), "e+0" | "e-0" | "+0") {
+                // The current workspace: takes a window out of a scratchpad.
+                BindAction::MoveToWorkspaceRelative(0)
+            } else {
+                let delta = parse_relative_workspace(arg)?;
+                if silent {
+                    BindAction::MoveToWorkspaceRelativeSilent(delta)
+                } else {
+                    BindAction::MoveToWorkspaceRelative(delta)
+                }
+            }
+        }
+        "cyclenext" => {
+            let delta = if arg.to_ascii_lowercase().contains("prev") {
+                -1
+            } else {
+                1
+            };
+            BindAction::CycleWindow(delta)
+        }
+        "togglegroup" => BindAction::ToggleGroup,
+        "moveoutofgroup" => BindAction::Ungroup,
+        "changegroupactive" => {
+            let delta = if arg.eq_ignore_ascii_case("b") || arg.eq_ignore_ascii_case("prev") {
+                -1
+            } else {
+                1
+            };
+            BindAction::CycleGroup(delta)
+        }
+        "togglespecialworkspace" => {
+            let name = parse_special_workspace_arg(arg).unwrap_or_else(|| {
+                let t = arg.trim();
+                if t.is_empty() {
+                    "special".to_owned()
+                } else {
+                    t.to_ascii_lowercase()
+                }
+            });
+            BindAction::ToggleSpecialWorkspace(name)
+        }
+        "togglefloating" => BindAction::ToggleFloat,
+        "centerwindow" => BindAction::CenterWindow,
+        "pin" => BindAction::Pin,
+        "fullscreen" => BindAction::ToggleMonocle,
+        "togglesplit" => BindAction::ToggleSplit,
+        "killactive" => BindAction::CloseActive,
+        "exec" | "execr" => parse_exec_bind_action(arg)?,
+        "global"
+            if arg.to_ascii_lowercase().contains("launcher")
+                && !arg.to_ascii_lowercase().contains("interrupt") =>
+        {
+            BindAction::ToggleLauncher
+        }
+        "global" if arg.to_ascii_lowercase().contains("showall") => BindAction::ToggleDashboard,
+        "global" if arg.to_ascii_lowercase().contains("session") => BindAction::ToggleSession,
+        "global" if arg.trim().eq_ignore_ascii_case("caelestia:lock") => BindAction::Lock,
+        "global" if arg.to_ascii_lowercase().contains("sidebar") => BindAction::ToggleSidebar,
+        "global" if arg.to_ascii_lowercase().contains("clearnotifs") => BindAction::ClearNotifs,
+        "global" if arg.to_ascii_lowercase().contains("mediatoggle") => BindAction::MediaToggle,
+        "global" if arg.to_ascii_lowercase().contains("brightnessup") => BindAction::Brightness(10),
+        "global" if arg.to_ascii_lowercase().contains("brightnessdown") => BindAction::Brightness(-10),
+        // Caelestia's region screenshot: the Windows snipping overlay.
+        "global" if arg.to_ascii_lowercase().contains("screenshot") => {
+            BindAction::Exec(SNIP_SCREENSHOT.to_owned())
+        }
+        "global" if arg.to_ascii_lowercase().contains("medianext") => BindAction::MediaNext,
+        "global" if arg.to_ascii_lowercase().contains("mediaprev") => BindAction::MediaPrev,
+        "splitratio" => {
+            let delta = arg.parse::<f32>().ok()?;
+            BindAction::Resize((delta * 100.0).round() as i32)
+        }
+        "resizeactive" => BindAction::Resize(parse_resize_active(arg)?),
+        _ => return None,
+    };
+    Some(action)
+}
+
+/// A window rule as read, before rules on tags are resolved.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ParsedRule {
+    /// (`class` | `title`, pattern): the window must match all of them.
+    conds: Vec<(&'static str, String)>,
+    /// Matches the windows other rules tag with this.
+    tag: Option<String>,
+    /// The tag this rule gives the windows it matches.
+    adds_tag: Option<String>,
+    /// Only the effect fields are set.
+    effect: WindowRule,
+}
+
+/// Reads one window rule, in any of Hyprland's forms: `float, ^(kitty)$`,
+/// `float, class:^(kitty)$, title:x` or `match:class kitty, float on, size
+/// 800 600`. `Ok(None)` when it does nothing Termielle acts on; `Err` when it
+/// has a condition Termielle can't check: such a rule is dropped, since
+/// leaving the condition out would apply it to windows it doesn't name.
+fn parse_window_rule(val: &str, v2: bool) -> Result<Option<ParsedRule>, String> {
+    let mut rule = ParsedRule::default();
+    // Why the rule can't be applied safely, reported only if it acts.
+    let mut unsupported: Option<String> = None;
+    let mut effects: Vec<&str> = Vec::new();
+    let mut bare: Vec<&str> = Vec::new();
+    for part in val.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        // `match:class a match:title b` holds two conditions in one part.
+        let mut rest = part;
+        let mut pieces = Vec::new();
+        while let Some(at) = rest.get(1..).and_then(|r| r.find(" match:")).map(|i| i + 1) {
+            pieces.push(rest[..at].trim());
+            rest = &rest[at..];
+        }
+        pieces.push(rest.trim());
+        for piece in pieces {
+            let first = piece.split_whitespace().next().unwrap_or("");
+            if !first.contains(':') || first.starts_with("special:") {
+                effects.push(piece);
+                bare.push(piece);
+                continue;
+            }
+            let (key, value) = match piece.strip_prefix("match:") {
+                Some(m) => m.split_once(char::is_whitespace).map_or((m, ""), |(k, v)| (k, v.trim())),
+                None => piece.split_once(':').map_or((piece, ""), |(k, v)| (k, v.trim())),
+            };
+            if value.starts_with("negative:") {
+                unsupported = Some("a negative match".to_owned());
+                continue;
+            }
+            match key.to_ascii_lowercase().replace('_', "").as_str() {
+                "class" | "initialclass" => rule.conds.push(("class", clean_regex_atom(value))),
+                // Hyprland matches the whole title; the rule matcher looks
+                // for a title pattern anywhere, so anchor it.
+                "title" | "initialtitle" => rule.conds.push(("title", format!("^(?:{})$", value.trim()))),
+                "tag" => rule.tag = Some(value.trim_start_matches('+').to_owned()),
+                other => unsupported = Some(format!("a match on `{other}`")),
+            }
+        }
+    }
+    // The oldest form, `windowrule = float, ^(kitty)$`, names the window
+    // with a bare pattern after the effect.
+    if !v2 && rule.conds.is_empty() && rule.tag.is_none() && bare.len() >= 2 {
+        rule.conds.push(("class", clean_regex_atom(bare[1])));
+        effects.truncate(1);
+    }
+    for effect in effects {
+        let lower = effect.to_ascii_lowercase();
+        let mut words = lower.split_whitespace();
+        let Some(name) = words.next() else { continue };
+        let args: Vec<&str> = words.collect();
+        // `center`, `center on`, `pin true`: on unless the argument turns it off.
+        let flag = !matches!(args.first(), Some(&("0" | "false" | "off" | "no")));
+        let pair = || Some((RuleLen::parse(args.first()?)?, RuleLen::parse(args.get(1)?)?));
+        let e = &mut rule.effect;
+        match name {
+            "float" if flag => e.action = Some(RuleAction::Float),
+            "tile" if flag => e.action = Some(RuleAction::Tile),
+            "workspace" => match args.first() {
+                Some(first) => match parse_special_workspace_arg(first) {
+                    Some(sp) => e.special_workspace = Some(sp),
+                    None => e.workspace = parse_exact_workspace(first),
+                },
+                None => {}
+            },
+            "size" => e.size = pair(),
+            "move" => e.position = pair(),
+            "center" => e.center = flag,
+            "pin" => e.pin = flag,
+            // Rules can only add tags here; removing one needs the live state.
+            "tag" => rule.adds_tag = effect.split_whitespace().nth(1).and_then(|t| t.strip_prefix('+')).map(str::to_owned),
+            // Opacity, blur, animations and the like don't move windows.
+            _ => {}
+        }
+    }
+    let acts = has_effect(&rule.effect) || rule.adds_tag.is_some();
+    if let (true, Some(why)) = (acts, unsupported) {
+        return Err(format!("skipped window rule with {why}: {val}"));
+    }
+    Ok((acts && (!rule.conds.is_empty() || rule.tag.is_some())).then_some(rule))
+}
+
+fn has_effect(r: &WindowRule) -> bool {
+    r.action.is_some() || r.workspace.is_some() || r.special_workspace.is_some() || r.size.is_some() || r.position.is_some() || r.center || r.pin
+}
+
+/// Turns parsed rules into window rules. A rule on a tag applies to each
+/// window pattern that rules tag with it; Hyprland tags windows as they
+/// appear, which these patterns describe.
+fn resolve_rules(parsed: Vec<ParsedRule>, notes: &mut Vec<String>) -> Vec<WindowRule> {
+    let mut taggers: HashMap<String, Vec<Vec<(&'static str, String)>>> = HashMap::new();
+    for p in &parsed {
+        if let (Some(tag), None) = (&p.adds_tag, &p.tag) {
+            taggers.entry(tag.clone()).or_default().push(p.conds.clone());
+        }
+    }
+    let mut out = Vec::new();
+    for p in parsed.into_iter().filter(|p| has_effect(&p.effect)) {
+        let sets: Vec<Vec<(&'static str, String)>> = match &p.tag {
+            None => vec![p.conds.clone()],
+            Some(tag) => {
+                let Some(found) = taggers.get(tag) else {
+                    notes.push(format!("skipped window rule on tag `{tag}`, which no rule gives"));
+                    continue;
+                };
+                found.iter().filter_map(|t| merge_conds(t, &p.conds)).collect()
+            }
+        };
+        for conds in sets {
+            let mut rule = p.effect.clone();
+            for (key, pattern) in conds {
+                match key {
+                    "class" => rule.process = Some(pattern),
+                    _ => rule.title_contains = Some(pattern),
+                }
+            }
+            out.push(rule);
+        }
+    }
+    out
+}
+
+/// Both condition lists at once; `None` when they name the same field with
+/// different patterns, which one rule can't express.
+fn merge_conds(a: &[(&'static str, String)], b: &[(&'static str, String)]) -> Option<Vec<(&'static str, String)>> {
+    let mut out = a.to_vec();
+    for (key, pattern) in b {
+        match out.iter().find(|(k, _)| k == key) {
+            Some((_, existing)) if existing != pattern => return None,
+            Some(_) => {}
+            None => out.push((key, pattern.clone())),
+        }
+    }
+    Some(out)
+}
+
+/// A rule pattern as the matcher reads it: regex syntax is kept (rules are
+/// matched case-insensitively anyway); a lone `^(name)$` becomes plain `name`.
+fn clean_regex_atom(pat: &str) -> String {
+    let s = pat.trim();
+    let s = s.strip_prefix("(?i)").unwrap_or(s);
+    let inner = s.strip_prefix("^(").and_then(|r| r.strip_suffix(")$"));
+    match inner {
+        Some(name) if !name.contains(['|', '(', ')', '[', ']', '\\', '*', '+', '?', '^', '$']) => name.trim().to_owned(),
+        _ => s.to_owned(),
+    }
+}
+
+fn parse_relative_workspace(arg: &str) -> Option<i8> {
+    let trimmed = arg.trim().to_ascii_lowercase();
+    let num_str = trimmed
+        .strip_prefix("e")
+        .or_else(|| trimmed.strip_prefix("m"))
+        .unwrap_or(&trimmed);
+    if !(num_str.starts_with('+') || num_str.starts_with('-')) {
+        return None;
+    }
+    let delta = num_str.parse::<i8>().ok()?;
+    (delta != 0 && delta.abs() <= 4).then_some(delta)
+}
+
+fn parse_special_workspace_arg(arg: &str) -> Option<String> {
+    let trimmed = arg.trim();
+    let rest = trimmed
+        .strip_prefix("special:")
+        .or_else(|| trimmed.strip_prefix("SPECIAL:"))?;
+    let name = rest.trim().to_ascii_lowercase();
+    Some(if name.is_empty() {
+        "special".to_owned()
+    } else {
+        name
+    })
+}
+
+/// Parses key settings from upstream `caelestia-dots/caelestia` Lua configs
+/// (`hypr/variables.lua` and optional `hypr/scheme/current.lua` or `default.lua`).
+pub fn parse_caelestia_lua_vars_str(lua: &str) -> DotfileImport {
+    let mut out = DotfileImport::default();
+    for raw in lua.lines() {
+        let line = raw.split("--").next().unwrap_or("").trim();
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let key = lhs.trim();
+        let val = rhs.trim().trim_end_matches(',').trim().trim_matches('"');
+        match key {
+            "windowGapsIn" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    out.gaps_in = Some((v * 2).clamp(0, 64));
+                }
+            }
+            "windowGapsOut" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    out.gaps_out = Some(v.clamp(0, 96));
+                }
+            }
+            "windowBorderSize" => {
+                if let Ok(v) = val.parse::<u32>() {
+                    out.border_width = Some(v.clamp(0, 8));
+                }
+            }
+            "windowRounding" => {
+                if let Ok(v) = val.parse::<u32>() {
+                    out.border_radius = Some(v.clamp(0, 24));
+                }
+            }
+            "terminal" if !val.is_empty() => out.terminal = Some(val.to_owned()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Parses a `caelestia-dots/caelestia` Lua Hyprland directory (`hyprland.lua` + `variables.lua` + `scheme/default.lua`).
+/// With the `lua` feature, `hyprland.lua` itself is also run (see
+/// [`crate::hypr_lua`]) and what it sets wins over the values read here.
+pub fn parse_hyprland_lua_dir(dir: &Path, opts: ImportOptions) -> Result<DotfileImport, String> {
+    // Caelestia keeps its settings in `variables.lua`; other Lua configs
+    // have none, and are read from `hyprland.lua` alone.
+    let mut out = match std::fs::read_to_string(dir.join("variables.lua")) {
+        Ok(text) => parse_caelestia_lua_vars_str(&text),
+        Err(_) => DotfileImport::default(),
+    };
+    for scheme_rel in ["scheme/current.lua", "scheme/default.lua"] {
+        let sp = dir.join(scheme_rel);
+        if let Ok(lua_scheme) = std::fs::read_to_string(&sp) {
+            if let Some(parsed) = parse_caelestia_lua_scheme_str(&lua_scheme) {
+                out.scheme = Some(parsed);
+                break;
+            }
+        }
+    }
+    #[cfg(feature = "lua")]
+    {
+        let entry = dir.join("hyprland.lua");
+        if entry.is_file() {
+            let (conf, notes) = crate::hypr_lua::lua_config_to_conf(&entry)?;
+            let mut run = parse_hyprland_str(&conf, opts);
+            run.notes.extend(notes);
+            out = merge_imports(out, run);
+        }
+    }
+    #[cfg(not(feature = "lua"))]
+    let _ = opts;
+    Ok(out)
+}
+
+fn parse_caelestia_lua_scheme_str(lua: &str) -> Option<ImportedScheme> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    for raw in lua.lines() {
+        let line = raw.split("--").next().unwrap_or("").trim();
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let key = lhs.trim();
+        let val = rhs.trim().trim_end_matches(',').trim().trim_matches('"');
+        if val.len() == 6 && val.chars().all(|c| c.is_ascii_hexdigit()) {
+            map.insert(key.to_owned(), val.to_owned());
+        }
+    }
+    if map.is_empty() {
+        return None;
+    }
+    let hex = |k: &str, alpha: u8, fallback: [u8; 4]| -> [u8; 4] {
+        map.get(k)
+            .and_then(|s| parse_hex_rgb_bgra(s, alpha))
+            .unwrap_or(fallback)
+    };
+    let accent = hex("primary", 255, [255, 193, 194, 255]);
+    Some(ImportedScheme {
+        light: false,
+        bar_tint: hex("surface", 242, [23, 19, 19, 242]),
+        surface: hex("surfaceContainer", 244, [35, 31, 32, 244]),
+        raised: hex("surfaceContainerHigh", 248, [46, 41, 42, 248]),
+        border: hex("outline", 68, [154, 143, 145, 68]),
+        hover_border: hex("primary", 140, [accent[0], accent[1], accent[2], 140]),
+        primary: hex("onSurface", 255, [231, 225, 229, 255]),
+        secondary: hex("onSurfaceVariant", 255, [209, 197, 200, 255]),
+        accent,
+        accent_secondary: hex("tertiary", 255, hex("secondary", 255, accent)),
+        selection: hex("primaryContainer", 244, [172, 113, 113, 244]),
+        on_accent: hex("onPrimary", 255, [96, 42, 42, 255]),
+    })
+}
+
+/// Maps common Linux app commands found in shared Hyprland/Caelestia dotfiles to
+/// Windows-native equivalents when the exact command isn't present.
+pub fn resolve_cross_env_command(raw_cmd: &str) -> (String, Vec<String>) {
+    let cleaned = strip_exec_wrappers(raw_cmd);
+    let mut tokens = cleaned.split_whitespace();
+    let exe = tokens.next().unwrap_or("wt.exe");
+    let args: Vec<String> = tokens.map(str::to_owned).collect();
+    let base = Path::new(exe)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| exe.to_ascii_lowercase());
+
+    let mapped = match base.as_str() {
+        "kitty" | "foot" | "ghostty" | "konsole" | "gnome-terminal" | "xfce4-terminal" => {
+            "wt.exe".to_owned()
+        }
+        "thunar" | "dolphin" | "nautilus" | "nemo" | "pcmanfm" => "explorer.exe".to_owned(),
+        "codium" => "code".to_owned(),
+        "pavucontrol" => "sndvol.exe".to_owned(),
+        _ => exe.to_owned(),
+    };
+    (mapped, args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hyprland_conf_vars_blocks_colors_binds_and_rules() {
+        let conf = r#"
+# Shared Hyprland config
+$mainMod = SUPER
+$terminal = kitty
+
+general {
+    gaps_in = 4
+    gaps_out = 12
+    border_size = 3
+    layout = master
+    col.active_border = rgba(b4c5ffee) rgba(e2bbdbee) 45deg
+}
+
+decoration {
+    rounding = 12
+    blur {
+        enabled = true
+        size = 6
+    }
+}
+
+animations {
+    enabled = false
+}
+
+dwindle {
+    default_split_ratio = 1.1
+    no_gaps_when_only = 1
+}
+
+windowrulev2 = float, class:^(pavucontrol)$
+windowrulev2 = workspace 3, class:^(code)$, title:^(.*Visual Studio.*)$
+
+bind = $mainMod, Return, exec, $terminal
+bind = $mainMod, H, movefocus, l
+bind = $mainMod SHIFT, 2, movetoworkspace, 2
+bind = $mainMod, Space, exec, caelestia shell drawers toggle launcher
+"#;
+
+        let parsed = parse_hyprland_str(conf, ImportOptions::default());
+        assert_eq!(parsed.gaps_in, Some(8));
+        assert_eq!(parsed.gaps_out, Some(12));
+        assert_eq!(parsed.border_width, Some(3));
+        assert_eq!(parsed.border_radius, Some(12));
+        assert_eq!(parsed.default_layout, Some(LayoutMode::Master));
+        assert_eq!(parsed.minimal_animations, Some(true));
+        assert_eq!(parsed.no_gaps_when_only, Some(true));
+        assert_eq!(parsed.modifier.as_deref(), Some("Win"));
+        assert_eq!(parsed.terminal.as_deref(), Some("kitty"));
+        assert_eq!(
+            parsed.active_border_colors,
+            Some(([0xff, 0xc5, 0xb4, 0xee], [0xdb, 0xbb, 0xe2, 0xee]))
+        );
+        assert_eq!(parsed.rules.len(), 2);
+        assert_eq!(parsed.rules[0].process.as_deref(), Some("pavucontrol"));
+        assert_eq!(parsed.rules[0].action, Some(RuleAction::Float));
+        assert_eq!(parsed.rules[1].workspace, Some(3));
+        assert_eq!(parsed.keybinds.len(), 4);
+        assert_eq!(parsed.keybinds[0].action, BindAction::Exec("kitty".into()));
+        assert_eq!(
+            parsed.keybinds[1].action,
+            BindAction::Focus(Direction::Left)
+        );
+        assert_eq!(parsed.keybinds[2].modifiers, "Win+Shift");
+        assert_eq!(parsed.keybinds[2].action, BindAction::MoveToWorkspace(2));
+        assert_eq!(parsed.keybinds[3].action, BindAction::ToggleLauncher);
+    }
+
+    #[test]
+    fn parses_caelestia_shell_and_scheme_json() {
+        let shell = r#"{
+            "appearance": {
+                "transparency": { "enabled": true, "base": 0.85 },
+                "anim": { "durations": { "scale": 0.3 } }
+            },
+            "border": { "thickness": 10, "rounding": 16 },
+            "bar": {
+                "workspaces": { "shown": 7 },
+                "status": { "showAudio": true, "showBattery": false, "showNetwork": true }
+            },
+            "general": { "apps": { "terminal": ["foot"] } }
+        }"#;
+
+        let parsed = parse_caelestia_shell_str(shell).expect("parse shell.json");
+        assert_eq!(parsed.frame_thickness, Some(10));
+        assert_eq!(parsed.frame_rounding, Some(16));
+        assert_eq!(parsed.workspace_count, Some(7));
+        assert_eq!(parsed.minimal_animations, Some(true));
+        assert_eq!(parsed.terminal.as_deref(), Some("foot"));
+        assert_eq!(parsed.bar_status_icons, Some(vec!["audio".to_owned(), "network".to_owned()]));
+        let scheme_json = r#"{
+            "mode": "dark",
+            "colours": {
+                "primary": "b4c5ff",
+                "tertiary": "e2bbdb",
+                "surface": "121318",
+                "onSurface": "e3e2e9"
+            }
+        }"#;
+        let scheme = parse_caelestia_scheme_str(scheme_json).expect("parse scheme.json");
+        assert!(!scheme.light);
+        assert_eq!(scheme.accent, [0xff, 0xc5, 0xb4, 255]);
+        assert_eq!(scheme.accent_secondary, [0xdb, 0xbb, 0xe2, 255]);
+    }
+
+    #[test]
+    fn export_hyprland_conf_roundtrips_cleanly() {
+        let exported = export_hyprland_conf(&HyprExport {
+            gaps_in: 8,
+            gaps_out: 12,
+            border_width: 2,
+            border_radius: 10,
+            layout: LayoutMode::Dwindle,
+            split_ratio: 0.5,
+            no_gaps_when_only: true,
+            minimal_animations: true,
+            terminal: "wt.exe",
+            active_colors: Some(([0xff, 0xc5, 0xb4, 0xff], [0xdb, 0xbb, 0xe2, 0xff])),
+            rules: &[],
+        });
+        let reimported = parse_hyprland_str(&exported, ImportOptions::default());
+        assert_eq!(reimported.gaps_in, Some(8));
+        assert_eq!(reimported.gaps_out, Some(12));
+        assert_eq!(reimported.border_width, Some(2));
+        assert_eq!(reimported.border_radius, Some(10));
+        assert_eq!(reimported.no_gaps_when_only, Some(true));
+        assert_eq!(reimported.minimal_animations, Some(true));
+        assert_eq!(reimported.terminal.as_deref(), Some("wt.exe"));
+    }
+
+    #[test]
+    fn parses_official_caelestia_keybinds_without_modifier_collapse_or_linux_junk() {
+        let conf = r#"
+$terminal = foot
+$wsaction = ~/.config/hypr/scripts/wsaction.fish
+bind = Super, 1, exec, $wsaction workspace 1
+bind = Super+Alt, 1, exec, $wsaction movetoworkspace 1
+bind = Super+Alt, Space, togglefloating,
+bind = Super, F, fullscreen, 0
+bind = Super+Alt, F, fullscreen, 1
+bind = Super, left, movefocus, l
+bind = Super+Shift, left, movewindow, l
+binde = Super, Minus, resizeactive, -10% 0
+bind = Super, T, exec, app2unit -- $terminal
+bind = Super, L, exec, caelestia shell -d
+bind = Ctrl+Shift, Escape, exec, caelestia toggle sysmon
+bind = Super, mouse_up, workspace, +1
+windowrule = float true, match:title Save As
+windowrule = float true, match:class steam, match:title Friends List
+"#;
+        let parsed = parse_hyprland_str(conf, ImportOptions::default());
+
+        assert!(parsed.keybinds.iter().any(|k| {
+            k.modifiers == "Win" && k.key == "1" && k.action == BindAction::Workspace(1)
+        }));
+        assert!(parsed.keybinds.iter().any(|k| {
+            k.modifiers == "Win+Alt"
+                && k.key == "1"
+                && k.action == BindAction::MoveToWorkspace(1)
+        }));
+        assert!(parsed.keybinds.iter().any(|k| {
+            k.modifiers == "Win+Alt"
+                && k.key == "Space"
+                && k.action == BindAction::ToggleFloat
+        }));
+        assert!(parsed.keybinds.iter().any(|k| {
+            k.modifiers == "Win+Shift"
+                && k.key == "left"
+                && k.action == BindAction::Swap(Direction::Left)
+        }));
+        assert!(parsed.keybinds.iter().any(|k| {
+            k.modifiers == "Win" && k.key == "Minus" && k.action == BindAction::Resize(-10)
+        }));
+        assert!(parsed.keybinds.iter().any(|k| {
+            k.modifiers == "Win" && k.key == "T" && k.action == BindAction::Exec("foot".into())
+        }));
+        // Linux-only / reserved chords must NEVER hijack keys:
+        assert!(!parsed.keybinds.iter().any(|k| k.key == "L"));
+        assert!(!parsed.keybinds.iter().any(|k| k.key == "Escape"));
+        assert!(!parsed.keybinds.iter().any(|k| k.key == "mouse_up"));
+        assert_eq!(parsed.rules.len(), 2);
+        assert_eq!(parsed.rules[0].title_contains.as_deref(), Some("^(?:Save As)$"));
+        assert_eq!(parsed.rules[1].process.as_deref(), Some("steam"));
+    }
+
+    fn window(process: &str, title: &str) -> crate::rules::WindowDescriptor {
+        crate::rules::WindowDescriptor { process_name: process.into(), title: title.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn community_rule_forms_import_and_unknown_conditions_never_widen_a_rule() {
+        let conf = r#"
+windowrule = match:class ^(mpv)$, float on, center on, size (monitor_w*0.7) (monitor_h*0.6)
+windowrule = match:class ^([Ss]team)$ match:title negative:^([Ss]team)$, float on
+windowrule = match:fullscreen true, float on
+windowrule = match:fullscreen false, opacity 0.9
+windowrule = match:class ^(kitty|foot)$, tag +terminal
+windowrule = match:tag terminal, workspace 3
+windowrule = match:tag nobody, float on
+windowrule {
+    name = pip
+    match:title = ^(Picture-in-Picture)$
+    float = on
+    pin = on
+}
+windowrule = float, title:Save As
+"#;
+        let parsed = parse_hyprland_str(conf, ImportOptions::default());
+        let float = |d: &crate::rules::WindowDescriptor| {
+            parsed.rules.iter().any(|r| r.action == Some(RuleAction::Float) && r.matches(d))
+        };
+        let mpv = parsed.rules.iter().find(|r| r.matches(&window("mpv.exe", "video"))).expect("mpv rule");
+        assert_eq!(mpv.size, Some((RuleLen::Percent(70), RuleLen::Percent(60))));
+        assert!(mpv.center);
+        // Rules on a condition Termielle can't check apply to nothing.
+        assert!(!float(&window("steam.exe", "Friends")));
+        assert!(!float(&window("notepad.exe", "Untitled")));
+        assert_eq!(parsed.notes.iter().filter(|n| n.starts_with("skipped window rule")).count(), 3, "{:?}", parsed.notes);
+        // A tag rule applies to the windows the tag names, and only those.
+        let ws3 = |d| parsed.rules.iter().any(|r| r.workspace == Some(3) && r.matches(&d));
+        assert!(ws3(window("kitty.exe", "")));
+        assert!(!ws3(window("notepad.exe", "")));
+        // Block rules work, and titles must match whole, as in Hyprland.
+        assert!(parsed.rules.iter().any(|r| r.pin && r.matches(&window("firefox.exe", "Picture-in-Picture"))));
+        assert!(float(&window("notepad.exe", "Save As")));
+        assert!(!float(&window("notepad.exe", "Save As notes.txt - Notepad")));
+    }
+
+    #[test]
+    fn reads_the_visualiser_settings() {
+        let p = parse_caelestia_shell_str(r#"{"background":{"visualiser":{"enabled":true,"autoHide":false,"centerGap":0.3}},"services":{"visualiserBars":40}}"#).unwrap();
+        assert_eq!(p.visualiser, Some(Visualiser { enabled: true, auto_hide: false, bars: 40, center_gap: 0.3 }));
+        assert_eq!(parse_caelestia_shell_str("{}").unwrap().visualiser, None);
+    }
+
+    #[test]
+    fn reads_the_osd_microphone_switch() {
+        let on = parse_caelestia_shell_str(r#"{"osd":{"enableMicrophone":true}}"#).unwrap();
+        assert_eq!(on.osd_microphone, Some(true));
+        assert_eq!(parse_caelestia_shell_str("{}").unwrap().osd_microphone, None);
+    }
+
+    #[test]
+    fn linux_desktop_daemons_from_community_configs_are_not_started() {
+        let conf = "exec-once = waybar\nexec-once = swww-daemon --format xrgb\nexec-once = dbus-update-activation-environment --all\nexec-once = hyde-shell app -- waybar.py\nexec-once = /usr/lib/polkit-kde-authentication-agent-1\nexec-once = code\n";
+        let parsed = parse_hyprland_str(conf, ImportOptions::default());
+        assert_eq!(parsed.exec_once, vec!["code".to_owned()]);
+    }
+
+    #[test]
+    fn sources_follow_home_and_wildcards_and_lua_configs_need_no_variables_file() {
+        let home = std::env::temp_dir().join(format!("termielle-home-{}", std::process::id()));
+        let hypr = home.join(".config/hypr");
+        std::fs::create_dir_all(hypr.join("conf.d")).unwrap();
+        std::fs::write(hypr.join("hyprland.conf"), "source = $HOME/.config/hypr/binds.conf\nsource = ./conf.d/*.conf\n").unwrap();
+        std::fs::write(hypr.join("binds.conf"), "bind = SUPER, T, exec, foot\n").unwrap();
+        std::fs::write(hypr.join("conf.d/a.conf"), "general {\n    gaps_in = 3\n}\n").unwrap();
+        std::fs::write(hypr.join("conf.d/b.conf"), "general {\n    border_size = 2\n}\n").unwrap();
+        let parsed = parse_hyprland_file(&hypr.join("hyprland.conf"), ImportOptions::default()).unwrap();
+        assert!(parsed.notes.is_empty(), "{:?}", parsed.notes);
+        assert_eq!(parsed.keybinds.len(), 1);
+        assert_eq!((parsed.gaps_in, parsed.border_width), (Some(6), Some(2)));
+        std::fs::remove_file(hypr.join("hyprland.conf")).unwrap();
+        assert!(parse_hyprland_lua_dir(&hypr, ImportOptions::default()).is_ok());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn parses_special_workspaces_exec_once_and_caelestia_lua_vars() {
+        let conf = r#"
+exec-once = app2unit -- foot
+exec-once = caelestia shell -d
+bind = Super, M, exec, caelestia toggle music
+bind = Super+Alt, S, movetoworkspace, special:special
+bind = Ctrl+Super, right, workspace, +1
+bind = Super, D, workspace, special:communication
+bind = Super+Alt, Down, movetoworkspace, e+0
+windowrule = workspace special:music, match:class Spotify
+"#;
+        let parsed = parse_hyprland_str(conf, ImportOptions::default());
+        assert_eq!(parsed.exec_once, vec!["foot".to_owned()]);
+        assert!(parsed.keybinds.iter().any(|k| {
+            k.modifiers == "Win"
+                && k.key == "M"
+                && k.action == BindAction::ToggleSpecialWorkspace("music".into())
+        }));
+        assert!(parsed.keybinds.iter().any(|k| {
+            k.modifiers == "Win+Alt"
+                && k.key == "S"
+                && k.action == BindAction::MoveToSpecialWorkspace("special".into())
+        }));
+        assert!(parsed.keybinds.iter().any(|k| {
+            k.modifiers == "Ctrl+Win"
+                && k.key == "right"
+                && k.action == BindAction::WorkspaceRelative(1)
+        }));
+        // Caelestia's Lua toggles reach the importer as `workspace, special:x`.
+        assert!(parsed.keybinds.iter().any(|k| {
+            k.key == "D" && k.action == BindAction::ToggleSpecialWorkspace("communication".into())
+        }));
+        assert!(parsed.keybinds.iter().any(|k| {
+            k.key == "Down" && k.action == BindAction::MoveToWorkspaceRelative(0)
+        }));
+        assert_eq!(parsed.rules[0].special_workspace.as_deref(), Some("music"));
+
+        let lua_vars = r#"
+return {
+    terminal = "foot",
+    windowGapsIn = 5,
+    windowGapsOut = 10,
+    windowRounding = 15,
+    windowBorderSize = 1,
+    blurSize = 8,
+}
+"#;
+        let lua_parsed = parse_caelestia_lua_vars_str(lua_vars);
+        assert_eq!(lua_parsed.terminal.as_deref(), Some("foot"));
+        assert_eq!(lua_parsed.gaps_in, Some(10));
+        assert_eq!(lua_parsed.gaps_out, Some(10));
+        assert_eq!(lua_parsed.border_radius, Some(15));
+        assert_eq!(lua_parsed.border_width, Some(1));
+    }
+
+    #[test]
+    fn reads_caelestias_status_icon_list_and_exports_it_back() {
+        let json = r#"{"bar":{"statusIcons":[{"id":"lockStatus","enabled":true},{"id":"audio","enabled":false},{"id":"network","enabled":true},{"id":"battery"}]}}"#;
+        let parsed = parse_caelestia_shell_str(json).unwrap();
+        let icons = parsed.bar_status_icons.unwrap();
+        assert_eq!(icons, ["lockStatus", "network", "battery"]);
+        let exported = export_caelestia_shell_json(12, 20, &icons, 5, false, "wt");
+        let back = parse_caelestia_shell_str(&exported).unwrap();
+        assert_eq!(back.bar_status_icons.as_deref(), Some(&icons[..]));
+        assert_eq!((back.frame_thickness, back.frame_rounding), (Some(12), Some(20)));
+    }
+
+    #[test]
+    fn bind_flags_repeat_describe_and_combine() {
+        let conf = r#"
+binde = SUPER, minus, splitratio, -0.1
+bindel = SUPER, equal, splitratio, 0.1
+bindd = SUPER, T, Open a terminal, exec, foot
+bindm = SUPER, mouse:272, movewindow
+bindx = SUPER, X, exec, foot
+"#;
+        let parsed = parse_hyprland_str(conf, ImportOptions::default());
+        let find = |key: &str| parsed.keybinds.iter().find(|k| k.key == key);
+        assert!(find("minus").unwrap().repeat);
+        assert!(find("equal").unwrap().repeat, "flags combine");
+        let t = find("T").unwrap();
+        assert_eq!((t.action.clone(), t.repeat), (BindAction::Exec("foot".into()), false));
+        assert!(find("mouse:272").is_none() && find("X").is_none());
+    }
+
+    #[test]
+    fn moves_follow_unless_silent_and_window_binds_import() {
+        let conf = r#"
+bind = SUPER, 1, movetoworkspace, 1
+bind = SUPER, 2, movetoworkspacesilent, 2
+bind = SUPER, 3, movetoworkspace, +1
+bind = SUPER, 4, movetoworkspacesilent, -1
+bind = SUPER, C, centerwindow, 1
+bind = SUPER, P, pin
+bind = SUPER+ALT, L, global, caelestia:lock
+"#;
+        let parsed = parse_hyprland_str(conf, ImportOptions::default());
+        let action = |key: &str| parsed.keybinds.iter().find(|k| k.key == key).map(|k| k.action.clone());
+        assert_eq!(action("1"), Some(BindAction::MoveToWorkspace(1)));
+        assert_eq!(action("2"), Some(BindAction::MoveToWorkspaceSilent(2)));
+        assert_eq!(action("3"), Some(BindAction::MoveToWorkspaceRelative(1)));
+        assert_eq!(action("4"), Some(BindAction::MoveToWorkspaceRelativeSilent(-1)));
+        assert_eq!(action("C"), Some(BindAction::CenterWindow));
+        assert_eq!(action("P"), Some(BindAction::Pin));
+        assert_eq!(action("L"), Some(BindAction::Lock));
+        assert_eq!(parse_dispatcher("movewindow", "mon:l"), Some(BindAction::MoveWindowToMonitor(Direction::Left)));
+        assert_eq!(parse_dispatcher("movewindow", "l"), Some(BindAction::Swap(Direction::Left)));
+        assert_eq!(parse_dispatcher("focuswindow", "address:0x1a2b"), Some(BindAction::FocusWindow(WindowId(0x1a2b))));
+        assert_eq!(parse_dispatcher("focuswindow", "class:firefox"), None);
+        assert_eq!(
+            parse_dispatcher("movecurrentworkspacetomonitor", "r"),
+            Some(BindAction::MoveWorkspaceToMonitor(Direction::Right))
+        );
+        for locker in ["hyprlock", "hyprlock --immediate", "loginctl lock-session"] {
+            assert_eq!(parse_exec_bind_action(locker), Some(BindAction::Lock), "{locker}");
+        }
+    }
+
+    #[test]
+    fn reads_the_launcher_size_from_shell_and_tokens_json() {
+        let shell = parse_caelestia_shell_str(r#"{"launcher":{"maxShown":9}}"#).unwrap();
+        assert_eq!(shell.launcher_max_shown, Some(9));
+        let tokens = parse_caelestia_tokens_str(r#"{"sizes":{"launcher":{"itemWidth":720}}}"#).unwrap();
+        assert_eq!(tokens.launcher_item_size, Some((720, 57)), "a missing height keeps the default");
+        assert_eq!(parse_caelestia_tokens_str("{}").unwrap().launcher_item_size, None);
+        let huge = LauncherSize { item_width: 9000, item_height: 1, max_shown: 0 }.clamped();
+        assert_eq!(huge, LauncherSize { item_width: 1600, item_height: 28, max_shown: 1 });
+    }
+
+    #[test]
+    fn reads_launcher_actions_hiding_dangerous_ones() {
+        let json = r#"{"launcher":{"actions":[
+            {"name":"Lock","command":["loginctl","lock-session"]},
+            {"name":"Shutdown","command":["poweroff"],"dangerous":true},
+            {"name":"Off","command":["x"],"enabled":false},
+            {"name":"Empty","command":[]}]}}"#;
+        let parsed = parse_caelestia_shell_str(json).unwrap();
+        let names: Vec<_> = parsed.launcher_actions.unwrap().into_iter().map(|a| a.name).collect();
+        assert_eq!(names, ["Lock"]);
+        let allowed = json.replace(r#"{"launcher":{"#, r#"{"launcher":{"enableDangerousActions":true,"#);
+        let names: Vec<_> = parse_caelestia_shell_str(&allowed).unwrap().launcher_actions.unwrap().into_iter().map(|a| a.name).collect();
+        assert_eq!(names, ["Lock", "Shutdown"]);
+    }
+
+    #[test]
+    fn reads_workspace_window_icons() {
+        let parsed = parse_caelestia_shell_str(r#"{"bar":{"workspaces":{"maxWindowIcons":3}}}"#).unwrap();
+        assert_eq!(parsed.workspace_windows, Some(WorkspaceWindows { show: true, max: 3 }));
+    }
+
+    #[test]
+    fn reads_status_toast_switches() {
+        let parsed =
+            parse_caelestia_shell_str(r#"{"utilities":{"toasts":{"numLockChanged":false,"audioOutputChanged":false}}}"#).unwrap();
+        assert_eq!(
+            parsed.status_toasts,
+            Some(StatusToasts { num_lock: false, audio_output: false, ..StatusToasts::default() })
+        );
+    }
+
+    #[test]
+    fn reads_bar_scroll_actions() {
+        let parsed = parse_caelestia_shell_str(r#"{"bar":{"scrollActions":{"brightness":false}}}"#).unwrap();
+        assert_eq!(parsed.bar_scroll, Some(BarScroll { workspaces: true, volume: true, brightness: false }));
+    }
+
+    #[test]
+    fn reads_show_on_hover_with_caelestias_defaults() {
+        let parsed = parse_caelestia_shell_str(r#"{"sidebar":{"showOnHover":true},"osd":{"showOnHover":false}}"#).unwrap();
+        assert_eq!(parsed.hover_panels, Some(HoverPanels { dashboard: true, osd: false, sidebar: true }));
+        assert_eq!(parse_caelestia_shell_str("{}").unwrap().hover_panels, None);
+    }
+
+    #[test]
+    fn reads_caelestias_desktop_clock_settings() {
+        let on = parse_caelestia_shell_str(
+            r#"{"background":{"desktopClock":{"enabled":true,"position":"top-left","scale":9}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            on.desktop_clock,
+            Some(DesktopClock { enabled: true, position: "top-left".to_owned(), scale: 4.0 })
+        );
+        let unset = parse_caelestia_shell_str("{}").unwrap();
+        assert_eq!(unset.desktop_clock, None, "no key leaves the setting alone");
+    }
+
+
+    #[test]
+    fn caelestia_brightness_and_screenshot_globals_map_to_windows_actions() {
+        let imp = parse_hyprland_str(
+            "bind = SUPER, F2, global, caelestia:brightnessUp\n\
+             bind = SUPER, F1, global, caelestia:brightnessDown\n\
+             bind = SUPER SHIFT, S, global, caelestia:screenshot\n\
+             bind = SUPER ALT, R, exec, caelestia record -r\n",
+            ImportOptions::default(),
+        );
+        let actions: Vec<&BindAction> = imp.keybinds.iter().map(|k| &k.action).collect();
+        assert_eq!(
+            actions,
+            [
+                &BindAction::Brightness(10),
+                &BindAction::Brightness(-10),
+                &BindAction::Exec("explorer.exe ms-screenclip:".to_owned()),
+                &BindAction::Exec(SNIP_RECORD.to_owned()),
+            ]
+        );
+    }
+
+}
+

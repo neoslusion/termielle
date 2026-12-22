@@ -1,0 +1,59 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termielle-emit.exe --source codex --event session_started --input stdin",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termielle-emit.exe --source codex --event prompt_submitted --input stdin",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termielle-emit.exe --source codex --event needs_input --input stdin",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termielle-emit.exe --source codex --event turn_completed --input stdin",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termielle-emit.exe --source codex --event session_ended --input stdin",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,544 @@
+//! Bar pop-outs (`TermielleCaelestiaPopout`), after Caelestia's bar popouts:
+//! hovering a status item in the bar shows a small card beside it with sound,
+//! network or battery details and a few actions. One window serves all kinds.
+//!
+//! Network and Bluetooth state are read on a short-lived thread only when the
+//! network card opens, so nothing polls them in the background.
+
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
+
+use crate::animation::notch::{draw_progress_bar, draw_rounded_rect};
+use crate::bar::connectivity::{self, BluetoothState, ConnectivitySnapshot};
+use crate::bar::shell::{self, ShellAction};
+use crate::bar::volume::{self, VolumeSnapshot};
+use crate::theme::wallpaper::CaelestiaScheme;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DefWindowProcW, IDC_HAND, LoadCursorW,
+    MA_NOACTIVATE, PostThreadMessageW, SetCursor,
+    WM_APP, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
+};
+use windows::core::{PCWSTR, w};
+
+use super::drawer::Drawer;
+use super::ui;
+use super::services::SystemStats;
+use super::wifi::WifiNetwork;
+
+const POPOUT_CLASS: PCWSTR = w!("TermielleCaelestiaPopout");
+const WM_MOUSELEAVE: u32 = 0x02A3;
+pub(crate) const MSG_POPOUT_INPUT: u32 = WM_APP + 54;
+/// Posted by the network reader thread when its result is ready.
+pub(crate) const MSG_POPOUT_DATA: u32 = WM_APP + 55;
+
+const W_DP: u32 = 240;
+const PAD: i32 = 16;
+const ROW_H: i32 = 20;
+const BUTTON_H: u32 = 30;
+const SLIDE_DP: f32 = 12.0;
+
+/// Which card the pop-out shows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PopoutKind {
+    Sound,
+    Network,
+    Battery,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PopoutEvent {
+    Hover(i32, i32),
+    Leave,
+    Click(i32, i32),
+}
+
+thread_local! {
+    static PO_TID: RefCell<u32> = const { RefCell::new(0) };
+    static PO_EVENTS: RefCell<Vec<PopoutEvent>> = const { RefCell::new(Vec::new()) };
+    static PO_TRACKING: RefCell<bool> = const { RefCell::new(false) };
+}
+
+pub(crate) fn set_popout_thread_id(tid: u32) {
+    PO_TID.with(|c| *c.borrow_mut() = tid);
+}
+
+pub(crate) fn drain_popout_events() -> Vec<PopoutEvent> {
+    PO_EVENTS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+}
+
+fn push_event(ev: PopoutEvent) {
+    PO_EVENTS.with(|c| c.borrow_mut().push(ev));
+    PO_TID.with(|c| {
+        let tid = *c.borrow();
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, MSG_POPOUT_INPUT, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+}
+
+fn point(lparam: LPARAM) -> (i32, i32) {
+    let v = lparam.0 as usize;
+    (i32::from(v as u16 as i16), i32::from((v >> 16) as u16 as i16))
+}
+
+unsafe extern "system" fn popout_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
+                unsafe {
+                    SetCursor(Some(cursor));
+                }
+            }
+            LRESULT(1)
+        }
+        WM_MOUSEMOVE => {
+            PO_TRACKING.with(|cell| {
+                if !*cell.borrow() {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if unsafe { TrackMouseEvent(&raw mut tme) }.is_ok() {
+                        *cell.borrow_mut() = true;
+                    }
+                }
+            });
+            let (x, y) = point(lparam);
+            push_event(PopoutEvent::Hover(x, y));
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            PO_TRACKING.with(|cell| *cell.borrow_mut() = false);
+            push_event(PopoutEvent::Leave);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = point(lparam);
+            push_event(PopoutEvent::Click(x, y));
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Action {
+    Mute,
+    ToggleBluetooth,
+    Settings(PopoutKind),
+    /// Join the network at this index of the Wi-Fi list.
+    Wifi(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Hit {
+    action: Action,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+/// What the network card shows; read off the shell thread.
+#[derive(Clone, Debug)]
+struct NetworkInfo {
+    state: ConnectivitySnapshot,
+    name: Option<String>,
+    wifi: Vec<WifiNetwork>,
+}
+
+/// One card, ready to paint.
+struct Card {
+    title: &'static str,
+    rows: Vec<(&'static str, String)>,
+    /// A 0..=100 meter under the rows.
+    meter: Option<u8>,
+    /// Selectable list rows: label, detail on the right, highlighted, action.
+    list: Vec<(String, String, bool, Action)>,
+    buttons: Vec<(Action, &'static str)>,
+}
+
+/// Wi-Fi networks the network card lists.
+const WIFI_ROWS: usize = 5;
+const LIST_ROW_H: i32 = 24;
+
+pub(crate) struct Popout {
+    pub(super) win: Drawer,
+    kind: PopoutKind,
+    /// Bar item centre the card lines up with, in device pixels.
+    anchor_y: i32,
+    hits: Vec<Hit>,
+    hovered: Option<Action>,
+    pointer_inside: bool,
+    network: Arc<Mutex<Option<NetworkInfo>>>,
+}
+
+impl Popout {
+    pub(crate) fn new() -> windows::core::Result<Self> {
+        Ok(Self {
+            win: Drawer::new(POPOUT_CLASS, Some(popout_wndproc), (-SLIDE_DP, 0.0))?,
+            kind: PopoutKind::Sound,
+            anchor_y: 0,
+            hits: Vec::new(),
+            hovered: None,
+            pointer_inside: false,
+            network: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.win.anim.is_open_intent()
+    }
+
+    pub(crate) fn is_animating(&self) -> bool {
+        self.win.anim.is_animating()
+    }
+
+    /// The pointer is over the card, so it must stay open.
+    pub(crate) fn pointer_inside(&self) -> bool {
+        self.pointer_inside
+    }
+
+    /// Opens (or switches to) `kind`, lined up with bar item centre `anchor_y`
+    /// (device pixels). Returns `true` when anything changed.
+    pub(crate) fn show(&mut self, kind: PopoutKind, anchor_y: i32, thread_id: u32) -> bool {
+        if self.win.anim.is_open_intent() && self.kind == kind && self.anchor_y == anchor_y {
+            return false;
+        }
+        let switched = self.kind != kind || !self.win.anim.is_open_intent();
+        self.kind = kind;
+        self.anchor_y = anchor_y;
+        self.hovered = None;
+        if switched && kind == PopoutKind::Network {
+            self.read_network(thread_id, 0);
+        }
+        if !self.win.anim.is_open_intent() {
+            self.win.anim.open();
+        }
+        true
+    }
+
+    pub(crate) fn close(&mut self) {
+        if self.win.anim.is_open_intent() {
+            self.win.anim.close();
+        }
+        self.hovered = None;
+        self.pointer_inside = false;
+    }
+
+    pub(crate) fn hide(&mut self) {
+        self.win.hide();
+        self.hovered = None;
+        self.pointer_inside = false;
+    }
+
+    /// Reads network and Bluetooth state on its own thread, after
+    /// `delay_ms`, then posts [`MSG_POPOUT_DATA`] to the shell thread.
+    fn read_network(&self, thread_id: u32, delay_ms: u64) {
+        let slot = Arc::clone(&self.network);
+        let _ = std::thread::Builder::new()
+            .name("termielle-popout-net".into())
+            .spawn(move || {
+                if delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                let info = NetworkInfo {
+                    state: connectivity::query_connectivity(),
+                    name: connectivity::internet_profile_name(),
+                    wifi: super::wifi::list_networks(),
+                };
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(info);
+                }
+                unsafe {
+                    let _ = PostThreadMessageW(thread_id, MSG_POPOUT_DATA, WPARAM(0), LPARAM(0));
+                }
+            });
+    }
+
+    pub(crate) fn step_anim(&mut self) -> bool {
+        self.win.step()
+    }
+
+    /// Handles one input event; returns `true` when the card must redraw.
+    pub(crate) fn handle_event(&mut self, ev: PopoutEvent, thread_id: u32) -> bool {
+        let scale = self.win.scale.max(0.5);
+        let to_dp = |v: i32| (v as f32 / scale).round() as i32;
+        match ev {
+            PopoutEvent::Leave => {
+                self.pointer_inside = false;
+                self.hovered.take().is_some()
+            }
+            PopoutEvent::Hover(x, y) => {
+                self.pointer_inside = true;
+                let next = self.hit_at(to_dp(x), to_dp(y));
+                let changed = next != self.hovered;
+                self.hovered = next;
+                changed
+            }
+            PopoutEvent::Click(x, y) => {
+                match self.hit_at(to_dp(x), to_dp(y)) {
+                    Some(Action::Mute) => {
+                        // The volume change event redraws the card.
+                        let _ = volume::toggle_mute();
+                    }
+                    Some(Action::ToggleBluetooth) => {
+                        shell::activate(ShellAction::ToggleBluetooth);
+                        // The radio switches on another thread; read back after.
+                        self.read_network(thread_id, 1500);
+                    }
+                    Some(Action::Wifi(i)) => {
+                        let network = self
+                            .network
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().and_then(|n| n.wifi.get(i).cloned()));
+                        match network {
+                            Some(n) if n.connected => {}
+                            Some(n) if n.profile.is_some() => {
+                                std::thread::spawn(move || {
+                                    if let Err(err) = super::wifi::connect(&n) {
+                                        super::push_notification("Wi-Fi", format!("{}: {err}", n.ssid));
+                                    }
+                                });
+                                // Read back once Windows has had time to join.
+                                self.read_network(thread_id, 4000);
+                            }
+                            // A new network needs a password: Windows asks for it.
+                            Some(_) => {
+                                let _ = std::process::Command::new("explorer.exe")
+                                    .arg("ms-availablenetworks:")
+                                    .spawn();
+                                self.close();
+                            }
+                            None => {}
+                        }
+                    }
+                    Some(Action::Settings(kind)) => {
+                        shell::activate(match kind {
+                            PopoutKind::Sound => ShellAction::Sound,
+                            PopoutKind::Network => ShellAction::Network,
+                            PopoutKind::Battery => ShellAction::Power,
+                        });
+                        self.close();
+                    }
+                    None => {}
+                }
+                false
+            }
+        }
+    }
+
+    fn hit_at(&self, x: i32, y: i32) -> Option<Action> {
+        self.hits
+            .iter()
+            .find(|h| x >= h.x && y >= h.y && x < h.x + h.w && y < h.y + h.h)
+            .map(|h| h.action)
+    }
+
+    fn card(&self, volume: Option<VolumeSnapshot>, system: SystemStats) -> Card {
+        match self.kind {
+            PopoutKind::Sound => {
+                let (level, muted) = volume.map_or((0, true), |v| (v.level.min(100), v.muted));
+                Card {
+                    title: "Sound",
+                    rows: vec![
+                        ("Volume", format!("{level}%")),
+                        ("Output", if muted { "Muted" } else { "On" }.to_owned()),
+                    ],
+                    meter: Some(if muted { 0 } else { level }),
+                    list: Vec::new(),
+                    buttons: vec![
+                        (Action::Mute, if muted { "Unmute" } else { "Mute" }),
+                        (Action::Settings(PopoutKind::Sound), "Settings"),
+                    ],
+                }
+            }
+            PopoutKind::Network => {
+                let info = self.network.lock().ok().and_then(|g| g.clone());
+                let rows = match &info {
+                    None => vec![("Internet", "Checking\u{2026}".to_owned())],
+                    Some(n) => vec![
+                        ("Internet", n.state.network.label().to_owned()),
+                        ("Network", n.name.clone().unwrap_or_else(|| "\u{2014}".to_owned())),
+                        ("Bluetooth", n.state.bluetooth.label().to_owned()),
+                    ],
+                };
+                let bt_on = info
+                    .as_ref()
+                    .is_some_and(|n| n.state.bluetooth == BluetoothState::On);
+                let list = info
+                    .as_ref()
+                    .map(|n| {
+                        n.wifi
+                            .iter()
+                            .take(WIFI_ROWS)
+                            .enumerate()
+                            .map(|(i, w)| {
+                                let detail = if w.connected {
+                                    "Connected".to_owned()
+                                } else if w.profile.is_none() {
+                                    format!("{}% \u{00B7} new", w.signal)
+                                } else {
+                                    format!("{}%", w.signal)
+                                };
+                                (w.ssid.clone(), detail, w.connected, Action::Wifi(i))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Card {
+                    title: "Network",
+                    rows,
+                    meter: None,
+                    list,
+                    buttons: vec![
+                        (
+                            Action::ToggleBluetooth,
+                            if bt_on { "Bluetooth off" } else { "Bluetooth on" },
+                        ),
+                        (Action::Settings(PopoutKind::Network), "Settings"),
+                    ],
+                }
+            }
+            PopoutKind::Battery => {
+                let mut rows = Vec::new();
+                let mut meter = None;
+                if let Some(pct) = system.battery {
+                    rows.push(("Charge", format!("{pct}%")));
+                    let status = if system.charging { "Charging" } else { "On battery" };
+                    rows.push(("Status", status.to_owned()));
+                    if let Some(left) = battery_time_left().filter(|_| !system.charging) {
+                        rows.push(("Time left", left));
+                    }
+                    meter = Some(pct);
+                } else {
+                    rows.push(("Power", "Plugged in".to_owned()));
+                }
+                rows.push((
+                    "Memory",
+                    format!(
+                        "{}% \u{00B7} {:.1} / {:.1} GB",
+                        system.mem_pct, system.mem_used_gb, system.mem_total_gb
+                    ),
+                ));
+                Card {
+                    title: if system.battery.is_some() { "Battery" } else { "Power" },
+                    rows,
+                    meter,
+                    list: Vec::new(),
+                    buttons: vec![(Action::Settings(PopoutKind::Battery), "Power settings")],
+                }
+            }
+        }
+    }
+
+    pub(crate) fn render(
+        &mut self,
+        monitor: RECT,
+        scale: f32,
+        left_inset_dp: u32,
+        volume: Option<VolumeSnapshot>,
+        system: SystemStats,
+        scheme: CaelestiaScheme,
+    ) {
+        if !self.win.anim.is_active() {
+            return;
+        }
+        let card = self.card(volume, system);
+        let mut h = PAD + 22 + 6 + card.rows.len() as i32 * ROW_H;
+        if card.meter.is_some() {
+            h += 8 + 6;
+        }
+        if !card.list.is_empty() {
+            h += 8 + card.list.len() as i32 * LIST_ROW_H;
+        }
+        h += 12 + BUTTON_H as i32 + PAD;
+
+        self.win.begin(W_DP, h as u32, scale);
+        ui::panel(&mut self.win.frame, W_DP, h as u32, scheme);
+        self.hits.clear();
+
+        let inner_w = W_DP - 2 * PAD as u32;
+        let mut y = PAD;
+        ui::text(&mut self.win.frame, card.title, (PAD, y, inner_w, 22), ui::TITLE, true, scheme.primary);
+        y += 22 + 6;
+        for (label, value) in &card.rows {
+            ui::text(&mut self.win.frame, label, (PAD, y, 80, ROW_H as u32), ui::CAPTION, false, scheme.secondary);
+            ui::text(&mut self.win.frame, value, (PAD + 80, y, inner_w - 80, ROW_H as u32), ui::CAPTION, false, scheme.primary);
+            y += ROW_H;
+        }
+        if let Some(pct) = card.meter {
+            y += 8;
+            draw_progress_bar(&mut self.win.frame, PAD, y, inner_w, 6, pct, scheme.raised, scheme.accent);
+            y += 6;
+        }
+        if !card.list.is_empty() {
+            y += 8;
+            for (label, detail, active, action) in &card.list {
+                let hovered = self.hovered == Some(*action);
+                if hovered || *active {
+                    let fill = if hovered { scheme.raised } else { scheme.selection };
+                    draw_rounded_rect(&mut self.win.frame, PAD - 6, y, inner_w + 12, LIST_ROW_H as u32, 10, fill, fill);
+                }
+                let ink = if *active { scheme.accent } else { scheme.primary };
+                ui::text(&mut self.win.frame, label, (PAD, y, inner_w - 84, LIST_ROW_H as u32), ui::CAPTION, *active, ink);
+                ui::right(
+                    &mut self.win.frame,
+                    detail,
+                    (PAD + inner_w as i32 - 80, y, 80, LIST_ROW_H as u32),
+                    ui::CAPTION,
+                    false,
+                    scheme.secondary,
+                );
+                self.hits.push(Hit { action: *action, x: PAD - 6, y, w: inner_w as i32 + 12, h: LIST_ROW_H });
+                y += LIST_ROW_H;
+            }
+        }
+        y += 12;
+        let gap = 8;
+        let n = card.buttons.len() as i32;
+        let bw = (inner_w as i32 - gap * (n - 1)) / n;
+        for (i, (action, label)) in card.buttons.iter().enumerate() {
+            let x = PAD + i as i32 * (bw + gap);
+            let hovered = self.hovered == Some(*action);
+            ui::button(&mut self.win.frame, label, (x, y, bw as u32, BUTTON_H), false, hovered, scheme);
+            self.hits.push(Hit { action: *action, x, y, w: bw, h: BUTTON_H as i32 });
+        }
+
+        let h_px = self.win.frame.height as i32;
+        let origin_x = monitor.left + ((left_inset_dp + 6) as f32 * scale).round() as i32;
+        let origin_y = (self.anchor_y - h_px / 2)
+            .clamp(monitor.top + 8, (monitor.bottom - h_px - 8).max(monitor.top + 8));
+        self.win.present((origin_x, origin_y));
+    }
+}
+
+/// Windows' estimate of the battery time left, when it has one.
+fn battery_time_left() -> Option<String> {
+    let mut pwr = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&raw mut pwr) }.ok()?;
+    let secs = pwr.BatteryLifeTime;
+    if secs == u32::MAX {
+        return None;
+    }
+    let mins = secs / 60;
+    Some(if mins >= 60 {
+        format!("{} h {} min", mins / 60, mins % 60)
+    } else {
+        format!("{mins} min")
+    })
+}

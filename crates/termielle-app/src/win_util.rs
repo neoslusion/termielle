@@ -1,0 +1,47 @@
+//! Small Win32 helpers.
+
+use windows::Win32::Foundation::HWND;
+
+/// Explorer's taskbar window (`Shell_TrayWnd`), skipping the shell's own
+/// tray window of the same class: apps must find that one first, so it sits
+/// above Explorer's in the window order.
+pub(crate) fn explorer_taskbar() -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
+    let me = std::process::id();
+    let mut after: Option<HWND> = None;
+    loop {
+        let hwnd =
+            unsafe { FindWindowExW(None, after, windows::core::w!("Shell_TrayWnd"), windows::core::PCWSTR::null()) }
+                .ok()?;
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid != me {
+            return Some(hwnd);
+        }
+        after = Some(hwnd);
+    }
+}
+
+pub(crate) fn encode_wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Puts the thread in per-monitor DPI mode until dropped, so window and
+/// monitor rectangles are physical pixels on every monitor.
+pub(crate) struct PhysicalDpi(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
+impl PhysicalDpi {
+    pub fn enter() -> Self {
+        Self(unsafe {
+            windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
+                windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            )
+        })
+    }
+}
+impl Drop for PhysicalDpi {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            let _ = unsafe { windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(self.0) };
+        }
+    }
+}

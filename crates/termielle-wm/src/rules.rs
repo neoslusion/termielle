@@ -1,0 +1,350 @@
+//! Window classification rules (tile, float, ignore, workspace pin).
+
+use serde::{Deserialize, Serialize};
+
+/// Metadata extracted from an OS window to decide how the WM handles it.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WindowDescriptor {
+    pub process_name: String,
+    pub class_name: String,
+    pub title: String,
+    pub resizable: bool,
+    pub is_dialog: bool,
+}
+
+/// How the WM should treat a matching window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleAction {
+    Tile,
+    Float,
+    Ignore,
+}
+
+/// A length in a window rule: a share of the work area (`60%`) or pixels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleLen {
+    Percent(u16),
+    Px(i32),
+}
+
+impl RuleLen {
+    /// Reads `60%`, `800` or `(monitor_w*0.6)`.
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        let s = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')).unwrap_or(s).trim();
+        if let Some(f) = s.strip_prefix("monitor_w*").or_else(|| s.strip_prefix("monitor_h*")) {
+            let f = f.trim().parse::<f32>().ok().filter(|f| (0.0..=1.0).contains(f))?;
+            return Some(Self::Percent((f * 100.0).round() as u16));
+        }
+        match s.strip_suffix('%') {
+            Some(p) => p.trim().parse::<f32>().ok().filter(|v| (0.0..=100.0).contains(v)).map(|v| Self::Percent(v.round() as u16)),
+            None => s.parse::<i32>().ok().filter(|v| *v >= 0).map(Self::Px),
+        }
+    }
+
+    /// Resolves against `span` (the work area's width or height).
+    pub fn resolve(self, span: i32) -> i32 {
+        match self {
+            Self::Percent(p) => span * i32::from(p) / 100,
+            Self::Px(px) => px,
+        }
+    }
+
+    /// As written in a Hyprland rule.
+    pub fn to_hypr(self) -> String {
+        match self {
+            Self::Percent(p) => format!("{p}%"),
+            Self::Px(px) => px.to_string(),
+        }
+    }
+}
+
+/// Declarative window matching rule (case-insensitive substring / exact match).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowRule {
+    pub process: Option<String>,
+    pub class: Option<String>,
+    pub title_contains: Option<String>,
+    pub action: Option<RuleAction>,
+    pub workspace: Option<u8>,
+    pub special_workspace: Option<String>,
+    /// `size W H`: a floating window's size.
+    pub size: Option<(RuleLen, RuleLen)>,
+    /// `move X Y`: a floating window's top-left, from the work area's corner.
+    pub position: Option<(RuleLen, RuleLen)>,
+    /// `center`: centres a floating window.
+    pub center: bool,
+    /// `pin`: shows a floating window on every workspace.
+    pub pin: bool,
+}
+
+/// Where matching rules place a floating window when it appears.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FloatEffects {
+    pub size: Option<(RuleLen, RuleLen)>,
+    pub position: Option<(RuleLen, RuleLen)>,
+    pub center: bool,
+    pub pin: bool,
+}
+
+impl FloatEffects {
+    /// Collects the effects of every rule `desc` matches; later rules win.
+    pub fn for_window(desc: &WindowDescriptor, rules: &[WindowRule]) -> Self {
+        let mut out = Self::default();
+        for rule in rules.iter().filter(|r| r.matches(desc)) {
+            out.size = rule.size.or(out.size);
+            out.position = rule.position.or(out.position);
+            out.center |= rule.center;
+            out.pin |= rule.pin;
+        }
+        out
+    }
+
+    /// The window's rect in `area`, if a rule sets its size or place.
+    /// `current` is its own rect, for whatever the rules leave unset.
+    pub fn place(&self, area: crate::geometry::Rect, current: crate::geometry::Rect) -> Option<crate::geometry::Rect> {
+        if self.size.is_none() && self.position.is_none() && !self.center {
+            return None;
+        }
+        let (w, h) = self.size.map_or((current.width(), current.height()), |(w, h)| {
+            (w.resolve(area.width()).max(100), h.resolve(area.height()).max(80))
+        });
+        let (left, top) = match self.position {
+            Some((x, y)) if !self.center => (area.left + x.resolve(area.width()), area.top + y.resolve(area.height())),
+            _ => (area.left + (area.width() - w) / 2, area.top + (area.height() - h) / 2),
+        };
+        Some(crate::geometry::Rect::new(left, top, left + w, top + h))
+    }
+}
+
+impl WindowRule {
+    pub fn matches(&self, desc: &WindowDescriptor) -> bool {
+        if let Some(proc_pat) = &self.process {
+            let name = &desc.process_name;
+            let hit = match regex_of(proc_pat, true) {
+                Some(re) => re.is_match(name) || re.is_match(strip_exe(name)),
+                None => eq_ci(name, proc_pat) || eq_ci(strip_exe(name), strip_exe(proc_pat)),
+            };
+            if !hit {
+                return false;
+            }
+        }
+        if let Some(class_pat) = &self.class {
+            let hit = match regex_of(class_pat, true) {
+                Some(re) => re.is_match(&desc.class_name),
+                None => eq_ci(&desc.class_name, class_pat),
+            };
+            if !hit {
+                return false;
+            }
+        }
+        if let Some(title_pat) = &self.title_contains {
+            let hit = match regex_of(title_pat, false) {
+                Some(re) => re.is_match(&desc.title),
+                None => desc.title.to_ascii_lowercase().contains(&title_pat.to_ascii_lowercase()),
+            };
+            if !hit {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Evaluated disposition for a window entering the WM.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WindowDisposition {
+    pub action: RuleAction,
+    pub workspace: Option<u8>,
+    pub special_workspace: Option<String>,
+}
+
+/// Built-in Windows system classes that must never be tiled or cloaked.
+const IGNORED_CLASSES: &[&str] = &[
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Progman",
+    "WorkerW",
+    "Windows.UI.Core.CoreWindow",
+    "ApplicationManager_DesktopShellWindow",
+    "MultitaskingViewFrame",
+    "ForegroundStaging",
+    "TaskListThumbnailWnd",
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "Xaml_WindowedPopupClass",
+    "tooltips_class32",
+    "#32768",
+    "IME",
+    "MSCTFIME UI",
+    "TermielleOverlay",
+    "TermielleLauncher",
+    "TermielleOverview",
+    "TermiellePreferences",
+    "TermielleWmBorder",
+    "TermielleCaelestiaBar",
+    "TermielleCaelestiaFrame",
+];
+
+/// Built-in process names that should always be ignored by the tiler.
+const IGNORED_PROCESSES: &[&str] = &[
+    "termielle-app.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+    "textinputhost.exe",
+    "lockapp.exe",
+    "snippingtool.exe",
+    "screenclippinghost.exe",
+];
+
+/// Built-in process names that feel much better floating by default.
+const FLOATING_PROCESSES: &[&str] = &[
+    "calculatorapp.exe",
+    "calc.exe",
+    "mspaint.exe",
+    "taskmgr.exe",
+    "regedit.exe",
+    "mmc.exe",
+    "credentialuibroker.exe",
+];
+
+/// Classifies a window using user rules first, then built-in Windows defaults.
+pub fn evaluate_rules(desc: &WindowDescriptor, user_rules: &[WindowRule]) -> WindowDisposition {
+    // Always protect critical shell & Termielle surfaces first so user rules
+    // cannot accidentally tile or cloak the bar/desktop/Start menu.
+    if IGNORED_CLASSES.iter().any(|c| eq_ci(&desc.class_name, c))
+        || IGNORED_PROCESSES
+            .iter()
+            .any(|p| eq_ci(&desc.process_name, p))
+        || desc.class_name.starts_with("Termielle")
+    {
+        return WindowDisposition {
+            action: RuleAction::Ignore,
+            workspace: None,
+            special_workspace: None,
+        };
+    }
+
+    let mut action = None;
+    let mut workspace = None;
+    let mut special_workspace = None;
+    for rule in user_rules {
+        if rule.matches(desc) {
+            if rule.action.is_some() {
+                action = rule.action;
+            }
+            if rule.workspace.is_some() {
+                workspace = rule.workspace;
+            }
+            if rule.special_workspace.is_some() {
+                special_workspace = rule.special_workspace.clone();
+            }
+        }
+    }
+
+    if let Some(action) = action {
+        return WindowDisposition {
+            action,
+            workspace,
+            special_workspace,
+        };
+    }
+
+    // Built-in floating heuristics (non-resizable dialogs, PiP, utilities).
+    let title_lower = desc.title.to_ascii_lowercase();
+    if desc.is_dialog
+        || !desc.resizable
+        || title_lower.contains("picture-in-picture")
+        || title_lower.contains("picture in picture")
+        || FLOATING_PROCESSES
+            .iter()
+            .any(|p| eq_ci(&desc.process_name, p))
+    {
+        return WindowDisposition {
+            action: RuleAction::Float,
+            workspace,
+            special_workspace,
+        };
+    }
+
+    WindowDisposition {
+        action: RuleAction::Tile,
+        workspace,
+        special_workspace,
+    }
+}
+
+/// A case-insensitive regex for a Hyprland rule pattern, or `None` for a plain
+/// name (or a pattern that doesn't compile), which is compared as text.
+/// `full` matches the whole text, as names are; titles match anywhere.
+fn regex_of(pat: &str, full: bool) -> Option<regex_lite::Regex> {
+    if !pat.contains(['|', '(', ')', '[', ']', '\\', '*', '+', '?', '^', '$']) {
+        return None;
+    }
+    let source = if full { format!("(?i)^(?:{pat})$") } else { format!("(?i){pat}") };
+    regex_lite::Regex::new(&source).ok()
+}
+
+fn eq_ci(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn strip_exe(name: &str) -> &str {
+    name.strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))
+        .unwrap_or(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::Rect;
+
+    #[test]
+    fn float_effects_size_center_and_move_resolve_in_the_work_area() {
+        let desc = WindowDescriptor { process_name: "pavucontrol.exe".into(), ..Default::default() };
+        let rule = |f: fn(&mut WindowRule)| {
+            let mut r = WindowRule { process: Some("pavucontrol".into()), ..Default::default() };
+            f(&mut r);
+            r
+        };
+        let rules = vec![
+            rule(|r| r.size = Some((RuleLen::Percent(60), RuleLen::Percent(50)))),
+            rule(|r| r.center = true),
+            rule(|r| r.pin = true),
+        ];
+        let fx = FloatEffects::for_window(&desc, &rules);
+        assert!(fx.pin);
+        let area = Rect::new(100, 0, 1100, 800);
+        assert_eq!(fx.place(area, Rect::new(0, 0, 300, 200)), Some(Rect::new(300, 200, 900, 600)));
+
+        let moved = FloatEffects { position: Some((RuleLen::Px(10), RuleLen::Percent(50))), ..Default::default() };
+        assert_eq!(moved.place(area, Rect::new(0, 0, 300, 200)), Some(Rect::new(110, 400, 410, 600)));
+        assert_eq!(FloatEffects::default().place(area, Rect::new(0, 0, 300, 200)), None);
+        assert_eq!(RuleLen::parse("70%"), Some(RuleLen::Percent(70)));
+        assert_eq!(RuleLen::parse("100%-w-2%"), None);
+    }
+
+    #[test]
+    fn hyprland_regex_patterns_match_names_and_titles() {
+        let desc = |process: &str, title: &str| WindowDescriptor {
+            process_name: process.into(),
+            title: title.into(),
+            ..Default::default()
+        };
+        let by_process = |p: &str| WindowRule { process: Some(p.into()), ..Default::default() };
+        let by_title = |t: &str| WindowRule { title_contains: Some(t.into()), ..Default::default() };
+        let steam = by_process("(steam_app_(default|[0-9]+))|gamescope");
+        assert!(steam.matches(&desc("steam_app_570.exe", "")));
+        assert!(steam.matches(&desc("Gamescope.exe", "")));
+        assert!(!steam.matches(&desc("steam.exe", "")), "names match in full");
+        assert!(by_title("Picture(-| )in(-| )[Pp]icture").matches(&desc("firefox.exe", "Firefox - Picture-in-Picture")));
+        assert!(by_process("code").matches(&desc("Code.exe", "")), "plain names keep matching");
+        assert!(by_title("notes").matches(&desc("x.exe", "My Notes")), "plain titles match anywhere");
+        assert!(by_process("bad(regex").matches(&desc("bad(regex.exe", "")), "a broken pattern is plain text");
+    }
+}

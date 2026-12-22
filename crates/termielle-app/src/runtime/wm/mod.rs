@@ -1,0 +1,1453 @@
+//! Win32 Hyprland-style tiling window manager runtime.
+//!
+//! Bridges the pure [`termielle_wm::WindowManager`] state machine to Windows 11:
+//! - Tracks window lifecycle & focus with a single `SetWinEventHook` range.
+//! - Applies tiled rectangles atomically with `DeferWindowPos` and DWM invisible
+//!   border compensation (`DWMWA_EXTENDED_FRAME_BOUNDS`), with zero animation lag.
+//! - Implements virtual workspaces by hiding other workspaces' windows, backed by a
+//!   crash-safe journal (`~/.termielle/wm-cloaked.json`) replayed on startup and shutdown.
+//! - Intercepts Hyprland keybindings via a dedicated `WH_KEYBOARD_LL` thread
+//!   ([`hotkeys::HotkeyHook`], GlazeWM / `whkd` architecture) with dummy menu-mask
+//!   injection so Explorer, Start Menu, and Game Bar never interfere.
+//! - Renders a native Windows 11 DWM accent border via [`border::ActiveBorder`].
+
+mod border;
+mod hotkeys;
+mod mouse;
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::os::windows::process::CommandExt as _;
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
+
+use border::ActiveBorder;
+use hotkeys::HotkeyHook;
+use mouse::AltMouseHook;
+use termielle_core::{IslandConfig, WmConfig};
+use termielle_wm::dotfiles::{BindAction, resolve_cross_env_command};
+use termielle_wm::geometry::{Direction, Rect};
+use termielle_wm::rules::WindowDescriptor;
+use termielle_wm::snapshot::{
+    ClientInfo, LayoutMode, MonitorId, MonitorSnapshot, WindowId, WmSnapshot,
+};
+use termielle_wm::{MonitorWorkArea, WindowManager};
+use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow,
+    DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EndDeferWindowPos, EnumWindows, FindWindowExW, GA_ROOT,
+    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MSG, OBJID_WINDOW,
+    PostMessageW, PostThreadMessageW, RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOWNA,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, ShowWindowAsync,
+    TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
+};
+use windows::core::{BOOL, PCWSTR, PWSTR, w};
+
+use super::layered::force_foreground;
+use super::worker::{MessageThread, Worker};
+
+const MSG_COMMAND: u32 = WM_APP + 10;
+const MSG_WINEVENT: u32 = WM_APP + 11;
+const CLOAK_JOURNAL_NAME: &str = "wm-cloaked.json";
+
+/// Commands accepted by the live WM thread from hotkeys, the bar, or `--ctl`.
+#[derive(Clone, Debug)]
+pub(crate) enum WmCommand {
+    SwitchWorkspace(u8),
+    SwitchWorkspaceRelative(i8),
+    MoveToWorkspace { target: u8, follow: bool },
+    MoveToWorkspaceRelative { delta: i8, follow: bool },
+    ToggleSpecialWorkspace(String),
+    MoveToSpecialWorkspace(String),
+    FocusMonitor(Direction),
+    /// Focus this monitor: a bar on it was clicked.
+    FocusMonitorId(MonitorId),
+    MoveWindowToMonitor(Direction),
+    MoveWorkspaceToMonitor(Direction),
+    FocusWindow(WindowId),
+    Focus(Direction),
+    Swap(Direction),
+    CycleWindow(i8),
+    ToggleGroup,
+    Ungroup,
+    CycleGroup(i8),
+    ToggleFloat,
+    CenterWindow,
+    Pin,
+    ToggleMonocle,
+    ToggleSplit,
+    CycleLayout,
+    SetLayout(LayoutMode),
+    Resize(f32),
+    CloseFocused,
+    LaunchTerminal,
+    Exec(String),
+    ToggleLauncher,
+    ToggleDashboard,
+    ToggleSession,
+    Lock,
+    ToggleSidebar,
+    ClearNotifs,
+    MediaToggle,
+    MediaNext,
+    MediaPrev,
+    AudioToggleMute,
+    Brightness(i8),
+    MouseDropMove { window: WindowId, x: i32, y: i32 },
+    MouseDropResize { window: WindowId, dx: i32 },
+    Retile,
+    Reconfigure(Box<WmConfig>),
+    RefreshTheme,
+}
+
+#[derive(Clone)]
+struct DispatchHandle {
+    thread_id: u32,
+    tx: mpsc::Sender<WmCommand>,
+}
+
+impl DispatchHandle {
+    fn send(&self, cmd: WmCommand) -> bool {
+        if self.tx.send(cmd).is_ok() {
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, MSG_COMMAND, WPARAM(0), LPARAM(0));
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+type NotifyFn = Box<dyn Fn() + Send>;
+
+/// Process-wide bridge between the WM thread, the Caelestia bar, and `--ctl` IPC.
+struct WmHub {
+    snapshot: RwLock<WmSnapshot>,
+    clients: RwLock<Vec<ClientInfo>>,
+    monitors: RwLock<Vec<MonitorSnapshot>>,
+    dispatch: Mutex<Option<DispatchHandle>>,
+    bar_notify: Mutex<Option<NotifyFn>>,
+    launcher_toggle: Mutex<Option<NotifyFn>>,
+}
+
+static HUB: OnceLock<Arc<WmHub>> = OnceLock::new();
+
+fn hub() -> &'static Arc<WmHub> {
+    HUB.get_or_init(|| {
+        Arc::new(WmHub {
+            snapshot: RwLock::new(WmSnapshot::default()),
+            clients: RwLock::new(Vec::new()),
+            monitors: RwLock::new(Vec::new()),
+            dispatch: Mutex::new(None),
+            bar_notify: Mutex::new(None),
+            launcher_toggle: Mutex::new(None),
+        })
+    })
+}
+
+/// Registers a callback invoked when a Hyprland dotfile launcher bind fires.
+pub(crate) fn set_launcher_toggle(callback: impl Fn() + Send + 'static) {
+    if let Ok(mut guard) = hub().launcher_toggle.lock() {
+        *guard = Some(Box::new(callback));
+    }
+}
+
+/// Returns the latest immutable WM workspace/layout snapshot (lock-free read fast path).
+pub(crate) fn latest_snapshot() -> WmSnapshot {
+    hub().snapshot.read().map(|s| s.clone()).unwrap_or_default()
+}
+
+/// Returns Hyprland-compatible client info for all currently managed windows.
+pub(crate) fn latest_clients() -> Vec<ClientInfo> {
+    hub().clients.read().map(|c| c.clone()).unwrap_or_default()
+}
+
+/// Returns Hyprland-compatible monitor snapshots.
+pub(crate) fn latest_monitors() -> Vec<MonitorSnapshot> {
+    hub().monitors.read().map(|m| m.clone()).unwrap_or_default()
+}
+
+/// Number of managed windows, read without copying the snapshot.
+pub(crate) fn client_count() -> usize {
+    hub().clients.read().map_or(0, |c| c.len())
+}
+
+/// Number of monitors, read without copying the snapshot.
+pub(crate) fn monitor_count() -> usize {
+    hub().monitors.read().map_or(0, |m| m.len())
+}
+
+/// Fast-path membership check for the low-level `Alt`+drag mouse hook.
+pub(crate) fn is_window_managed(window: WindowId) -> bool {
+    hub()
+        .clients
+        .read()
+        .is_ok_and(|clients| clients.iter().any(|c| c.window == window))
+}
+
+/// Sends a command to the active WM worker thread (from bar clicks or `--ctl`).
+pub(crate) fn dispatch(cmd: WmCommand) -> bool {
+    let handle = hub().dispatch.lock().ok().and_then(|g| g.clone());
+    handle.is_some_and(|h| h.send(cmd))
+}
+
+/// Replays the crash-recovery cloak journal at process startup so no window can
+/// ever stay hidden across crashes or restarts, even if WM is now turned off.
+pub(crate) fn recover_cloaked_windows() {
+    let Some(path) = journal_path() else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    if let Ok(hwnds) = serde_json::from_slice::<Vec<isize>>(&bytes) {
+        for raw in hwnds {
+            set_cloaked(HWND(raw as *mut c_void), false);
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// Runtime owner living inside `run_gui`, matching Termielle's other features.
+#[derive(Default)]
+pub(crate) struct TilingManager {
+    worker: Worker,
+    last_config: Option<WmConfig>,
+}
+
+impl TilingManager {
+    pub(crate) fn configure(&mut self, config: &IslandConfig) {
+        let wanted = config.wm.enabled;
+        if !wanted {
+            self.last_config = None;
+            self.worker.run_while(false, "Tiling WM", || unreachable!());
+            publish_snapshot(WmSnapshot::default());
+            return;
+        }
+        let wm_cfg = config.wm.clone();
+        if self.last_config.as_ref() != Some(&wm_cfg) {
+            let already_running = self.last_config.is_some();
+            self.last_config = Some(wm_cfg.clone());
+            if already_running && dispatch(WmCommand::Reconfigure(Box::new(wm_cfg.clone()))) {
+                return;
+            }
+            self.worker
+                .run_while(true, "Tiling WM", move || spawn_wm_thread(wm_cfg));
+        }
+    }
+}
+
+thread_local! {
+    static WINEVENT_THREAD: RefCell<u32> = const { RefCell::new(0) };
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.0.is_null() {
+        return;
+    }
+    let relevant = matches!(
+        event,
+        EVENT_SYSTEM_FOREGROUND
+            | EVENT_SYSTEM_MINIMIZESTART
+            | EVENT_SYSTEM_MINIMIZEEND
+            | EVENT_SYSTEM_MOVESIZEEND
+            | EVENT_OBJECT_SHOW
+            | EVENT_OBJECT_HIDE
+            | EVENT_OBJECT_DESTROY
+            | EVENT_OBJECT_LOCATIONCHANGE
+            | EVENT_OBJECT_CLOAKED
+            | EVENT_OBJECT_UNCLOAKED
+    );
+    if !relevant {
+        return;
+    }
+    WINEVENT_THREAD.with(|tid| {
+        let tid = *tid.borrow();
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(
+                    tid,
+                    MSG_WINEVENT,
+                    WPARAM(event as usize),
+                    LPARAM(hwnd.0 as isize),
+                );
+            }
+        }
+    });
+}
+
+const DISPLAY_WATCH_CLASS: PCWSTR = w!("TermielleWmDisplayWatch");
+
+unsafe extern "system" fn display_watch_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // A work area change (bars reserving or giving back space) moves where
+    // tiled windows fit, as a display change does.
+    let work_area = msg == windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE
+        && wparam.0 as u32 == windows::Win32::UI::WindowsAndMessaging::SPI_SETWORKAREA.0;
+    if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED || work_area {
+        let _ = dispatch(WmCommand::Retile);
+        crate::runtime::caelestia::notify_wm_or_theme_changed();
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn create_display_watch_window() -> Option<HWND> {
+    let instance: HINSTANCE = unsafe { GetModuleHandleW(None).ok()?.into() };
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(display_watch_wndproc),
+        hInstance: instance,
+        lpszClassName: DISPLAY_WATCH_CLASS,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = RegisterClassW(&wc);
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            DISPLAY_WATCH_CLASS,
+            w!(""),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+        .ok()
+    }
+}
+
+fn spawn_wm_thread(initial_cfg: WmConfig) -> windows::core::Result<MessageThread> {
+    MessageThread::spawn("termielle-wm", move || {
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let thread_id = unsafe { GetCurrentThreadId() };
+        WINEVENT_THREAD.with(|tid| *tid.borrow_mut() = thread_id);
+
+        let (tx, rx) = mpsc::channel::<WmCommand>();
+        if let Ok(mut guard) = hub().dispatch.lock() {
+            *guard = Some(DispatchHandle { thread_id, tx });
+        }
+
+        let hook_sys = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_MINIMIZEEND,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        let hook_obj = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_DESTROY,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        // Store apps (Settings, Calculator) open cloaked, and close by cloaking.
+        let hook_cloak = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_CLOAKED,
+                EVENT_OBJECT_UNCLOAKED,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+
+        let display_watch = create_display_watch_window();
+        let mut border = ActiveBorder::new().ok();
+        let mut mouse_hook = AltMouseHook::new(initial_cfg.alt_mouse_drag, &initial_cfg.modifier);
+        let mut runtime = WmRuntime::new(initial_cfg);
+        let hotkey_hook = HotkeyHook::spawn(&runtime.config);
+
+        // Run Hyprland `exec-once` startup commands once per WM session.
+        runtime.run_exec_once();
+
+        // Initial scan + tile existing eligible windows cleanly.
+        runtime.scan_existing_windows();
+        runtime.apply_and_publish(&mut border);
+
+        Ok(Box::new(move || {
+            let mut msg = MSG::default();
+            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                match msg.message {
+                    MSG_COMMAND => {
+                        let mut hotkeys_changed = false;
+                        while let Ok(cmd) = rx.try_recv() {
+                            if let WmCommand::Reconfigure(ref next) = cmd {
+                                if next.modifier != runtime.config.modifier
+                                    || next.keybinds != runtime.config.keybinds
+                                {
+                                    hotkeys_changed = true;
+                                }
+                                mouse_hook.configure(next.alt_mouse_drag, &next.modifier);
+                            }
+                            runtime.handle_command(cmd, &mut border);
+                        }
+                        if hotkeys_changed {
+                            hotkey_hook.reconfigure(&runtime.config);
+                        }
+                    }
+                    MSG_WINEVENT => {
+                        let event = msg.wParam.0 as u32;
+                        let hwnd = HWND(msg.lParam.0 as *mut c_void);
+                        runtime.handle_winevent(event, hwnd, &mut border);
+                    }
+                    _ => unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    },
+                }
+            }
+
+            // Clean teardown: uncloak all managed windows, remove border & hooks!
+            drop(hotkey_hook);
+            drop(mouse_hook);
+            if let Some(hw) = display_watch {
+                unsafe {
+                    let _ = DestroyWindow(hw);
+                }
+            }
+            if !hook_sys.is_invalid() {
+                unsafe {
+                    let _ = UnhookWinEvent(hook_sys);
+                }
+            }
+            if !hook_obj.is_invalid() {
+                unsafe {
+                    let _ = UnhookWinEvent(hook_obj);
+                }
+            }
+            if !hook_cloak.is_invalid() {
+                unsafe {
+                    let _ = UnhookWinEvent(hook_cloak);
+                }
+            }
+            if let Some(mut b) = border {
+                b.hide();
+            }
+            runtime.uncloak_all();
+            if let Ok(mut guard) = hub().dispatch.lock() {
+                *guard = None;
+            }
+            WINEVENT_THREAD.with(|tid| *tid.borrow_mut() = 0);
+        }))
+    })
+}
+
+struct WmRuntime {
+    config: WmConfig,
+    wm: WindowManager,
+    cloaked: HashSet<isize>,
+    own_pid: u32,
+}
+
+impl WmRuntime {
+    fn new(config: WmConfig) -> Self {
+        let monitors = enumerate_monitors(&config);
+        let wm = WindowManager::new(config.to_tiling_settings(), monitors);
+        Self {
+            config,
+            wm,
+            cloaked: HashSet::new(),
+            own_pid: unsafe { GetCurrentProcessId() },
+        }
+    }
+
+    fn run_exec_once(&self) {
+        for cmd in &self.config.exec_once {
+            spawn_cross_env(cmd);
+        }
+    }
+
+    fn scan_existing_windows(&mut self) {
+        let mut found: Vec<HWND> = Vec::new();
+        unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let list = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+            list.push(hwnd);
+            BOOL(1)
+        }
+        unsafe {
+            let _ = EnumWindows(Some(collect), LPARAM((&raw mut found) as isize));
+        }
+        // A window not managed yet joins the workspace shown on the monitor it
+        // is already on; focus then goes back to the monitor that had it.
+        let focused = self.wm.monitors_snapshot().into_iter().find(|m| m.focused).map(|m| m.id);
+        for hwnd in found {
+            if !self.wm.is_managed(WindowId(hwnd.0 as isize)) {
+                let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                self.wm.focus_monitor_id(MonitorId(monitor.0 as isize));
+                self.try_manage(hwnd);
+            }
+        }
+        if let Some(id) = focused {
+            self.wm.focus_monitor_id(id);
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.0.is_null() {
+            self.wm.set_focused(WindowId(fg.0 as isize));
+        }
+    }
+
+    fn try_manage(&mut self, hwnd: HWND) -> bool {
+        let id = WindowId(hwnd.0 as isize);
+        if self.wm.is_managed(id) || self.wm.is_ignored(id) {
+            return false;
+        }
+        if !self.is_eligible_toplevel(hwnd) {
+            return false;
+        }
+        let desc = inspect_window(hwnd);
+        if !self.wm.manage_window(id, &desc) {
+            return false;
+        }
+        // Rules may size or place a new floating window (`size`, `move`, `center`).
+        if let Some(rect) = current_visible_rect(hwnd).and_then(|r| self.wm.rule_float_rect(id, r)) {
+            apply_placements(&[termielle_wm::snapshot::WindowPlacement { window: id, rect }]);
+        }
+        true
+    }
+
+    fn is_eligible_toplevel(&self, hwnd: HWND) -> bool {
+        if hwnd.0.is_null() {
+            return false;
+        }
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                return false;
+            }
+            if IsIconic(hwnd).as_bool() {
+                return false;
+            }
+            if GetAncestor(hwnd, GA_ROOT) != hwnd {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == self.own_pid {
+                return false;
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if (style & WS_CHILD.0) != 0 {
+                return false;
+            }
+            if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 {
+                return false;
+            }
+            // Skip owned transient popups unless they have a real app caption.
+            if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+                if !owner.0.is_null() && (style & WS_CAPTION.0) == 0 {
+                    return false;
+                }
+            }
+            // Skip already-cloaked UWP/shell background windows (unless WE cloaked them).
+            if !self.cloaked.contains(&(hwnd.0 as isize)) && is_dwm_cloaked(hwnd) {
+                return false;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return false;
+            }
+            (rect.right - rect.left) >= 80 && (rect.bottom - rect.top) >= 60
+        }
+    }
+
+    fn handle_winevent(&mut self, event: u32, hwnd: HWND, border: &mut Option<ActiveBorder>) {
+        if hwnd.0.is_null() {
+            return;
+        }
+        let id = WindowId(hwnd.0 as isize);
+        match event {
+            EVENT_OBJECT_LOCATIONCHANGE => {
+                // GlazeWM/Komorebi behavior: if a managed tiled window gets maximized
+                // (e.g. titlebar double-click, maximize button, or Aero Snap), immediately
+                // restore and snap it right back into its tile so the layout never breaks.
+                if self.wm.is_managed(id)
+                    && !self.wm.is_floating(id)
+                    && unsafe { IsZoomed(hwnd).as_bool() }
+                {
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    self.apply_and_publish(border);
+                    return;
+                }
+                // Fast path: only update active border if the focused window moved.
+                if self.wm.focused_window() == Some(id) {
+                    self.sync_border(border);
+                }
+            }
+            EVENT_SYSTEM_FOREGROUND => {
+                if !self.wm.is_managed(id) && self.try_manage(hwnd) {
+                    self.apply_and_publish(border);
+                    return;
+                }
+                if self.wm.set_focused(id) {
+                    self.apply_and_publish(border);
+                } else {
+                    self.sync_border(border);
+                }
+            }
+            EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_MINIMIZEEND => {
+                if self.try_manage(hwnd) {
+                    self.apply_and_publish(border);
+                }
+            }
+            EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE | EVENT_SYSTEM_MINIMIZESTART => {
+                // Ignore hide events caused by our own cloaking.
+                if self.cloaked.contains(&id.0) && event == EVENT_OBJECT_HIDE {
+                    return;
+                }
+                if self.wm.unmanage_window(id) {
+                    self.cloaked.remove(&id.0);
+                    self.apply_and_publish(border);
+                }
+            }
+            // A closed Store app keeps its window, cloaked. Other windows are
+            // cloaked by a virtual desktop switch and keep their place.
+            EVENT_OBJECT_CLOAKED
+                if !self.cloaked.contains(&id.0)
+                    && window_class(hwnd) == STORE_FRAME_CLASS
+                    && is_dwm_cloaked(hwnd) =>
+            {
+                if self.wm.unmanage_window(id) {
+                    self.apply_and_publish(border);
+                }
+            }
+            EVENT_SYSTEM_MOVESIZEEND if self.wm.is_managed(id) => {
+                // A title-bar drag ends like a Win+Alt drag: onto another monitor
+                // the window moves there; on its own, a tiled one swaps.
+                if self.wm.is_floating(id) {
+                    if let Some(r) = current_visible_rect(hwnd) {
+                        self.wm.record_float_rect(id, r);
+                    }
+                }
+                if let Some(pt) = current_cursor_point() {
+                    let _ = self.wm.drop_window_at(id, pt.0, pt.1);
+                }
+                self.wm.update_monitors(enumerate_monitors(&self.config));
+                self.apply_and_publish(border);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_command(&mut self, cmd: WmCommand, border: &mut Option<ActiveBorder>) {
+        let mut focus_target: Option<WindowId> = None;
+        let changed = match cmd {
+            WmCommand::SwitchWorkspace(ws) => {
+                let ok = self.wm.switch_workspace(ws);
+                if ok {
+                    focus_target = self.wm.focused_window();
+                }
+                ok
+            }
+            WmCommand::SwitchWorkspaceRelative(delta) => {
+                let ok = self.wm.switch_workspace_relative(delta);
+                if ok {
+                    focus_target = self.wm.focused_window();
+                }
+                ok
+            }
+            WmCommand::MoveToWorkspace { target, follow } => {
+                let ok = self.wm.move_to_workspace(None, target, follow);
+                if ok {
+                    focus_target = self.wm.focused_window();
+                }
+                ok
+            }
+            WmCommand::MoveToWorkspaceRelative { delta, follow } => {
+                let ok = self.wm.move_to_workspace_relative(delta, follow);
+                if ok {
+                    focus_target = self.wm.focused_window();
+                }
+                ok
+            }
+            WmCommand::ToggleSpecialWorkspace(name) => {
+                let ok = self.wm.toggle_special_workspace(&name);
+                if ok {
+                    focus_target = self.wm.focused_window();
+                }
+                ok
+            }
+            WmCommand::MoveToSpecialWorkspace(name) => {
+                let ok = self.wm.move_to_special_workspace(None, &name);
+                if ok {
+                    focus_target = self.wm.focused_window();
+                }
+                ok
+            }
+            WmCommand::FocusMonitor(dir) => {
+                focus_target = self.wm.focus_monitor(dir);
+                true
+            }
+            WmCommand::FocusMonitorId(id) => {
+                let moved = self.wm.focus_monitor_id(id);
+                if moved {
+                    focus_target = self.wm.focused_window();
+                }
+                moved
+            }
+            WmCommand::FocusWindow(win) => {
+                let ok = self.wm.focus_window(win);
+                if ok {
+                    focus_target = Some(win);
+                }
+                ok
+            }
+            WmCommand::MoveWindowToMonitor(dir) => {
+                let ok = self.wm.move_window_to_monitor(dir);
+                if ok {
+                    focus_target = self.wm.focused_window();
+                }
+                ok
+            }
+            WmCommand::MoveWorkspaceToMonitor(dir) => {
+                let ok = self.wm.move_workspace_to_monitor(dir);
+                if ok {
+                    focus_target = self.wm.focused_window();
+                }
+                ok
+            }
+            WmCommand::Focus(dir) => {
+                focus_target = self.wm.focus_direction(dir);
+                focus_target.is_some()
+            }
+            WmCommand::Swap(dir) => self.wm.swap_direction(dir),
+            WmCommand::CycleWindow(delta) => {
+                focus_target = self.wm.cycle_window(delta);
+                focus_target.is_some()
+            }
+            WmCommand::ToggleGroup => {
+                let ok = self.wm.toggle_group();
+                if ok {
+                    focus_target = self.wm.focused_window();
+                }
+                ok
+            }
+            WmCommand::Ungroup => {
+                let ok = self.wm.ungroup_focused();
+                if ok {
+                    focus_target = self.wm.focused_window();
+                }
+                ok
+            }
+            WmCommand::CycleGroup(delta) => {
+                focus_target = self.wm.cycle_group(delta);
+                focus_target.is_some()
+            }
+            WmCommand::ToggleFloat => {
+                let focused = self.wm.focused_window();
+                let was_floating = focused.is_some_and(|w| self.wm.is_floating(w));
+                if let Some(win) = focused {
+                    if was_floating {
+                        if let Some(r) = current_visible_rect(HWND(win.0 as *mut c_void)) {
+                            self.wm.record_float_rect(win, r);
+                        }
+                    }
+                }
+                let ok = self.wm.toggle_float(focused);
+                if ok && !was_floating {
+                    if let Some(win) = focused {
+                        let rect = self.wm.float_rect_for(win);
+                        apply_placements(&[termielle_wm::snapshot::WindowPlacement {
+                            window: win,
+                            rect,
+                        }]);
+                    }
+                }
+                ok
+            }
+            WmCommand::CenterWindow => {
+                let focused = self.wm.focused_window();
+                let current = focused.and_then(|w| current_visible_rect(HWND(w.0 as *mut c_void)));
+                match self.wm.center_floating(focused, current) {
+                    Some((window, rect)) => {
+                        apply_placements(&[termielle_wm::snapshot::WindowPlacement { window, rect }]);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            WmCommand::Pin => self.wm.toggle_pin(None),
+            WmCommand::ToggleMonocle => self.wm.toggle_monocle(),
+            WmCommand::ToggleSplit => self.wm.toggle_split(),
+            WmCommand::CycleLayout => {
+                let _ = self.wm.cycle_layout();
+                true
+            }
+            WmCommand::SetLayout(mode) => self.wm.set_layout(mode),
+            WmCommand::Resize(delta) => self.wm.resize_focused(delta),
+            WmCommand::CloseFocused => {
+                if let Some(win) = self.wm.focused_window() {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(win.0 as *mut c_void)),
+                            WM_CLOSE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                false
+            }
+            WmCommand::LaunchTerminal => {
+                spawn_cross_env(&self.config.terminal);
+                false
+            }
+            WmCommand::Exec(cmd_line) => {
+                spawn_cross_env(&cmd_line);
+                false
+            }
+            WmCommand::ToggleLauncher => {
+                if !crate::runtime::caelestia::toggle_launcher() {
+                    if let Ok(guard) = hub().launcher_toggle.lock() {
+                        if let Some(toggle) = guard.as_ref() {
+                            toggle();
+                        }
+                    }
+                }
+                false
+            }
+            WmCommand::ToggleDashboard => {
+                let _ = crate::runtime::caelestia::toggle_dashboard();
+                false
+            }
+            WmCommand::ToggleSession => {
+                let _ = crate::runtime::caelestia::toggle_session();
+                false
+            }
+            WmCommand::Lock => {
+                crate::runtime::caelestia::lock_screen();
+                false
+            }
+            WmCommand::ToggleSidebar => {
+                let _ = crate::runtime::caelestia::toggle_sidebar();
+                false
+            }
+            WmCommand::ClearNotifs => {
+                crate::runtime::caelestia::clear_notifications();
+                false
+            }
+            WmCommand::MediaToggle => {
+                spawn_media_control(crate::tasks::transport::Command::Toggle);
+                false
+            }
+            WmCommand::MediaNext => {
+                spawn_media_control(crate::tasks::transport::Command::Next);
+                false
+            }
+            WmCommand::MediaPrev => {
+                spawn_media_control(crate::tasks::transport::Command::Previous);
+                false
+            }
+            WmCommand::AudioToggleMute => {
+                let _ = crate::bar::volume::toggle_mute();
+                false
+            }
+            WmCommand::Brightness(delta) => {
+                crate::runtime::caelestia::step_brightness(delta);
+                false
+            }
+            WmCommand::MouseDropMove { window, x, y } => {
+                let floating = self.wm.is_floating(window);
+                if floating {
+                    if let Some(r) = current_visible_rect(HWND(window.0 as *mut c_void)) {
+                        self.wm.record_float_rect(window, r);
+                    }
+                }
+                // Onto another monitor it moves there; else a tiled window
+                // swaps, and is laid out again either way so it snaps back.
+                let changed = self.wm.drop_window_at(window, x, y);
+                if floating && !changed {
+                    self.sync_border(border);
+                }
+                changed || !floating
+            }
+            WmCommand::MouseDropResize { window, dx } => {
+                if self.wm.is_floating(window) {
+                    if let Some(r) = current_visible_rect(HWND(window.0 as *mut c_void)) {
+                        self.wm.record_float_rect(window, r);
+                    }
+                    self.sync_border(border);
+                    false
+                } else {
+                    let _ = self.wm.set_focused(window);
+                    let delta = (dx as f32 / 1400.0).clamp(-0.25, 0.25);
+                    if delta.abs() > 0.01 {
+                        self.wm.resize_focused(delta);
+                    }
+                    true
+                }
+            }
+            WmCommand::Retile => {
+                self.wm.update_monitors(enumerate_monitors(&self.config));
+                self.prune_dead_windows();
+                self.scan_existing_windows();
+                true
+            }
+            WmCommand::Reconfigure(next) => {
+                self.config = *next;
+                self.wm.update_settings(self.config.to_tiling_settings());
+                self.wm.update_monitors(enumerate_monitors(&self.config));
+                true
+            }
+            WmCommand::RefreshTheme => {
+                self.sync_border(border);
+                crate::runtime::caelestia::notify_wm_or_theme_changed();
+                false
+            }
+        };
+
+        if changed {
+            self.apply_and_publish(border);
+        }
+        if let Some(target) = focus_target {
+            force_foreground(HWND(target.0 as *mut c_void));
+            self.sync_border(border);
+        }
+    }
+
+    fn prune_dead_windows(&mut self) {
+        let plan = self.wm.compute_plan();
+        for win in plan.visible.into_iter().chain(plan.cloaked) {
+            let hwnd = HWND(win.0 as *mut c_void);
+            if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                self.wm.unmanage_window(win);
+                self.cloaked.remove(&win.0);
+            }
+        }
+    }
+
+    fn apply_and_publish(&mut self, border: &mut Option<ActiveBorder>) {
+        self.wm.update_monitors(enumerate_monitors(&self.config));
+        let plan = self.wm.compute_plan();
+
+        // 1. Uncloak visible windows first, cloak inactive workspace windows.
+        let mut cloak_changed = false;
+        for &win in &plan.visible {
+            if self.cloaked.remove(&win.0) {
+                set_cloaked(HWND(win.0 as *mut c_void), false);
+                cloak_changed = true;
+            }
+        }
+        for &win in &plan.cloaked {
+            if self.cloaked.insert(win.0) {
+                set_cloaked(HWND(win.0 as *mut c_void), true);
+                cloak_changed = true;
+            }
+        }
+        if cloak_changed {
+            persist_cloak_journal(&self.cloaked);
+        }
+
+        // 2. Apply exact tiled placements atomically via DeferWindowPos.
+        apply_placements(&plan.placements);
+
+        // 3. Publish fresh snapshot, clients, and monitors to Caelestia bar + `--ctl`.
+        if let Ok(mut guard) = hub().clients.write() {
+            *guard = self.wm.clients();
+        }
+        if let Ok(mut guard) = hub().monitors.write() {
+            *guard = self.wm.monitors_snapshot();
+        }
+        publish_snapshot(self.wm.snapshot());
+        self.sync_border(border);
+    }
+
+    fn sync_border(&self, border: &mut Option<ActiveBorder>) {
+        let Some(border) = border.as_mut() else {
+            return;
+        };
+        let target = self.wm.focused_window().map(|id| HWND(id.0 as *mut c_void));
+        let mut scheme = crate::theme::wallpaper::current_scheme(false);
+        if let Some((c1, c2)) = self.config.active_border_colors {
+            scheme.accent = c1;
+            scheme.accent_secondary = c2;
+        }
+        border.sync(
+            target,
+            self.config.enabled && self.config.active_border,
+            self.config.border_width,
+            self.config.border_radius,
+            scheme,
+        );
+    }
+
+    fn uncloak_all(&mut self) {
+        for raw in self.cloaked.drain() {
+            set_cloaked(HWND(raw as *mut c_void), false);
+        }
+        persist_cloak_journal(&self.cloaked);
+    }
+}
+
+fn publish_snapshot(snapshot: WmSnapshot) {
+    let changed = if let Ok(mut guard) = hub().snapshot.write() {
+        if *guard != snapshot {
+            *guard = snapshot;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if changed {
+        if let Ok(guard) = hub().bar_notify.lock() {
+            if let Some(notify) = guard.as_ref() {
+                notify();
+            }
+        }
+        crate::runtime::caelestia::notify_wm_or_theme_changed();
+    }
+}
+
+fn apply_placements(placements: &[termielle_wm::snapshot::WindowPlacement]) {
+    if placements.is_empty() {
+        return;
+    }
+    let mut pending: Vec<(HWND, RECT)> = Vec::with_capacity(placements.len());
+    for p in placements {
+        let hwnd = HWND(p.window.0 as *mut c_void);
+        if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            continue;
+        }
+        if unsafe { IsZoomed(hwnd).as_bool() } {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
+        let adjusted = compensate_dwm_frame(hwnd, p.rect);
+        // Skip redundant moves when already placed within 2px.
+        let mut current = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut current) }.is_ok()
+            && (current.left - adjusted.left).abs() <= 2
+            && (current.top - adjusted.top).abs() <= 2
+            && (current.right - adjusted.right).abs() <= 2
+            && (current.bottom - adjusted.bottom).abs() <= 2
+        {
+            continue;
+        }
+        pending.push((hwnd, adjusted));
+    }
+    if pending.is_empty() {
+        return;
+    }
+
+    let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS;
+    let hdwp = unsafe { BeginDeferWindowPos(pending.len() as i32) };
+    if let Ok(mut batch) = hdwp {
+        let mut ok = true;
+        for &(hwnd, r) in &pending {
+            match unsafe {
+                DeferWindowPos(
+                    batch,
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    (r.right - r.left).max(1),
+                    (r.bottom - r.top).max(1),
+                    flags,
+                )
+            } {
+                Ok(next) => batch = next,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && unsafe { EndDeferWindowPos(batch) }.is_ok() {
+            return;
+        }
+    }
+
+    // Fallback: move windows individually if any elevated/cross-integrity window rejected the batch.
+    for (hwnd, r) in pending {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                r.left,
+                r.top,
+                (r.right - r.left).max(1),
+                (r.bottom - r.top).max(1),
+                flags,
+            );
+        }
+    }
+}
+
+/// Compensates Windows 11's invisible drop-shadow border so the visible DWM
+/// frame aligns pixel-perfectly with the target tiled rectangle.
+fn compensate_dwm_frame(hwnd: HWND, target: Rect) -> RECT {
+    let mut raw = RECT::default();
+    let mut visible = RECT::default();
+    let raw_ok = unsafe { GetWindowRect(hwnd, &mut raw) }.is_ok();
+    let vis_ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut visible).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }
+    .is_ok();
+
+    if raw_ok && vis_ok {
+        let pad_left = (visible.left - raw.left).clamp(0, 24);
+        let pad_top = (visible.top - raw.top).clamp(0, 24);
+        let pad_right = (raw.right - visible.right).clamp(0, 24);
+        let pad_bottom = (raw.bottom - visible.bottom).clamp(0, 24);
+        RECT {
+            left: target.left - pad_left,
+            top: target.top - pad_top,
+            right: target.right + pad_right,
+            bottom: target.bottom + pad_bottom,
+        }
+    } else {
+        RECT {
+            left: target.left,
+            top: target.top,
+            right: target.right,
+            bottom: target.bottom,
+        }
+    }
+}
+
+fn current_visible_rect(hwnd: HWND) -> Option<Rect> {
+    let (_, r) = super::layered::visible_rect(hwnd)?;
+    Some(Rect::new(r.left, r.top, r.right, r.bottom))
+}
+
+fn current_cursor_point() -> Option<(i32, i32)> {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&raw mut pt) }
+        .ok()
+        .map(|()| (pt.x, pt.y))
+}
+
+/// Hides or shows a window of another workspace. Windows refuses a DWM cloak
+/// on another process's window (access denied), so this is a plain hide; async,
+/// so a hung app can't stall the WM.
+fn set_cloaked(hwnd: HWND, cloak: bool) {
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return;
+    }
+    unsafe {
+        let _ = ShowWindowAsync(hwnd, if cloak { SW_HIDE } else { SW_SHOWNA });
+    }
+}
+
+fn is_dwm_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
+fn enumerate_monitors(cfg: &WmConfig) -> Vec<MonitorWorkArea> {
+    let mut out: Vec<(HMONITOR, RECT, RECT, bool)> = Vec::new();
+    unsafe extern "system" fn cb(
+        monitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let list = unsafe { &mut *(lparam.0 as *mut Vec<(HMONITOR, RECT, RECT, bool)>) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            list.push((
+                monitor,
+                info.rcMonitor,
+                info.rcWork,
+                (info.dwFlags & 1) != 0,
+            ));
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM((&raw mut out) as isize));
+    }
+
+    let (il_dp, it_dp, ir_dp, ib_dp) = crate::runtime::caelestia::wm_work_area_insets_dp(cfg);
+    out.into_iter()
+        .map(|(monitor, mon, work, primary)| {
+            let area = if il_dp > 0 || it_dp > 0 || ir_dp > 0 || ib_dp > 0 {
+                let scale = crate::runtime::layered::dpi_scale_for_monitor(monitor);
+                let l_px = (il_dp as f32 * scale).round() as i32;
+                let t_px = (it_dp as f32 * scale).round() as i32;
+                let r_px = (ir_dp as f32 * scale).round() as i32;
+                let b_px = (ib_dp as f32 * scale).round() as i32;
+                Rect::new(
+                    work.left.max(mon.left + l_px),
+                    work.top.max(mon.top + t_px),
+                    work.right.min(mon.right - r_px),
+                    work.bottom.min(mon.bottom - b_px),
+                )
+            } else {
+                Rect::new(work.left, work.top, work.right, work.bottom)
+            };
+            MonitorWorkArea {
+                id: MonitorId(monitor.0 as isize),
+                work_area: area,
+                primary,
+            }
+        })
+        .collect()
+}
+
+/// The window class of a Store app's outer frame.
+const STORE_FRAME_CLASS: &str = "ApplicationFrameWindow";
+
+fn window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..len.min(buf.len())])
+}
+
+fn inspect_window(hwnd: HWND) -> WindowDescriptor {
+    let class_name = window_class(hwnd);
+
+    let title_len = unsafe { GetWindowTextLengthW(hwnd) };
+    let title = if title_len > 0 {
+        let mut buf = vec![0u16; title_len as usize + 1];
+        let got = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+        String::from_utf16_lossy(&buf[..got.min(buf.len())])
+    } else {
+        String::new()
+    };
+
+    // Windows hosts a Store app's frame; the app itself owns the window inside.
+    let app_window = if class_name == STORE_FRAME_CLASS {
+        unsafe { FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), None) }.unwrap_or(hwnd)
+    } else {
+        hwnd
+    };
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(app_window, Some(&mut pid));
+    }
+    let process_name = process_basename(pid).unwrap_or_default();
+
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let resizable = (style & WS_THICKFRAME.0) != 0 || (style & WS_MAXIMIZEBOX.0) != 0;
+    let is_dialog = class_name == "#32770";
+
+    WindowDescriptor {
+        process_name,
+        class_name,
+        title,
+        resizable,
+        is_dialog,
+    }
+}
+
+fn process_basename(pid: u32) -> Option<String> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if !ok || len == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    std::path::Path::new(&full)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+}
+
+fn journal_path() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE")?;
+    Some(
+        PathBuf::from(home)
+            .join(".termielle")
+            .join(CLOAK_JOURNAL_NAME),
+    )
+}
+
+fn persist_cloak_journal(cloaked: &HashSet<isize>) {
+    let Some(path) = journal_path() else {
+        return;
+    };
+    if cloaked.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let list: Vec<isize> = cloaked.iter().copied().collect();
+    if let Ok(bytes) = serde_json::to_vec(&list) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+fn spawn_media_control(command: crate::tasks::transport::Command) {
+    std::thread::spawn(move || {
+        if let Some(media) = crate::tasks::current_media() {
+            if !media.app.is_empty() {
+                let _ = crate::tasks::transport::execute(&crate::tasks::transport::Request {
+                    app: media.app,
+                    command,
+                });
+            }
+        }
+    });
+}
+
+fn spawn_cross_env(raw_cmd: &str) {
+    let mut parts = raw_cmd.split_whitespace();
+    let Some(exe) = parts.next() else {
+        return;
+    };
+    let args: Vec<&str> = parts.collect();
+    // Try literal command first (works if the user installed alacritty/wezterm/kitty on Windows),
+    // otherwise fall back to the translated Windows equivalent (`wt.exe`, `explorer.exe`, etc.).
+    // Words go through as written: some need their quotes (explorer.exe only
+    // opens an `ms-screenclip://capture/video?...` link given in quotes).
+    let mut literal = Command::new(exe);
+    for arg in &args {
+        literal.raw_arg(arg);
+    }
+    if literal.spawn().is_ok() {
+        return;
+    }
+    let (mapped, mapped_args) = resolve_cross_env_command(raw_cmd);
+    if mapped != exe {
+        let _ = Command::new(mapped).args(mapped_args).spawn();
+    }
+}
+
+pub(super) fn bind_action_to_cmd(action: &BindAction) -> WmCommand {
+    match action {
+        BindAction::Focus(d) => WmCommand::Focus(*d),
+        BindAction::Swap(d) => WmCommand::Swap(*d),
+        BindAction::Workspace(ws) => WmCommand::SwitchWorkspace(*ws),
+        BindAction::WorkspaceRelative(delta) => WmCommand::SwitchWorkspaceRelative(*delta),
+        BindAction::MoveToWorkspace(ws) => WmCommand::MoveToWorkspace {
+            target: *ws,
+            follow: true,
+        },
+        BindAction::MoveToWorkspaceSilent(ws) => WmCommand::MoveToWorkspace {
+            target: *ws,
+            follow: false,
+        },
+        BindAction::MoveToWorkspaceRelative(delta) => WmCommand::MoveToWorkspaceRelative {
+            delta: *delta,
+            follow: true,
+        },
+        BindAction::MoveToWorkspaceRelativeSilent(delta) => WmCommand::MoveToWorkspaceRelative {
+            delta: *delta,
+            follow: false,
+        },
+        BindAction::CenterWindow => WmCommand::CenterWindow,
+        BindAction::Pin => WmCommand::Pin,
+        BindAction::ToggleSpecialWorkspace(name) => WmCommand::ToggleSpecialWorkspace(name.clone()),
+        BindAction::MoveToSpecialWorkspace(name) => WmCommand::MoveToSpecialWorkspace(name.clone()),
+        BindAction::FocusMonitor(d) => WmCommand::FocusMonitor(*d),
+        BindAction::MoveWindowToMonitor(d) => WmCommand::MoveWindowToMonitor(*d),
+        BindAction::FocusWindow(w) => WmCommand::FocusWindow(*w),
+        BindAction::MoveWorkspaceToMonitor(d) => WmCommand::MoveWorkspaceToMonitor(*d),
+        BindAction::CycleWindow(delta) => WmCommand::CycleWindow(*delta),
+        BindAction::ToggleGroup => WmCommand::ToggleGroup,
+        BindAction::Ungroup => WmCommand::Ungroup,
+        BindAction::CycleGroup(delta) => WmCommand::CycleGroup(*delta),
+        BindAction::ToggleFloat => WmCommand::ToggleFloat,
+        BindAction::ToggleMonocle => WmCommand::ToggleMonocle,
+        BindAction::ToggleSplit => WmCommand::ToggleSplit,
+        BindAction::CycleLayout => WmCommand::CycleLayout,
+        BindAction::SetLayout(m) => WmCommand::SetLayout(*m),
+        BindAction::Resize(pct) => WmCommand::Resize(*pct as f32 / 100.0),
+        BindAction::CloseActive => WmCommand::CloseFocused,
+        BindAction::Retile => WmCommand::Retile,
+        BindAction::Exec(cmd) => WmCommand::Exec(cmd.clone()),
+        BindAction::ToggleLauncher => WmCommand::ToggleLauncher,
+        BindAction::ToggleDashboard => WmCommand::ToggleDashboard,
+        BindAction::ToggleSession => WmCommand::ToggleSession,
+        BindAction::Lock => WmCommand::Lock,
+        BindAction::ToggleSidebar => WmCommand::ToggleSidebar,
+        BindAction::ClearNotifs => WmCommand::ClearNotifs,
+        BindAction::MediaToggle => WmCommand::MediaToggle,
+        BindAction::MediaNext => WmCommand::MediaNext,
+        BindAction::MediaPrev => WmCommand::MediaPrev,
+        BindAction::AudioToggleMute => WmCommand::AudioToggleMute,
+        BindAction::Brightness(d) => WmCommand::Brightness(*d),
+    }
+}

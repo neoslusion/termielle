@@ -1,0 +1,176 @@
+//! Native Windows 11 DWM active window border styling.
+//!
+//! Instead of placing a topmost `WS_EX_LAYERED` overlay over the focused window
+//! (which forces DWM to alpha-composite over the app's entire bounding rect and
+//! breaks z-order over menus/popups), this uses native `DwmSetWindowAttribute`
+//! (`DWMWA_BORDER_COLOR` + `DWMWA_WINDOW_CORNER_PREFERENCE`).
+//!
+//! Zero overlay windows, zero DWM overdraw, zero GPU/CPU overhead, and clean
+//! restoration to `DWMWA_COLOR_DEFAULT` on blur or shutdown.
+
+use std::ffi::c_void;
+use std::mem::size_of;
+
+use crate::theme::wallpaper::CaelestiaScheme;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
+};
+use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible, IsZoomed};
+
+/// Restores Windows' default border color (`DWMWA_COLOR_DEFAULT = 0xFFFFFFFF`).
+const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+
+/// `DWM_WINDOW_CORNER_PREFERENCE` values from `dwmapi.h`.
+const DWMWCP_DONOTROUND: u32 = 1;
+const DWMWCP_ROUND: u32 = 2;
+const DWMWCP_ROUNDSMALL: u32 = 3;
+
+/// Converts a Termielle `[B, G, R, A]` color to a Win32 `COLORREF` (`0x00BBGGRR`).
+#[inline]
+pub(crate) fn bgra_to_colorref(bgra: [u8; 4]) -> u32 {
+    u32::from(bgra[2]) | (u32::from(bgra[1]) << 8) | (u32::from(bgra[0]) << 16)
+}
+
+#[inline]
+fn corner_pref_for_radius(corner_radius_dp: u32) -> u32 {
+    if corner_radius_dp == 0 {
+        DWMWCP_DONOTROUND
+    } else if corner_radius_dp <= 6 {
+        DWMWCP_ROUNDSMALL
+    } else {
+        DWMWCP_ROUND
+    }
+}
+
+/// Applies native DWM active border colors without creating any overlay window.
+pub(crate) struct ActiveBorder {
+    last_target: Option<HWND>,
+    last_colorref: Option<u32>,
+    last_corner_pref: Option<u32>,
+}
+
+impl ActiveBorder {
+    pub(crate) fn new() -> windows::core::Result<Self> {
+        Ok(Self {
+            last_target: None,
+            last_colorref: None,
+            last_corner_pref: None,
+        })
+    }
+
+    pub(crate) fn hide(&mut self) {
+        if let Some(prev) = self.last_target.take() {
+            reset_border_color(prev);
+        }
+        self.last_colorref = None;
+        self.last_corner_pref = None;
+    }
+
+    /// Updates native DWM border color & corner rounding on `target`.
+    pub(crate) fn sync(
+        &mut self,
+        target: Option<HWND>,
+        enabled: bool,
+        border_width_dp: u32,
+        corner_radius_dp: u32,
+        scheme: CaelestiaScheme,
+    ) {
+        if !enabled || border_width_dp == 0 {
+            self.hide();
+            return;
+        }
+        let Some(target) = target else {
+            self.hide();
+            return;
+        };
+        unsafe {
+            if !IsWindow(Some(target)).as_bool()
+                || !IsWindowVisible(target).as_bool()
+                || IsIconic(target).as_bool()
+                || IsZoomed(target).as_bool()
+            {
+                self.hide();
+                return;
+            }
+        }
+
+        let colorref = bgra_to_colorref(scheme.accent);
+        let corner_pref = corner_pref_for_radius(corner_radius_dp);
+
+        if self.last_target == Some(target)
+            && self.last_colorref == Some(colorref)
+            && self.last_corner_pref == Some(corner_pref)
+        {
+            return;
+        }
+
+        if let Some(prev) = self.last_target {
+            if prev != target {
+                reset_border_color(prev);
+            }
+        }
+
+        set_border_color(target, colorref);
+        set_corner_preference(target, corner_pref);
+        self.last_target = Some(target);
+        self.last_colorref = Some(colorref);
+        self.last_corner_pref = Some(corner_pref);
+    }
+}
+
+impl Drop for ActiveBorder {
+    fn drop(&mut self) {
+        self.hide();
+    }
+}
+
+fn set_border_color(hwnd: HWND, colorref: u32) {
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&colorref as *const u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+    }
+}
+
+fn reset_border_color(hwnd: HWND) {
+    set_border_color(hwnd, DWMWA_COLOR_DEFAULT);
+}
+
+fn set_corner_preference(hwnd: HWND, pref: u32) {
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&pref as *const u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bgra_converts_to_win32_colorref_bgr() {
+        // BGRA [0xAA, 0xBB, 0xCC, 0xFF] => R=0xCC, G=0xBB, B=0xAA => 0x00AA_BBCC
+        assert_eq!(bgra_to_colorref([0xAA, 0xBB, 0xCC, 0xFF]), 0x00AA_BBCC);
+    }
+
+    #[test]
+    fn corner_radius_maps_to_dwm_preference() {
+        assert_eq!(corner_pref_for_radius(0), DWMWCP_DONOTROUND);
+        assert_eq!(corner_pref_for_radius(4), DWMWCP_ROUNDSMALL);
+        assert_eq!(corner_pref_for_radius(15), DWMWCP_ROUND);
+    }
+}

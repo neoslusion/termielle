@@ -1,0 +1,16 @@
+[package]
+name = "termielle-wm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Reads Hyprland's Lua config (hyprland.lua) by running it in an embedded Lua.
+lua = ["dep:mlua"]
+
+[dependencies]
+mlua = { version = "0.12", features = ["lua55", "vendored"], optional = true }
+regex-lite = "0.1"
+serde.workspace = true
+serde_json.workspace = true

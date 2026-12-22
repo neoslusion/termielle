@@ -1,0 +1,295 @@
+//! The settings in `config.json`.
+//!
+//! No struct here rejects unknown fields: files written while Termielle still
+//! had its macOS-style overlay hold many settings that no longer exist, and
+//! they must keep loading.
+
+use serde::{Deserialize, Serialize};
+
+/// Everything under `"island"`, the name the section has always had on disk.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IslandConfig {
+    pub bar: BarConfig,
+    pub launcher: LauncherConfig,
+    pub wm: WmConfig,
+}
+
+impl IslandConfig {
+    pub fn clamp(&mut self) {
+        self.launcher.clamp();
+        self.wm.clamp();
+    }
+}
+
+/// How the bar shares the screen with Windows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarConfig {
+    /// Keep maximized windows clear of the bar.
+    pub reserve_space: bool,
+    /// Hide the Windows taskbar while Termielle runs.
+    pub replace_taskbar: bool,
+}
+
+impl Default for BarConfig {
+    fn default() -> Self {
+        Self {
+            reserve_space: true,
+            replace_taskbar: true,
+        }
+    }
+}
+
+/// Which folders the launcher's file search covers.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LauncherConfig {
+    /// Extra folders to index for documents, in addition to the defaults.
+    pub extra_folders: Vec<String>,
+    /// Folder paths never indexed (prefix match, case-insensitive).
+    pub excluded_folders: Vec<String>,
+}
+
+impl LauncherConfig {
+    pub fn clamp(&mut self) {
+        for list in [&mut self.extra_folders, &mut self.excluded_folders] {
+            for path in list.iter_mut() {
+                *path = path.trim().to_string();
+            }
+            list.retain(|path| {
+                !path.is_empty() && path.len() <= 260 && !path.chars().any(char::is_control)
+            });
+            list.truncate(32);
+        }
+    }
+}
+
+/// Native Rust Hyprland-style tiling window manager settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WmConfig {
+    /// Enable automatic tiling, workspaces, and the keybinds.
+    pub enabled: bool,
+    /// Inner gap between adjacent tiled windows (logical pixels).
+    pub gaps_in: i32,
+    /// Outer gap between tiled windows and monitor work area edges (logical pixels).
+    pub gaps_out: i32,
+    /// Active window border width in logical pixels (0 hides border).
+    pub border_width: u32,
+    /// Active window border corner radius in logical pixels.
+    pub border_radius: u32,
+    /// Draw an out-of-process Hyprland gradient border around the focused window.
+    pub active_border: bool,
+    /// Width of the Caelestia left vertical bar in logical pixels (36..=72).
+    pub bar_width: u32,
+    /// Draw Caelestia's continuous outer rounded screen frame (`border.thickness` + concave corners).
+    pub outer_frame: bool,
+    /// Outer screen frame border thickness in logical pixels (0..=28, from `shell.json` `border.thickness`).
+    pub frame_thickness: u32,
+    /// Concave inner corner radius of the outer screen frame in logical pixels (0..=40, from `border.rounding`).
+    pub frame_rounding: u32,
+    /// Keep the Caelestia bar/frame visible above fullscreen windows (`shell.json` `general.showOverFullscreen`).
+    pub show_over_fullscreen: bool,
+    /// Caelestia's desktop clock (`shell.json` `background.desktopClock`); off by default.
+    pub desktop_clock: termielle_wm::dotfiles::DesktopClock,
+    /// Caelestia's audio visualiser on the desktop; off by default.
+    pub visualiser: termielle_wm::dotfiles::Visualiser,
+    /// Panels that open when the pointer touches their screen edge.
+    pub hover_panels: termielle_wm::dotfiles::HoverPanels,
+    /// What the mouse wheel does over the Caelestia bar.
+    pub bar_scroll: termielle_wm::dotfiles::BarScroll,
+    /// Launcher actions from Caelestia's `shell.json`.
+    pub launcher_actions: Vec<termielle_wm::dotfiles::LauncherActionDef>,
+    /// App icons under each workspace number in the Caelestia bar.
+    pub workspace_windows: termielle_wm::dotfiles::WorkspaceWindows,
+    /// The Caelestia launcher's width, row height and row count.
+    pub launcher_size: termielle_wm::dotfiles::LauncherSize,
+    /// Which short status toasts the Caelestia shell shows.
+    pub status_toasts: termielle_wm::dotfiles::StatusToasts,
+    /// The microphone level beside the volume in the pop-up (Caelestia's
+    /// `osd.enableMicrophone`, off by default there too).
+    pub osd_microphone: bool,
+    /// Forward Windows app notifications into the Caelestia shell. Off by
+    /// default: Windows has no change event for unpackaged apps, so it means
+    /// checking Action Center every 3 s, about ten times the idle CPU.
+    pub forward_toasts: bool,
+    /// The dynamic island at the top centre of the shell: clock, playing
+    /// track, notifications and level changes. On by default; while on, it
+    /// takes over the volume pill and the notification toasts.
+    pub dynamic_island: bool,
+    /// Status icons the Caelestia bar shows (`shell.json` `bar.statusIcons` ids).
+    pub status_icons: Vec<String>,
+    /// Built-in Caelestia color scheme name (`"caelestia"`, `"catppuccin-mocha"`, `"tokyonight"`,
+    /// `"gruvbox"`, `"nord"`, `"rosepine"`, `"dracula"`, `"everforest"`, `"dynamic"`). `None` prefers `scheme.json` then wallpaper.
+    pub scheme: Option<String>,
+    /// Live-watch `~/.config/hypr/`, `shell.json`, and `scheme.json` for instant hot-reload on save.
+    pub watch_dotfiles: bool,
+    /// Enable Hyprland-style `Alt` + Left-drag move/swap and `Alt` + Right-drag resize (`bindm`).
+    pub alt_mouse_drag: bool,
+    /// Startup commands imported from Hyprland `exec-once = ...` (run once when WM starts).
+    pub exec_once: Vec<String>,
+    /// Default layout strategy for workspaces (`dwindle`, `master`, `monocle`).
+    pub default_layout: termielle_wm::snapshot::LayoutMode,
+    /// Default split ratio for new Dwindle/Master splits (0.2..=0.8).
+    pub default_split_ratio: f32,
+    /// Remove outer gaps when a workspace contains only one tiled window.
+    pub no_gaps_when_only: bool,
+    /// Minimum number of workspace pills shown in the bar (1..=9).
+    pub workspace_count: u8,
+    /// Hyprland's `animations:enabled = false`, kept for the dotfile export.
+    pub minimal_animations: bool,
+    /// Primary WM modifier (`Alt`, `Win`, `Ctrl+Alt`).
+    pub modifier: String,
+    /// Terminal executable launched by `<Mod>+Enter`.
+    pub terminal: String,
+    /// Optional dual-tone gradient override for the active window border (BGRA pair),
+    /// typically imported from Hyprland's `general:col.active_border`.
+    pub active_border_colors: Option<([u8; 4], [u8; 4])>,
+    /// Custom per-app tiling / floating / workspace rules.
+    pub rules: Vec<termielle_wm::rules::WindowRule>,
+    /// Custom keybindings imported from `hyprland.conf` (empty uses built-in defaults).
+    pub keybinds: Vec<termielle_wm::dotfiles::Keybind>,
+    /// Live Hyprland + Caelestia dotfile synchronization settings.
+    pub dotfiles: DotfilesConfig,
+}
+
+/// Paths and translation flags for syncing Linux Hyprland + Caelestia dotfiles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DotfilesConfig {
+    /// Automatically sync configured dotfiles on startup and `--ctl sync-dotfiles`.
+    pub enabled: bool,
+    /// Path to `hyprland.conf` (auto-discovers `~/.config/hypr/hyprland.conf` if `None`).
+    pub hyprland_conf: Option<String>,
+    /// Path to Caelestia `shell.json` (auto-discovers `~/.config/caelestia/shell.json` if `None`).
+    pub caelestia_shell_json: Option<String>,
+    /// Path to Caelestia `scheme.json` (auto-discovers `~/.local/state/caelestia/scheme.json` if `None`).
+    pub caelestia_scheme_json: Option<String>,
+    /// Translate Hyprland `SUPER` bindings on Windows so they don't fight Windows' built-in Win shortcuts.
+    pub map_super_to_alt: bool,
+    /// Target Windows modifier when translating Hyprland `SUPER` (default: `"Win"`, intercepted via `WH_KEYBOARD_LL` so `Alt+*` stays free for terminals like `herdr`).
+    pub super_modifier: String,
+}
+
+impl Default for DotfilesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hyprland_conf: None,
+            caelestia_shell_json: None,
+            caelestia_scheme_json: None,
+            map_super_to_alt: true,
+            super_modifier: "Win".to_string(),
+        }
+    }
+}
+
+impl Default for WmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            gaps_in: 6,
+            gaps_out: 10,
+            border_width: 2,
+            border_radius: 15,
+            active_border: true,
+            bar_width: 48,
+            outer_frame: true,
+            frame_thickness: 10,
+            frame_rounding: 25,
+            show_over_fullscreen: false,
+            desktop_clock: termielle_wm::dotfiles::DesktopClock::default(),
+            visualiser: termielle_wm::dotfiles::Visualiser::default(),
+            status_icons: ["lockStatus", "audio", "network", "battery"].map(str::to_owned).to_vec(),
+            hover_panels: termielle_wm::dotfiles::HoverPanels::default(),
+            bar_scroll: termielle_wm::dotfiles::BarScroll::default(),
+            status_toasts: termielle_wm::dotfiles::StatusToasts::default(),
+            osd_microphone: false,
+            workspace_windows: termielle_wm::dotfiles::WorkspaceWindows::default(),
+            launcher_size: termielle_wm::dotfiles::LauncherSize::default(),
+            launcher_actions: Vec::new(),
+            forward_toasts: false,
+            dynamic_island: true,
+            scheme: None,
+            watch_dotfiles: true,
+            alt_mouse_drag: true,
+            exec_once: Vec::new(),
+            default_layout: termielle_wm::snapshot::LayoutMode::Dwindle,
+            default_split_ratio: 0.5,
+            no_gaps_when_only: false,
+            workspace_count: 5,
+            minimal_animations: true,
+            modifier: "Win".to_string(),
+            terminal: "wt.exe".to_string(),
+            active_border_colors: None,
+            rules: Vec::new(),
+            keybinds: Vec::new(),
+            dotfiles: DotfilesConfig::default(),
+        }
+    }
+}
+
+impl WmConfig {
+    pub fn clamp(&mut self) {
+        self.gaps_in = self.gaps_in.clamp(0, 64);
+        self.gaps_out = self.gaps_out.clamp(0, 96);
+        self.border_width = self.border_width.min(8);
+        self.border_radius = self.border_radius.min(24);
+        self.bar_width = self.bar_width.clamp(36, 72);
+        self.frame_thickness = self.frame_thickness.min(28);
+        self.frame_rounding = self.frame_rounding.min(40);
+        self.default_split_ratio = if self.default_split_ratio.is_finite() {
+            self.default_split_ratio.clamp(0.2, 0.8)
+        } else {
+            0.5
+        };
+        self.workspace_count = self.workspace_count.clamp(1, termielle_wm::MAX_WORKSPACES);
+        if self.modifier.trim().is_empty() {
+            self.modifier = "Win".to_string();
+        }
+        if self.dotfiles.super_modifier.trim().is_empty() {
+            self.dotfiles.super_modifier = "Win".to_string();
+        }
+        if self.terminal.trim().is_empty() {
+            self.terminal = "wt.exe".to_string();
+        }
+    }
+
+    pub fn to_tiling_settings(&self) -> termielle_wm::TilingSettings {
+        let mut settings = termielle_wm::TilingSettings {
+            enabled: self.enabled,
+            gaps_in: self.gaps_in,
+            gaps_out: self.gaps_out,
+            default_layout: self.default_layout,
+            default_split_ratio: self.default_split_ratio,
+            no_gaps_when_only: self.no_gaps_when_only,
+            workspace_count: self.workspace_count,
+            rules: self.rules.clone(),
+        };
+        settings.clamp();
+        settings
+    }
+}
+
+/// Apple's spring model (WWDC23 "Animate with springs"): converts a
+/// perceptual duration + bounce into physical stiffness/damping/mass so the
+/// pill morphs with the same organic overshoot as the iOS Dynamic Island.
+///
+/// - `stiffness = (2π / duration)²`
+/// - `damping = (1 - bounce) · 4π / duration` (bounce >= 0)
+#[derive(Clone, Copy, Debug)]
+pub struct SpringParams {
+    pub stiffness: f32,
+    pub damping: f32,
+}
+
+/// Derives spring parameters; `duration_ms` is the perceptual duration.
+pub fn spring_params(duration_ms: u32, bounce: f32) -> SpringParams {
+    let duration = (duration_ms.max(1) as f32) / 1000.0;
+    let bounce = bounce.clamp(0.0, 0.5);
+    SpringParams {
+        stiffness: (std::f32::consts::TAU / duration).powi(2),
+        damping: (1.0 - bounce) * 4.0 * std::f32::consts::PI / duration,
+    }
+}
