@@ -118,6 +118,13 @@ fn settings() -> Vec<Setting> {
         ),
         setting!(0, "Frame rounding", "/border/rounding", [0, 10, 25, 40], 25),
         setting!(
+            0,
+            "Transparency",
+            "/appearance/transparency/enabled",
+            on_off,
+            false
+        ),
+        setting!(
             1,
             "Workspaces shown",
             "/bar/workspaces/shown",

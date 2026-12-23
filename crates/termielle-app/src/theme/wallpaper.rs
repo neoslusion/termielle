@@ -198,6 +198,15 @@ pub(crate) fn current_wallpaper_path() -> Option<PathBuf> {
 /// Uses Windows Imaging Component (WIC) to decode any wallpaper format (JPEG/PNG/BMP/WebP)
 /// into a tiny 48x48 BGRA sample buffer.
 fn sample_wallpaper_bgra(path: &std::path::Path) -> Option<Vec<u8>> {
+    decode_scaled(path, |_, _| (48, 48)).map(|(_, _, pixels)| pixels)
+}
+
+/// Decodes the image at `path` to BGRA at the size `fit` gives for the
+/// image's own size. Returns that size and the pixels.
+pub(crate) fn decode_scaled(
+    path: &std::path::Path,
+    fit: impl FnOnce(u32, u32) -> (u32, u32),
+) -> Option<(u32, u32, Vec<u8>)> {
     let wide: Vec<u16> = path
         .as_os_str()
         .to_string_lossy()
@@ -219,10 +228,15 @@ fn sample_wallpaper_bgra(path: &std::path::Path) -> Option<Vec<u8>> {
     };
     let frame = unsafe { decoder.GetFrame(0).ok()? };
     let scaler = unsafe { factory.CreateBitmapScaler().ok()? };
-    const SAMPLE: u32 = 48;
+    let (mut iw, mut ih) = (0, 0);
+    unsafe { frame.GetSize(&mut iw, &mut ih).ok()? };
+    if iw == 0 || ih == 0 {
+        return None;
+    }
+    let (width, height) = fit(iw, ih);
     unsafe {
         scaler
-            .Initialize(&frame, SAMPLE, SAMPLE, WICBitmapInterpolationModeFant)
+            .Initialize(&frame, width, height, WICBitmapInterpolationModeFant)
             .ok()?;
     }
     let converter = unsafe { factory.CreateFormatConverter().ok()? };
@@ -238,14 +252,14 @@ fn sample_wallpaper_bgra(path: &std::path::Path) -> Option<Vec<u8>> {
             )
             .ok()?;
     }
-    let stride = SAMPLE * 4;
-    let mut pixels = vec![0u8; (stride * SAMPLE) as usize];
+    let stride = width * 4;
+    let mut pixels = vec![0u8; stride as usize * height as usize];
     unsafe {
         converter
             .CopyPixels(std::ptr::null(), stride, &mut pixels)
             .ok()?;
     }
-    Some(pixels)
+    Some((width, height, pixels))
 }
 
 /// Extracts the most vibrant dominant hue (degrees 0..360) from BGRA pixels using

@@ -89,6 +89,8 @@ pub struct WmConfig {
     pub frame_thickness: u32,
     /// Concave inner corner radius of the outer screen frame in logical pixels (0..=40, from `border.rounding`).
     pub frame_rounding: u32,
+    /// See-through, blurred panels (`shell.json` `appearance.transparency`); off by default.
+    pub transparency: termielle_wm::dotfiles::Transparency,
     /// Keep the Caelestia bar/frame visible above fullscreen windows (`shell.json` `general.showOverFullscreen`).
     pub show_over_fullscreen: bool,
     /// Caelestia's desktop clock (`shell.json` `background.desktopClock`); off by default.
@@ -198,6 +200,7 @@ impl Default for WmConfig {
             outer_frame: true,
             frame_thickness: 10,
             frame_rounding: 25,
+            transparency: termielle_wm::dotfiles::Transparency::default(),
             show_over_fullscreen: false,
             desktop_clock: termielle_wm::dotfiles::DesktopClock::default(),
             visualiser: termielle_wm::dotfiles::Visualiser::default(),

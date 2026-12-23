@@ -4,6 +4,7 @@
 
 pub(crate) mod agents;
 mod anim;
+mod backdrop;
 mod bar;
 mod brightness;
 mod character;
@@ -124,6 +125,7 @@ struct ShellParams {
     outer_frame: bool,
     frame_thickness: u32,
     frame_rounding: u32,
+    transparency: termielle_wm::dotfiles::Transparency,
     show_over_fullscreen: bool,
     reserve_space: bool,
     watch_dotfiles: bool,
@@ -154,6 +156,7 @@ impl ShellParams {
                 cfg.wm.frame_rounding,
                 cfg.wm.border_radius,
             ),
+            transparency: cfg.wm.transparency,
             show_over_fullscreen: cfg.wm.show_over_fullscreen,
             reserve_space: cfg.bar.reserve_space,
             watch_dotfiles: cfg.wm.watch_dotfiles && cfg.wm.dotfiles.enabled,
@@ -360,6 +363,7 @@ pub(crate) fn with_game_mode(island: &IslandConfig) -> std::borrow::Cow<'_, Isla
     wm.border_radius = 0;
     wm.frame_rounding = 0;
     wm.minimal_animations = true;
+    wm.transparency.enabled = false;
     std::borrow::Cow::Owned(out)
 }
 
@@ -642,6 +646,7 @@ impl Shell {
         if let Err(error) = watch_volume(&mut volume_watcher, volume_notify.clone()) {
             eprintln!("volume change events unavailable: {error}");
         }
+        backdrop::set_look(params.transparency);
         let dash = DashboardDrawer::new().ok();
         Self {
             params,
@@ -1482,6 +1487,8 @@ impl Shell {
                         self.watcher.reset();
                     }
                     self.params = *next;
+                    backdrop::set_look(self.params.transparency);
+                    let _ = self.services.refresh();
                     self.sync_mic_watch();
                     self.sync_net_watch();
                     self.sync_now_playing();
@@ -1890,6 +1897,9 @@ impl Shell {
             if seen.is_some() && seen != self.wallpaper_seen {
                 theming::spawn_wallpaper_changed();
             }
+        }
+        if backdrop::refresh_wallpaper() {
+            self.render(Changes::NONE);
         }
     }
 

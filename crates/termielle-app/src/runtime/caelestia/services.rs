@@ -79,7 +79,7 @@ pub(super) struct Clock {
 }
 
 impl Clock {
-    fn now() -> Self {
+    pub(super) fn now() -> Self {
         let st = unsafe { GetLocalTime() };
         Self {
             hour: st.wHour,
@@ -146,7 +146,7 @@ pub(super) struct SystemStats {
 }
 
 impl SystemStats {
-    fn read() -> Self {
+    pub(super) fn read() -> Self {
         let mut stats = Self::default();
         let mut mem = MEMORYSTATUSEX {
             dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -207,7 +207,7 @@ impl Services {
             fullscreen: foreground_fullscreen(monitor),
             others: other_monitors(),
             panel: pointer_monitor_geometry(),
-            scheme: crate::theme::wallpaper::current_scheme(false),
+            scheme: super::backdrop::styled(crate::theme::wallpaper::current_scheme(false)),
             wm: wm::latest_snapshot(),
             clock: Clock::now(),
             system: SystemStats::read(),
@@ -237,7 +237,7 @@ impl Services {
             Changes::SCREEN | Changes::FULLSCREEN,
             &mut changes,
         );
-        let scheme = crate::theme::wallpaper::current_scheme(false);
+        let scheme = super::backdrop::styled(crate::theme::wallpaper::current_scheme(false));
         update(&mut self.scheme, scheme, Changes::SCHEME, &mut changes);
         let snap = wm::latest_snapshot();
         update(&mut self.wm, snap, Changes::WM, &mut changes);

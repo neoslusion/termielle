@@ -79,9 +79,16 @@ pub(super) fn danger(scheme: CaelestiaScheme) -> [u8; 4] {
     }
 }
 
+/// The background of the bar, frame and panels: see-through when the look
+/// asks for it, else at least `solid` opaque.
+pub(super) fn tint(scheme: CaelestiaScheme, solid: u8) -> [u8; 4] {
+    let [b, g, r, a] = scheme.bar_tint;
+    let see_through = super::backdrop::is_on();
+    [b, g, r, if see_through { a } else { a.max(solid) }]
+}
+
 pub(super) fn panel(f: &mut FrameBuffer, w: u32, h: u32, scheme: CaelestiaScheme) {
-    let [b, g, r, _] = scheme.bar_tint;
-    draw_rounded_rect(f, 0, 0, w, h, PANEL_RADIUS, [b, g, r, 250], CLEAR);
+    draw_rounded_rect(f, 0, 0, w, h, PANEL_RADIUS, tint(scheme, 250), CLEAR);
 }
 
 pub(super) fn fill(f: &mut FrameBuffer, (x, y, w, h): Rect, radius: u32, color: [u8; 4]) {

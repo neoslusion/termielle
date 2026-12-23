@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::time::Instant;
 
+use super::backdrop;
 use super::character::Character;
 use super::frame::{Corner, paint_concave_corner};
 use super::ui::{self, icon};
@@ -244,6 +245,8 @@ pub(crate) struct Island {
     character: Character,
     /// Whether the island is laid out with the character.
     with_character: bool,
+    /// [`backdrop::generation`] it was drawn with.
+    backdrop: u64,
     /// The island without the character, once settled.
     base: FrameBuffer,
     /// Current width, height and radius in dp; springs toward the view's size.
@@ -302,6 +305,7 @@ impl Island {
             view,
             character: Character::new(),
             with_character: false,
+            backdrop: 0,
             base: FrameBuffer::default(),
             spring: None,
             last_step: Instant::now(),
@@ -372,6 +376,7 @@ impl Island {
         let with_character = self.character.frame().is_some();
         let moved = self.placement != Some(placement)
             || self.scheme != scheme
+            || self.backdrop != backdrop::generation()
             || self.with_character != with_character;
         if view == self.view && !moved && self.shown {
             return self.is_animating();
@@ -404,6 +409,7 @@ impl Island {
         self.with_character = with_character;
         self.placement = Some(placement);
         self.scheme = scheme;
+        self.backdrop = backdrop::generation();
         self.present();
         self.is_animating()
     }
@@ -525,8 +531,7 @@ impl Island {
         );
         self.frame.resize_cleared(w_px.max(1), h_px.max(1), scale);
         // The frame's own colours, so the island reads as part of it.
-        let mut bg = self.scheme.bar_tint;
-        bg[3] = bg[3].max(236);
+        let bg = ui::tint(self.scheme, 236);
         let r = r.min(h / 2);
         if attached {
             // Square top flush with the frame band, rounded bottom.
@@ -593,10 +598,19 @@ impl Island {
             rect.bottom += oy;
         }
 
+        let origin = self.origin(placement);
+        backdrop::under_wallpaper(&mut self.frame, origin, placement.monitor);
         if self.spring.is_none() && room > 0 {
             self.base.clone_from(&self.frame);
         }
         self.show_frame();
+    }
+
+    fn origin(&self, placement: Placement) -> (i32, i32) {
+        (
+            placement.centre_x() - self.frame.width as i32 / 2,
+            placement.top_y(),
+        )
     }
 
     /// Puts the drawn frame on screen, with the character over it.
@@ -624,11 +638,7 @@ impl Island {
                 );
             }
         }
-        let (x, y) = (
-            placement.centre_x() - self.frame.width as i32 / 2,
-            placement.top_y(),
-        );
-        let _ = present_layered(self.hwnd, &self.frame, (x, y), 255);
+        let _ = present_layered(self.hwnd, &self.frame, self.origin(placement), 255);
         if !self.shown {
             unsafe {
                 let _ = SetWindowPos(
@@ -942,6 +952,7 @@ mod tests {
             view,
             character: Character::new(),
             with_character: false,
+            backdrop: 0,
             base: FrameBuffer::default(),
             spring: None,
             last_step: Instant::now(),

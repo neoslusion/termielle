@@ -13,6 +13,7 @@
 //! layered overlay windows above it, while preserving the exact pixel-perfect
 //! Caelestia concave rounded frame look.
 
+use super::backdrop;
 use crate::animation::FrameBuffer;
 use crate::runtime::layered::present_layered;
 use crate::theme::wallpaper::CaelestiaScheme;
@@ -48,6 +49,7 @@ struct FrameKey {
     thickness_px: u32,
     rounding_px: u32,
     tint: [u8; 4],
+    backdrop: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +100,8 @@ impl Piece {
         }
     }
 
-    fn present(&mut self, buf: &FrameBuffer, x: i32, y: i32) {
+    fn present(&mut self, buf: &mut FrameBuffer, monitor: RECT, x: i32, y: i32) {
+        backdrop::under_wallpaper(buf, (x, y), monitor);
         let _ = present_layered(self.hwnd, buf, (x, y), 255);
         if !self.visible {
             unsafe {
@@ -210,14 +213,14 @@ impl OuterFrame {
         let rounding_px = (rounding_dp as f32 * scale).round() as u32;
 
         // Keep frame opaque enough to match Caelestia's crisp architectural border.
-        let mut tint = scheme.bar_tint;
-        tint[3] = tint[3].max(236);
+        let tint = super::ui::tint(scheme, 236);
         let key = FrameKey {
             monitor,
             left_px,
             thickness_px,
             rounding_px,
             tint,
+            backdrop: backdrop::generation(),
         };
         if self.visible && self.last_key == Some(key) {
             return;
@@ -241,8 +244,12 @@ impl OuterFrame {
         // 1. Top bezel strip
         if in_t > 0 && hstrip_w > 0 {
             paint_bezel_strip(&mut self.scratch, hstrip_w, in_t, scale, tint);
-            self.top
-                .present(&self.scratch, monitor.left + hstrip_x as i32, monitor.top);
+            self.top.present(
+                &mut self.scratch,
+                monitor,
+                monitor.left + hstrip_x as i32,
+                monitor.top,
+            );
         } else {
             self.top.hide();
         }
@@ -252,7 +259,8 @@ impl OuterFrame {
         if bot_h > 0 && hstrip_w > 0 {
             paint_bezel_strip(&mut self.scratch, hstrip_w, bot_h, scale, tint);
             self.bottom.present(
-                &self.scratch,
+                &mut self.scratch,
+                monitor,
                 monitor.left + hstrip_x as i32,
                 monitor.top + in_b as i32,
             );
@@ -266,7 +274,8 @@ impl OuterFrame {
         if right_w > 0 && vstrip_h > 0 {
             paint_bezel_strip(&mut self.scratch, right_w, vstrip_h, scale, tint);
             self.right.present(
-                &self.scratch,
+                &mut self.scratch,
+                monitor,
                 monitor.left + in_r as i32,
                 monitor.top + in_t as i32,
             );
@@ -277,8 +286,12 @@ impl OuterFrame {
         // 4. Left bezel strip (only when vertical bar is off)
         if !has_vertical_bar && in_l > 0 && vstrip_h > 0 {
             paint_bezel_strip(&mut self.scratch, in_l, vstrip_h, scale, tint);
-            self.left
-                .present(&self.scratch, monitor.left, monitor.top + in_t as i32);
+            self.left.present(
+                &mut self.scratch,
+                monitor,
+                monitor.left,
+                monitor.top + in_t as i32,
+            );
         } else {
             self.left.hide();
         }
@@ -311,7 +324,7 @@ impl OuterFrame {
             ];
             for (idx, (corner, x, y)) in specs.into_iter().enumerate() {
                 paint_concave_corner(&mut self.scratch, sz, r, scale, corner, tint);
-                self.corners[idx].present(&self.scratch, x, y);
+                self.corners[idx].present(&mut self.scratch, monitor, x, y);
             }
         } else {
             for c in &mut self.corners {

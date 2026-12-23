@@ -20,7 +20,7 @@ use super::settings::SettingsDrawer;
 use super::sidebar::SidebarDrawer;
 use super::weather::{Day, Weather};
 use super::window_info::WindowInfoDrawer;
-use super::{notifications, weather};
+use super::{backdrop, notifications, weather};
 use crate::animation::FrameBuffer;
 use crate::bar::volume::VolumeSnapshot;
 use crate::tasks::{MediaInfo, MediaTimeline, RepeatMode, ThumbBitmap};
@@ -68,7 +68,32 @@ fn previews() {
         let out = dir.join(mode);
         std::fs::create_dir_all(&out).unwrap();
         render_all(&out, light);
+        render_see_through(&out, light);
     }
+}
+
+/// The dashboard and quick settings over bright stripes, blurred.
+fn render_see_through(dir: &Path, light: bool) {
+    backdrop::set_look(termielle_wm::dotfiles::Transparency {
+        enabled: true,
+        ..Default::default()
+    });
+    let scheme = backdrop::styled(scheme_from_hue(268.0, light));
+    let mut dash = DashboardDrawer::new().unwrap();
+    dash.user_host = "user@desktop".to_owned();
+    dash.win.anim.open();
+    dash.win.backdrop = backdrop::PanelBackdrop::sample(MONITOR);
+    let (clock, system) = (Clock::now(), SystemStats::read());
+    let snap = WmSnapshot::default();
+    dash.render(MONITOR, SCALE, 48, 10, &snap, scheme, clock, system);
+    save(dir, "glass_dash", &dash.win.frame);
+
+    let mut qs = QuickSettingsDrawer::new().unwrap();
+    qs.win.anim.open();
+    qs.win.backdrop = backdrop::PanelBackdrop::sample(MONITOR);
+    qs.render(MONITOR, SCALE, 48, 10, scheme, None);
+    save(dir, "glass_quick_settings", &qs.win.frame);
+    backdrop::set_look(Default::default());
 }
 
 fn render_all(dir: &Path, light: bool) {

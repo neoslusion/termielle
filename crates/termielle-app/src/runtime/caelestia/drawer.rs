@@ -11,6 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::anim::{DrawerAnimator, slide_offset_px};
+use super::backdrop::PanelBackdrop;
 use crate::animation::FrameBuffer;
 use crate::runtime::layered::present_layered;
 
@@ -18,6 +19,7 @@ pub(super) struct Drawer {
     pub(super) hwnd: HWND,
     pub(super) anim: DrawerAnimator,
     pub(super) frame: FrameBuffer,
+    pub(super) backdrop: PanelBackdrop,
     /// Top-left corner at rest, in device pixels.
     pub(super) origin: (i32, i32),
     pub(super) scale: f32,
@@ -60,6 +62,7 @@ impl Drawer {
             hwnd,
             anim: DrawerAnimator::default(),
             frame: FrameBuffer::default(),
+            backdrop: PanelBackdrop::default(),
             origin: (0, 0),
             scale: 1.0,
             slide,
@@ -76,6 +79,9 @@ impl Drawer {
     /// Shows the redrawn image at `origin`, slid by the current glide.
     pub(super) fn present(&mut self, origin: (i32, i32)) -> bool {
         self.origin = origin;
+        if self.anim.is_active() {
+            self.backdrop.put_under(&mut self.frame, origin);
+        }
         let animating = self.glide();
         if self.anim.is_active() {
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
@@ -106,6 +112,7 @@ impl Drawer {
     pub(super) fn hide(&mut self) {
         self.anim.snap_closed();
         self.frame = FrameBuffer::default();
+        self.backdrop.clear();
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
     }
 }

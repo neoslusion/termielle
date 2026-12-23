@@ -345,6 +345,7 @@ pub(crate) struct CaelestiaLauncher {
     results: Vec<LauncherEntry>,
     row_hits: Vec<RowHit>,
     frame: FrameBuffer,
+    backdrop: super::backdrop::PanelBackdrop,
     /// Wallpaper images, listed once per opening on the first `>wallpaper`.
     walls: Option<Vec<PathBuf>>,
     /// Wallpaper thumbnails by path; `None` while loading or when Windows
@@ -453,6 +454,7 @@ impl CaelestiaLauncher {
             results: Vec::new(),
             row_hits: Vec::new(),
             frame: FrameBuffer::default(),
+            backdrop: Default::default(),
             walls: None,
             user_actions: Vec::new(),
             thumbs: Arc::new(Mutex::new(HashMap::new())),
@@ -540,6 +542,7 @@ impl CaelestiaLauncher {
         if s.just_closed || !s.active {
             // Fully closed: free the image; the next open redraws it.
             self.frame = FrameBuffer::default();
+            self.backdrop.clear();
             self.release_thumbs();
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -649,6 +652,7 @@ impl CaelestiaLauncher {
         self.previous_fg = None;
         self.anim.snap_closed();
         self.frame = FrameBuffer::default();
+        self.backdrop.clear();
         self.release_thumbs();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -1128,6 +1132,7 @@ impl CaelestiaLauncher {
             scheme,
         );
         self.target_origin = (win_x, win_y);
+        self.backdrop.put_under(&mut self.frame, (win_x, win_y));
         let s = self.anim.sample();
         let dy = slide_offset_px(s.progress, LAUNCHER_SLIDE_DP, scale);
         let _ = present_layered(self.hwnd, &self.frame, (win_x, win_y + dy), s.alpha);
@@ -1821,6 +1826,7 @@ mod tests {
             results: Vec::new(),
             row_hits: Vec::new(),
             frame: FrameBuffer::default(),
+            backdrop: Default::default(),
             walls: None,
             // Fake apps have no shell item: their icon counts as already read.
             thumbs: Arc::new(Mutex::new(HashMap::from([(

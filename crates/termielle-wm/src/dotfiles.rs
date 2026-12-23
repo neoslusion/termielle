@@ -193,6 +193,45 @@ impl Default for WorkspaceWindows {
     }
 }
 
+/// See-through, blurred panels: `shell.json` `appearance.transparency`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Transparency {
+    pub enabled: bool,
+    /// Opacity of the bar, frame and panels.
+    pub base: f32,
+    /// Opacity of the cards on them.
+    pub layers: f32,
+}
+
+impl Default for Transparency {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base: 0.85,
+            layers: 0.4,
+        }
+    }
+}
+
+impl Transparency {
+    /// Within values that keep the panels visible.
+    pub fn clamped(self) -> Self {
+        let within = |v: f32, low: f32, default: f32| {
+            if v.is_finite() {
+                v.clamp(low, 1.0)
+            } else {
+                default
+            }
+        };
+        Self {
+            enabled: self.enabled,
+            base: within(self.base, 0.2, 0.85),
+            layers: within(self.layers, 0.0, 0.4),
+        }
+    }
+}
+
 /// The launcher's size, in logical pixels: Caelestia's `shell-tokens.json`
 /// `sizes.launcher.itemWidth` / `itemHeight` and `shell.json` `launcher.maxShown`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,6 +330,7 @@ pub struct DotfileImport {
     pub border_radius: Option<u32>,
     pub frame_thickness: Option<u32>,
     pub frame_rounding: Option<u32>,
+    pub transparency: Option<Transparency>,
     pub show_over_fullscreen: Option<bool>,
     pub active_border_colors: Option<([u8; 4], [u8; 4])>,
     pub default_layout: Option<LayoutMode>,
@@ -696,6 +736,11 @@ pub fn parse_caelestia_shell_str(json: &str) -> Result<DotfileImport, String> {
 
     // `appearance.anim.durations.scale`
     if let Some(app) = root.get("appearance") {
+        if let Some(value) = app.get("transparency") {
+            out.transparency = serde_json::from_value::<Transparency>(value.clone())
+                .ok()
+                .map(Transparency::clamped);
+        }
         if let Some(scale) = app
             .pointer("/anim/durations/scale")
             .and_then(serde_json::Value::as_f64)
@@ -999,6 +1044,7 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
     take_opt!(border_radius);
     take_opt!(frame_thickness);
     take_opt!(frame_rounding);
+    take_opt!(transparency);
     take_opt!(show_over_fullscreen);
     take_opt!(active_border_colors);
     take_opt!(default_layout);
@@ -2417,6 +2463,15 @@ bind = $mainMod, Space, exec, caelestia shell drawers toggle launcher
         let parsed = parse_caelestia_shell_str(shell).expect("parse shell.json");
         assert_eq!(parsed.frame_thickness, Some(10));
         assert_eq!(parsed.frame_rounding, Some(16));
+        assert_eq!(
+            parsed.transparency,
+            Some(Transparency {
+                enabled: true,
+                base: 0.85,
+                layers: 0.4
+            }),
+            "missing values keep Caelestia's defaults"
+        );
         assert_eq!(parsed.workspace_count, Some(7));
         assert_eq!(parsed.minimal_animations, Some(true));
         assert_eq!(parsed.terminal.as_deref(), Some("foot"));

@@ -14,6 +14,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use super::backdrop;
 use super::popout::PopoutKind;
 use super::services::{Clock, SystemStats};
 use super::ui::{self, icon};
@@ -236,6 +237,7 @@ struct BarKey {
     icons: StatusIcons,
     locks: (bool, bool),
     window_icons: u64,
+    backdrop: u64,
 }
 
 /// Manages the interactive 1:1 Caelestia left vertical bar + `ABE_LEFT` AppBar reservation.
@@ -626,6 +628,7 @@ impl VerticalBar {
             icons,
             locks: self.locks,
             window_icons: super::window_icons::generation(),
+            backdrop: backdrop::generation(),
         };
         if !animating && self.visible && self.last_key.as_ref() == Some(&key) {
             return false;
@@ -639,8 +642,7 @@ impl VerticalBar {
         self.frame.scale = scale;
         self.frame.pixels_pbgra.resize(total, 0);
 
-        let mut bg = scheme.bar_tint;
-        bg[3] = bg[3].max(236);
+        let bg = ui::tint(scheme, 236);
         let a_f = f32::from(bg[3]) / 255.0;
         let premul_bg = [
             (f32::from(bg[0]) * a_f).round() as u8,
@@ -1209,7 +1211,9 @@ impl VerticalBar {
             }
         }
 
-        let _ = present_layered(self.hwnd, &self.frame, (monitor.left, monitor.top), 255);
+        let origin = (monitor.left, monitor.top);
+        backdrop::under_wallpaper(&mut self.frame, origin, monitor);
+        let _ = present_layered(self.hwnd, &self.frame, origin, 255);
         if !self.visible {
             unsafe {
                 let _ = SetWindowPos(
