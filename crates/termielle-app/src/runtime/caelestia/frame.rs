@@ -45,9 +45,8 @@ unsafe extern "system" fn frame_wndproc(
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FrameKey {
     monitor: RECT,
-    left_px: u32,
-    thickness_px: u32,
-    rounding_px: u32,
+    opening: RECT,
+    radius: u32,
     tint: [u8; 4],
     backdrop: u64,
 }
@@ -131,6 +130,35 @@ impl Drop for Piece {
     }
 }
 
+/// The desktop left open by the bar and frame, within `monitor`, and the
+/// radius of its corners, in pixels.
+pub(super) fn opening(
+    monitor: RECT,
+    scale: f32,
+    left_inset_dp: u32,
+    thickness_dp: u32,
+    rounding_dp: u32,
+) -> (RECT, u32) {
+    let px = |dp: u32| (dp as f32 * scale).round() as i32;
+    let w = (monitor.right - monitor.left).max(1);
+    let h = (monitor.bottom - monitor.top).max(1);
+    let thickness = px(thickness_dp);
+    let left = px(left_inset_dp).max(thickness).min(w * 2 / 5);
+    let top = thickness.min(h * 2 / 5);
+    let right = (w - thickness).max(left + 2);
+    let bottom = (h - thickness).max(top + 2);
+    let radius = px(rounding_dp)
+        .min((right - left) / 2)
+        .min((bottom - top) / 2);
+    let opening = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    (opening, radius as u32)
+}
+
 /// Manages the click-through concave rounded outer screen frame using only
 /// thin perimeter strips and 4 tiny corner windows (zero fullscreen overlay).
 pub(crate) struct OuterFrame {
@@ -204,21 +232,14 @@ impl OuterFrame {
             self.hide();
             return;
         }
-        let w = (monitor.right - monitor.left).max(1) as u32;
-        let h = (monitor.bottom - monitor.top).max(1) as u32;
-        let thickness_px = (thickness_dp as f32 * scale).round() as u32;
-        let left_px = (left_inset_dp as f32 * scale)
-            .round()
-            .max(thickness_px as f32) as u32;
-        let rounding_px = (rounding_dp as f32 * scale).round() as u32;
+        let (opening, r) = opening(monitor, scale, left_inset_dp, thickness_dp, rounding_dp);
 
         // Keep frame opaque enough to match Caelestia's crisp architectural border.
         let tint = super::ui::tint(scheme, 236);
         let key = FrameKey {
             monitor,
-            left_px,
-            thickness_px,
-            rounding_px,
+            opening,
+            radius: r,
             tint,
             backdrop: backdrop::generation(),
         };
@@ -226,18 +247,14 @@ impl OuterFrame {
             return;
         }
 
-        // Inner open desktop rectangle in monitor-local coordinates.
-        let in_l = left_px.min(w.saturating_mul(2) / 5);
-        let in_t = thickness_px.min(h.saturating_mul(2) / 5);
-        let in_r = w.saturating_sub(thickness_px).max(in_l + 2);
-        let in_b = h.saturating_sub(thickness_px).max(in_t + 2);
-        let inner_w = in_r.saturating_sub(in_l);
-        let inner_h = in_b.saturating_sub(in_t);
-        let r = rounding_px.min(inner_w / 2).min(inner_h / 2);
+        let w = (monitor.right - monitor.left).max(1) as u32;
+        let h = (monitor.bottom - monitor.top).max(1) as u32;
+        let [in_l, in_t, in_r, in_b] =
+            [opening.left, opening.top, opening.right, opening.bottom].map(|v| v as u32);
 
-        // When the vertical bar occupies the left edge (`left_px > thickness_px`),
-        // let the bar own `[0..in_l]` cleanly so top/bottom/left strips never overlap it.
-        let has_vertical_bar = left_px > thickness_px;
+        // When the vertical bar occupies the left edge, let it own `[0..in_l]`
+        // cleanly so top/bottom/left strips never overlap it.
+        let has_vertical_bar = in_l > in_t;
         let hstrip_x = if has_vertical_bar { in_l } else { 0 };
         let hstrip_w = w.saturating_sub(hstrip_x);
 

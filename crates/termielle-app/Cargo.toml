@@ -13,11 +13,14 @@ termielle-ipc = { path = "../termielle-ipc" }
 termielle-wm = { path = "../termielle-wm", features = ["lua"] }
 thiserror.workspace = true
 windows-future.workspace = true
+windows-numerics.workspace = true
 windows-core = "0.62.2"
 windows = { workspace = true, features = [
   "Win32_Devices_Display",
   "Win32_Foundation",
   "Win32_Globalization",
+  "Win32_Graphics_Direct2D",
+  "Win32_Graphics_Direct2D_Common",
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D11",
   "Win32_Graphics_Dxgi",

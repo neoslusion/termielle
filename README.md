@@ -97,7 +97,7 @@ example `--ctl workspace 3` or `--ctl dispatch movefocus l`.
 
 Put files in `Pictures\Wallpapers\Live`:
 
-- **A video or GIF** (`.mp4`, `.webm`, `.mkv`, `.mov`, `.wmv`, `.avi`, `.gif`) plays on the desktop, muted, while plugged in. It pauses while windows cover every monitor. If there are several, the first by name plays.
+- **A video or GIF** (`.mp4`, `.webm`, `.mkv`, `.mov`, `.wmv`, `.avi`, `.gif`) plays on the desktop, muted, while plugged in. It pauses while windows cover every monitor. With `appearance.transparency` on, the bar and border blur it live. If there are several, the first by name plays.
 - **Pictures named `morning`, `day`, `evening` and `night`** become the Windows wallpaper from 6:00, 10:00, 17:00 and 19:00. They are what you see on battery. One or two are enough.
 
 Remove the files to stop.

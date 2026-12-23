@@ -46,7 +46,10 @@ thread_local! {
     static WALLPAPER: RefCell<Option<Stamp>> = const { RefCell::new(None) };
     /// A picture of the moving wallpaper, while that is in use.
     static LIVE: RefCell<Option<LivePicture>> = const { RefCell::new(None) };
+    /// The player shows the moving wallpaper blurred behind the bar and frame.
+    static LIVE_BEHIND: Cell<bool> = const { Cell::new(false) };
     static GENERATION: Cell<u64> = const { Cell::new(0) };
+    static ISLAND_GENERATION: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Sets the look of everything this thread draws.
@@ -75,15 +78,36 @@ pub(super) fn styled(mut scheme: CaelestiaScheme) -> CaelestiaScheme {
     scheme
 }
 
-/// Changes when surfaces over the wallpaper need a redraw.
+/// Changes when the bar and frame need a redraw.
 pub(super) fn generation() -> u64 {
     GENERATION.get()
 }
 
+/// Changes when the island needs a redraw.
+pub(super) fn island_generation() -> u64 {
+    ISLAND_GENERATION.get()
+}
+
 /// Sets the picture that stands for the moving wallpaper; `None` goes back to
-/// Windows' own. Shows after the next [`refresh_wallpaper`].
-pub(super) fn set_live(picture: Option<LivePicture>) {
+/// Windows' own. With `behind`, the player shows the wallpaper blurred behind
+/// the bar and frame, so they only need to be see-through. The island also
+/// lies over windows, so it always uses the picture.
+pub(super) fn set_live(picture: Option<LivePicture>, behind: bool) {
+    let same = LIVE.with_borrow(|old| match (old, &picture) {
+        (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+        (None, None) => true,
+        _ => false,
+    });
+    let moved = LIVE_BEHIND.replace(behind) != behind;
+    if same && !moved {
+        return;
+    }
     LIVE.set(picture);
+    WALLPAPERS.with_borrow_mut(Vec::clear);
+    ISLAND_GENERATION.set(ISLAND_GENERATION.get() + 1);
+    if moved || !behind {
+        GENERATION.set(GENERATION.get() + 1);
+    }
 }
 
 /// Looks for a new wallpaper; returns whether surfaces need a redraw.
@@ -100,16 +124,13 @@ pub(super) fn refresh_wallpaper() -> bool {
     if changed {
         WALLPAPERS.with_borrow_mut(Vec::clear);
         GENERATION.set(GENERATION.get() + 1);
+        ISLAND_GENERATION.set(ISLAND_GENERATION.get() + 1);
     }
     changed
 }
 
-/// The moving wallpaper, else Windows' wallpaper image, or its own copy when
-/// the original is gone.
+/// Windows' wallpaper image, or its own copy when the original is gone.
 fn wallpaper_stamp() -> Option<Stamp> {
-    if let Some(live) = LIVE.with_borrow(|l| l.as_ref().map(|l| l.0.clone())) {
-        return Some(live);
-    }
     let path = wallpaper::current_wallpaper_path().or_else(|| {
         let copy = PathBuf::from(std::env::var_os("APPDATA")?)
             .join(r"Microsoft\Windows\Themes\TranscodedWallpaper");
@@ -119,8 +140,16 @@ fn wallpaper_stamp() -> Option<Stamp> {
     Some((path, modified))
 }
 
-/// Puts the blurred wallpaper of `monitor` under `frame`, shown at `origin`.
+/// Puts the blurred wallpaper of `monitor` under `frame`, a part of the bar or
+/// frame shown at `origin`, unless the player shows it there itself.
 pub(super) fn under_wallpaper(frame: &mut FrameBuffer, origin: (i32, i32), monitor: RECT) {
+    if !LIVE_BEHIND.get() {
+        under_island(frame, origin, monitor);
+    }
+}
+
+/// The same for the island.
+pub(super) fn under_island(frame: &mut FrameBuffer, origin: (i32, i32), monitor: RECT) {
     if !is_on() {
         return;
     }

@@ -10,21 +10,24 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::RECT;
 use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
 use windows::core::PCWSTR;
 
 use super::backdrop::{LivePicture, Stamp};
 use super::{push_notification, theming};
 use crate::animation::FrameBuffer;
+use crate::live_wallpaper::{self, Screen};
 
 const MOVING: [&str; 8] = ["mp4", "m4v", "mov", "wmv", "webm", "mkv", "avi", "gif"];
 const STILL: [&str; 5] = ["jpg", "jpeg", "png", "bmp", "webp"];
 /// How long a covered player only pauses before it ends and frees its memory.
 const COVERED_LIMIT: Duration = Duration::from_secs(60);
+
+type PictureSlot = Arc<Mutex<Option<LivePicture>>>;
 
 /// The files in the folder that are of use.
 #[derive(Debug, Default, PartialEq)]
@@ -46,8 +49,11 @@ pub(super) struct LiveWallpaper {
     still: Option<PathBuf>,
     /// Whether the last [`sync`](Self::sync) allowed a moving wallpaper.
     allowed: bool,
-    /// A picture of the moving file, read on another thread.
-    picture: Arc<Mutex<Option<LivePicture>>>,
+    /// The player is about to go, and the bar and frame draw without it.
+    ending: bool,
+    /// The latest picture of the moving file, filled from other threads: a
+    /// thumbnail at first, then what the player sends.
+    picture: PictureSlot,
 }
 
 impl LiveWallpaper {
@@ -58,7 +64,7 @@ impl LiveWallpaper {
             if let Some(moving) = files.moving.clone() {
                 let slot = self.picture.clone();
                 std::thread::spawn(move || {
-                    let picture = read_picture(&moving.0).map(|p| Arc::new((moving, p)));
+                    let picture = thumbnail(&moving.0).map(|p| Arc::new((moving, p)));
                     *slot.lock().unwrap_or_else(|e| e.into_inner()) = picture;
                 });
             }
@@ -73,8 +79,8 @@ impl LiveWallpaper {
         }
     }
 
-    /// What the bar and frame blur in place of Windows' wallpaper. It stays
-    /// while the player rests, so their colours do not jump.
+    /// A picture of the moving wallpaper, to blur in place of Windows' own. It
+    /// stays while the player rests, so colours do not jump.
     pub(super) fn picture(&self) -> Option<LivePicture> {
         let moving = self.files.moving.as_ref().filter(|_| self.allowed)?;
         if self.failed.as_ref() == Some(moving) {
@@ -84,8 +90,17 @@ impl LiveWallpaper {
         picture.clone().filter(|p| p.0 == *moving)
     }
 
-    /// Plays on `monitors` while `allowed`; pauses while they are `covered`.
-    pub(super) fn sync(&mut self, allowed: bool, covered: bool, monitors: &[RECT]) {
+    /// Whether the player shows its blurred edges behind the bar and frame.
+    pub(super) fn is_behind(&self) -> bool {
+        !self.ending
+            && self
+                .player
+                .as_ref()
+                .is_some_and(|p| p.showing.load(Ordering::Relaxed))
+    }
+
+    /// Plays on `screens` while `allowed`; pauses while they are `covered`.
+    pub(super) fn sync(&mut self, allowed: bool, covered: bool, screens: &[Screen]) {
         self.allowed = allowed;
         let covered_for = if covered {
             self.covered_since
@@ -95,14 +110,16 @@ impl LiveWallpaper {
             self.covered_since = None;
             Duration::ZERO
         };
-        let Some(moving) = self.files.moving.clone().filter(|_| allowed) else {
-            self.player = None;
+        let wanted = self.files.moving.clone().filter(|_| allowed);
+        let Some(moving) = wanted.filter(|_| covered_for < COVERED_LIMIT) else {
+            // One look later, once the bar and frame no longer need it.
+            if self.ending || !self.is_behind() {
+                self.player = None;
+            }
+            self.ending = self.player.is_some();
             return;
         };
-        if covered_for >= COVERED_LIMIT {
-            self.player = None;
-            return;
-        }
+        self.ending = false;
         if let Some(player) = self.player.as_mut() {
             if let Ok(Some(status)) = player.child.try_wait() {
                 self.player = None;
@@ -112,14 +129,14 @@ impl LiveWallpaper {
                     self.failed = Some(moving);
                     return;
                 }
-            } else if player.file != moving || player.monitors != monitors {
+            } else if player.file != moving || player.screens != screens {
                 self.player = None;
             }
         }
         if let Some(player) = self.player.as_mut() {
             player.set_paused(covered);
         } else if !covered && self.failed.as_ref() != Some(&moving) {
-            match Player::start(moving.clone(), monitors) {
+            match Player::start(moving.clone(), screens, self.picture.clone()) {
                 Ok(player) => self.player = Some(player),
                 Err(error) => {
                     push_notification("Wallpaper Not Playing", error.to_string());
@@ -135,28 +152,42 @@ impl LiveWallpaper {
 struct Player {
     child: Child,
     file: Stamp,
-    monitors: Vec<RECT>,
+    screens: Vec<Screen>,
     paused: bool,
+    /// Set by the first picture it sends.
+    showing: Arc<AtomicBool>,
 }
 
 impl Player {
-    fn start(file: Stamp, monitors: &[RECT]) -> std::io::Result<Self> {
-        let mut command = Command::new(std::env::current_exe()?);
-        command.arg("--live-wallpaper").arg(&file.0);
-        for m in monitors {
-            command.args([m.left, m.top, m.right, m.bottom].map(|v| v.to_string()));
-        }
-        let child = command
+    fn start(file: Stamp, screens: &[Screen], slot: PictureSlot) -> std::io::Result<Self> {
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg("--live-wallpaper")
+            .arg(&file.0)
+            .args(screens.iter().flat_map(|s| s.to_args()))
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW.0 | BELOW_NORMAL_PRIORITY_CLASS.0)
             .spawn()?;
+        let showing = Arc::new(AtomicBool::new(false));
+        if let Some(mut output) = child.stdout.take() {
+            let (showing, file) = (showing.clone(), file.clone());
+            std::thread::spawn(move || {
+                while let Ok(picture) = live_wallpaper::read_picture(&mut output) {
+                    let picture = Arc::new((file.clone(), picture));
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(picture);
+                    if !showing.swap(true, Ordering::Relaxed) {
+                        super::notify_wm_or_theme_changed();
+                    }
+                }
+            });
+        }
         Ok(Self {
             child,
             file,
-            monitors: monitors.to_vec(),
+            screens: screens.to_vec(),
             paused: false,
+            showing,
         })
     }
 
@@ -173,7 +204,7 @@ impl Player {
 }
 
 /// Windows' thumbnail of a video or GIF.
-fn read_picture(path: &Path) -> Option<FrameBuffer> {
+fn thumbnail(path: &Path) -> Option<FrameBuffer> {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
     use windows::Win32::UI::Shell::{

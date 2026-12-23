@@ -168,6 +168,7 @@ fn run(shared: &Shared) {
                             0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                         );
+                        crate::live_wallpaper::keep_under(window.0);
                     }
                     shown = true;
                 }

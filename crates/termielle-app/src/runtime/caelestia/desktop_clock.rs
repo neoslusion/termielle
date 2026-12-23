@@ -223,6 +223,7 @@ impl DesktopClockWidget {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            crate::live_wallpaper::keep_under(self.hwnd);
         }
         // The image stays in the layered window; only the next minute redraws.
         self.frame = FrameBuffer::default();

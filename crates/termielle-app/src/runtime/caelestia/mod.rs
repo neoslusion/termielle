@@ -82,6 +82,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::bar::volume::{VolumeNotify, VolumeSnapshot, VolumeWatcher, watch_mic, watch_volume};
+use crate::live_wallpaper::Screen;
 use crate::runtime::dotfiles;
 use crate::runtime::wm::{self, WmCommand};
 use crate::runtime::worker::{MessageThread, Worker};
@@ -1729,11 +1730,33 @@ impl Shell {
             } else {
                 shown.iter().all(|m| busy(m.active_workspace))
             };
-        let monitors: Vec<RECT> = std::iter::once(s.monitor)
-            .chain(s.others.iter().map(|m| m.rect))
+        let p = &self.params;
+        let left = self.left_inset_dp();
+        let (thickness, rounding) = if p.outer_frame {
+            (p.frame_thickness, p.frame_rounding)
+        } else {
+            (0, 0)
+        };
+        let screens: Vec<Screen> = std::iter::once((s.monitor, s.scale))
+            .chain(s.others.iter().map(|m| (m.rect, m.scale)))
+            .map(|(monitor, scale)| {
+                // Solid panels hide what is behind them, so nothing to blur.
+                let (left, thickness, rounding) = if backdrop::is_on() {
+                    (left, thickness, rounding)
+                } else {
+                    (0, 0, 0)
+                };
+                let (opening, radius) = frame::opening(monitor, scale, left, thickness, rounding);
+                Screen {
+                    monitor,
+                    opening,
+                    radius: radius as i32,
+                }
+            })
             .collect();
         self.live
-            .sync(!on_battery && !game_mode(), covered, &monitors);
+            .sync(!on_battery && !game_mode(), covered, &screens);
+        backdrop::set_live(self.live.picture(), self.live.is_behind());
     }
 
     /// Starts or stops following the microphone, as `osd.enableMicrophone`
@@ -1928,7 +1951,6 @@ impl Shell {
             }
         }
         self.live.check_files(self.services.clock.hour);
-        backdrop::set_live(self.live.picture());
         if backdrop::refresh_wallpaper() {
             self.render(Changes::NONE);
         }

@@ -245,7 +245,7 @@ pub(crate) struct Island {
     character: Character,
     /// Whether the island is laid out with the character.
     with_character: bool,
-    /// [`backdrop::generation`] it was drawn with.
+    /// [`backdrop::island_generation`] it was drawn with.
     backdrop: u64,
     /// The island without the character, once settled.
     base: FrameBuffer,
@@ -376,7 +376,7 @@ impl Island {
         let with_character = self.character.frame().is_some();
         let moved = self.placement != Some(placement)
             || self.scheme != scheme
-            || self.backdrop != backdrop::generation()
+            || self.backdrop != backdrop::island_generation()
             || self.with_character != with_character;
         if view == self.view && !moved && self.shown {
             return self.is_animating();
@@ -409,7 +409,7 @@ impl Island {
         self.with_character = with_character;
         self.placement = Some(placement);
         self.scheme = scheme;
-        self.backdrop = backdrop::generation();
+        self.backdrop = backdrop::island_generation();
         self.present();
         self.is_animating()
     }
@@ -599,7 +599,7 @@ impl Island {
         }
 
         let origin = self.origin(placement);
-        backdrop::under_wallpaper(&mut self.frame, origin, placement.monitor);
+        backdrop::under_island(&mut self.frame, origin, placement.monitor);
         if self.spring.is_none() && room > 0 {
             self.base.clone_from(&self.frame);
         }
