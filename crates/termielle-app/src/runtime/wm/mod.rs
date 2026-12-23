@@ -11,7 +11,7 @@
 //!   injection so Explorer, Start Menu, and Game Bar never interfere.
 //! - Renders a native Windows 11 DWM accent border via [`border::ActiveBorder`].
 
-mod border;
+pub(crate) mod border;
 mod hotkeys;
 mod mouse;
 
@@ -1260,8 +1260,8 @@ fn enumerate_monitors(cfg: &WmConfig) -> Vec<MonitorWorkArea> {
     let (il_dp, it_dp, ir_dp, ib_dp) = crate::runtime::caelestia::wm_work_area_insets_dp(cfg);
     out.into_iter()
         .map(|(monitor, mon, work, primary)| {
+            let scale = crate::runtime::layered::dpi_scale_for_monitor(monitor);
             let area = if il_dp > 0 || it_dp > 0 || ir_dp > 0 || ib_dp > 0 {
-                let scale = crate::runtime::layered::dpi_scale_for_monitor(monitor);
                 let l_px = (il_dp as f32 * scale).round() as i32;
                 let t_px = (it_dp as f32 * scale).round() as i32;
                 let r_px = (ir_dp as f32 * scale).round() as i32;
@@ -1279,6 +1279,7 @@ fn enumerate_monitors(cfg: &WmConfig) -> Vec<MonitorWorkArea> {
                 id: MonitorId(monitor.0 as isize),
                 work_area: area,
                 primary,
+                scale,
             }
         })
         .collect()

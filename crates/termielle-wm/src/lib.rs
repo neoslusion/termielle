@@ -146,11 +146,13 @@ impl WorkspaceState {
 }
 
 /// Information about a physical monitor's usable work area (excluding reserved bar).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MonitorWorkArea {
     pub id: MonitorId,
     pub work_area: Rect,
     pub primary: bool,
+    /// Device pixels per logical pixel; gaps are set in logical pixels.
+    pub scale: f32,
 }
 
 /// The pure tiling window manager state machine.
@@ -288,13 +290,30 @@ impl WindowManager {
             .map_or_else(|| self.primary_work_area(), |m| m.work_area)
     }
 
-    pub fn workspace_work_area(&self, ws_id: u8) -> Rect {
-        let mon = self
-            .workspace_monitor
+    fn workspace_monitor_id(&self, ws_id: u8) -> MonitorId {
+        self.workspace_monitor
             .get(&ws_id)
             .copied()
-            .unwrap_or(self.focused_monitor);
-        self.monitor_work_area(mon)
+            .unwrap_or(self.focused_monitor)
+    }
+
+    pub fn workspace_work_area(&self, ws_id: u8) -> Rect {
+        self.monitor_work_area(self.workspace_monitor_id(ws_id))
+    }
+
+    /// Inner and outer gap on monitor `id`, in device pixels.
+    fn monitor_gaps(&self, id: MonitorId) -> (i32, i32) {
+        let scale = self
+            .monitors
+            .iter()
+            .find(|m| m.id == id)
+            .map_or(1.0, |m| m.scale);
+        let px = |gap: i32| (gap as f32 * scale).round() as i32;
+        (px(self.settings.gaps_in), px(self.settings.gaps_out))
+    }
+
+    fn workspace_gaps(&self, ws_id: u8) -> (i32, i32) {
+        self.monitor_gaps(self.workspace_monitor_id(ws_id))
     }
 
     pub fn active_workspace(&self) -> u8 {
@@ -375,7 +394,7 @@ impl WindowManager {
             .or_insert(self.focused_monitor);
         let work_area = self.workspace_work_area(target_ws);
         let default_ratio = self.settings.default_split_ratio;
-        let gaps_in = self.settings.gaps_in;
+        let (gaps_in, _) = self.workspace_gaps(target_ws);
         let ws = self.workspace_mut(target_ws);
         match disposition.action {
             RuleAction::Tile => {
@@ -602,7 +621,7 @@ impl WindowManager {
             let target_ws = self.active_workspace;
             let work_area = self.workspace_work_area(target_ws);
             let default_ratio = self.settings.default_split_ratio;
-            let gaps_in = self.settings.gaps_in;
+            let (gaps_in, _) = self.workspace_gaps(target_ws);
             let ws = self.workspace_mut(target_ws);
             match &mut ws.tree {
                 Some(tree) => {
@@ -865,7 +884,7 @@ impl WindowManager {
         };
         let work_area = self.workspace_work_area(ws_id);
         let ratio = self.settings.default_split_ratio;
-        let gaps_in = self.settings.gaps_in;
+        let (gaps_in, _) = self.workspace_gaps(ws_id);
         let ws = self.workspace_mut(ws_id);
         if ws.is_floating(focused) {
             return false;
@@ -919,7 +938,7 @@ impl WindowManager {
         };
         let work_area = self.workspace_work_area(ws_id);
         let ratio = self.settings.default_split_ratio;
-        let gaps_in = self.settings.gaps_in;
+        let (gaps_in, _) = self.workspace_gaps(ws_id);
         let ws = self.workspace_mut(ws_id);
         let Some(mut hidden) = ws.groups.remove(&focused) else {
             return false;
@@ -1003,7 +1022,7 @@ impl WindowManager {
         // Insert into destination workspace, split to suit its monitor.
         let work_area = self.workspace_work_area(target);
         let default_ratio = self.settings.default_split_ratio;
-        let gaps_in = self.settings.gaps_in;
+        let (gaps_in, _) = self.workspace_gaps(target);
         {
             let dst = self.workspace_mut(target);
             if was_floating {
@@ -1072,7 +1091,7 @@ impl WindowManager {
         };
         let work_area = self.primary_work_area();
         let default_ratio = self.settings.default_split_ratio;
-        let gaps_in = self.settings.gaps_in;
+        let (gaps_in, _) = self.workspace_gaps(ws_id);
         let ws = self.workspace_mut(ws_id);
         if ws.is_floating(win) {
             ws.floating.retain(|&id| id != win);
@@ -1188,8 +1207,6 @@ impl WindowManager {
     /// Recomputes layout placements and visibility across all connected monitors
     /// and any active special scratchpad workspace.
     pub fn compute_plan(&mut self) -> LayoutPlan {
-        let gaps_in = self.settings.gaps_in;
-        let gaps_out = self.settings.gaps_out;
         let no_gaps_when_only = self.settings.no_gaps_when_only;
 
         let mut active_ws_ids: HashSet<u8> = self.monitor_active_ws.values().copied().collect();
@@ -1209,6 +1226,7 @@ impl WindowManager {
         let mut placements = Vec::new();
         for &ws_id in &active_ws_ids {
             let area = self.workspace_work_area(ws_id);
+            let (gaps_in, gaps_out) = self.workspace_gaps(ws_id);
             let ws = self.workspace(ws_id);
             placements.extend(solve_workspace_layout(
                 ws.layout,
@@ -1229,6 +1247,7 @@ impl WindowManager {
                 special_focused = wins.last().copied();
                 if !wins.is_empty() {
                     let area = self.monitor_work_area(self.focused_monitor);
+                    let (gaps_in, _) = self.monitor_gaps(self.focused_monitor);
                     let sw = ((area.width() as f32) * 0.80).round() as i32;
                     let sh = ((area.height() as f32) * 0.78).round() as i32;
                     let sl = area.left + (area.width() - sw) / 2;
@@ -1435,13 +1454,14 @@ impl WindowManager {
 
     fn current_placements(&self) -> Vec<WindowPlacement> {
         let active = self.workspace(self.active_workspace);
+        let (gaps_in, gaps_out) = self.workspace_gaps(self.active_workspace);
         solve_workspace_layout(
             active.layout,
             active.tree.as_ref(),
             active.master_ratio,
             self.workspace_work_area(self.active_workspace),
-            self.settings.gaps_in,
-            self.settings.gaps_out,
+            gaps_in,
+            gaps_out,
             self.settings.no_gaps_when_only,
         )
     }
@@ -1488,8 +1508,27 @@ mod tests {
             id: MonitorId(1),
             work_area: Rect::new(0, 40, 1920, 1080),
             primary: true,
+            scale: 1.0,
         }];
         WindowManager::new(settings, monitors)
+    }
+
+    #[test]
+    fn gaps_follow_the_monitor_scale() {
+        let mut wm = test_wm();
+        wm.monitors[0].scale = 1.25;
+        wm.manage_window(WindowId(1), &tileable("a.exe"));
+        wm.manage_window(WindowId(2), &tileable("b.exe"));
+        let plan = wm.compute_plan();
+        let rect = |id| {
+            plan.placements
+                .iter()
+                .find(|p| p.window == WindowId(id))
+                .unwrap()
+                .rect
+        };
+        assert_eq!((rect(1).left, rect(1).top), (25, 65));
+        assert_eq!(rect(2).left - rect(1).right, 13);
     }
 
     fn tileable(name: &str) -> WindowDescriptor {
@@ -1848,11 +1887,13 @@ mod tests {
             id: MonitorId(1),
             work_area: Rect::new(0, 0, 1920, 1080),
             primary: true,
+            scale: 1.0,
         };
         let mon2 = MonitorWorkArea {
             id: MonitorId(2),
             work_area: Rect::new(1920, 0, 3840, 1080),
             primary: false,
+            scale: 1.0,
         };
         let mut wm = WindowManager::new(settings, vec![mon1, mon2]);
         let w1 = WindowId(1);
@@ -1892,6 +1933,7 @@ mod tests {
             id: MonitorId(id),
             work_area: Rect::new(left, 0, left + 1920, 1080),
             primary,
+            scale: 1.0,
         };
         WindowManager::new(settings, vec![mon(1, 0, true), mon(2, 1920, false)])
     }
@@ -2123,6 +2165,7 @@ mod tests {
                 id: MonitorId(1),
                 work_area: Rect::new(0, 0, 1920, 1080),
                 primary: true,
+                scale: 1.0,
             }],
         );
         let w1 = WindowId(1);

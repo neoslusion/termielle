@@ -150,7 +150,10 @@ impl ShellParams {
             bar_width: cfg.wm.bar_width,
             outer_frame: cfg.wm.outer_frame,
             frame_thickness: cfg.wm.frame_thickness,
-            frame_rounding: cfg.wm.frame_rounding,
+            frame_rounding: wm::border::frame_radius_dp(
+                cfg.wm.frame_rounding,
+                cfg.wm.border_radius,
+            ),
             show_over_fullscreen: cfg.wm.show_over_fullscreen,
             reserve_space: cfg.bar.reserve_space,
             watch_dotfiles: cfg.wm.watch_dotfiles && cfg.wm.dotfiles.enabled,

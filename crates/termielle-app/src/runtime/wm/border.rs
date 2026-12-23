@@ -43,6 +43,25 @@ fn corner_pref_for_radius(corner_radius_dp: u32) -> u32 {
     }
 }
 
+/// The corner radius Windows really draws, in logical pixels: it only offers
+/// 0, 4 and 8.
+fn drawn_window_radius(corner_radius_dp: u32) -> u32 {
+    match corner_pref_for_radius(corner_radius_dp) {
+        DWMWCP_DONOTROUND => 0,
+        DWMWCP_ROUNDSMALL => 4,
+        _ => 8,
+    }
+}
+
+/// The screen frame's inner corner radius for windows asking for `window_dp`
+/// corners. Caelestia's curves share a centre (window 15 + gap 10 = frame 25),
+/// so the frame gives up as much radius as Windows takes from the windows.
+pub(crate) fn frame_radius_dp(frame_dp: u32, window_dp: u32) -> u32 {
+    let drawn = drawn_window_radius(window_dp);
+    let lost = window_dp.saturating_sub(drawn);
+    frame_dp.saturating_sub(lost).max(drawn.min(frame_dp))
+}
+
 /// Applies native DWM active border colors without creating any overlay window.
 pub(crate) struct ActiveBorder {
     last_target: Option<HWND>,
@@ -172,5 +191,15 @@ mod tests {
         assert_eq!(corner_pref_for_radius(0), DWMWCP_DONOTROUND);
         assert_eq!(corner_pref_for_radius(4), DWMWCP_ROUNDSMALL);
         assert_eq!(corner_pref_for_radius(15), DWMWCP_ROUND);
+    }
+
+    #[test]
+    fn frame_corner_shares_its_centre_with_the_window_corner() {
+        // Caelestia's defaults: 8 as drawn by Windows, plus the gap of 10.
+        assert_eq!(frame_radius_dp(25, 15), 18);
+        assert_eq!(frame_radius_dp(18, 8), 18, "already matching");
+        assert_eq!(frame_radius_dp(0, 15), 0, "square stays square");
+        assert_eq!(frame_radius_dp(10, 15), 8, "never sharper than the window");
+        assert_eq!(frame_radius_dp(25, 0), 25);
     }
 }
