@@ -28,7 +28,7 @@ use crate::theme::wallpaper::{self, CaelestiaScheme};
 /// Screen pixels per pixel of the kept copy.
 const SHRINK: i32 = 8;
 /// Box blur radius on the kept copy, and how often it runs.
-const BLUR_RADIUS: usize = 2;
+const BLUR_RADIUS: usize = 3;
 const BLUR_PASSES: usize = 3;
 
 type Stamp = (PathBuf, Option<SystemTime>);
