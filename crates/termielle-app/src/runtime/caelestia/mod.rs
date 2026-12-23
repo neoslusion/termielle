@@ -15,6 +15,7 @@ mod edges;
 mod frame;
 mod island;
 mod launcher;
+mod live;
 mod lyrics;
 mod notifications;
 mod now_playing;
@@ -607,6 +608,7 @@ struct Shell {
     watcher: DotfileWatcher,
     /// The Windows wallpaper at the last look, once there was one.
     wallpaper_seen: Option<WallpaperStamp>,
+    live: live::LiveWallpaper,
     slow_ticks: u32,
     // Timer ids Windows returned; 0 means not running.
     slow_timer: usize,
@@ -678,6 +680,7 @@ impl Shell {
             toasts: None,
             watcher: DotfileWatcher::default(),
             wallpaper_seen: None,
+            live: live::LiveWallpaper::default(),
             slow_ticks: 0,
             slow_timer: 0,
             anim_timer: 0,
@@ -1112,6 +1115,7 @@ impl Shell {
         let left = self.left_inset_dp();
         let edge = self.edge_offset_dp();
         self.sync_visualiser(left as i32, edge as i32);
+        self.sync_live_wallpaper();
         let others_anim = self.render_others();
         let shown = wm::latest_monitors();
         let p = &self.params;
@@ -1707,6 +1711,31 @@ impl Shell {
         }));
     }
 
+    /// Plays the moving wallpaper while plugged in and some monitor shows its
+    /// desktop.
+    fn sync_live_wallpaper(&mut self) {
+        let s = &self.services;
+        let on_battery = s.system.battery.is_some() && !s.system.charging;
+        let clients = wm::latest_clients();
+        let busy = |workspace: u8| {
+            clients.iter().any(|c| {
+                !c.floating && c.special_workspace.is_none() && c.workspace_id == workspace
+            })
+        };
+        let shown = wm::latest_monitors();
+        let covered = s.fullscreen
+            || if shown.is_empty() {
+                busy(s.wm.active_workspace)
+            } else {
+                shown.iter().all(|m| busy(m.active_workspace))
+            };
+        let monitors: Vec<RECT> = std::iter::once(s.monitor)
+            .chain(s.others.iter().map(|m| m.rect))
+            .collect();
+        self.live
+            .sync(!on_battery && !game_mode(), covered, &monitors);
+    }
+
     /// Starts or stops following the microphone, as `osd.enableMicrophone`
     /// asks; nothing is watched while it is off.
     fn sync_mic_watch(&mut self) {
@@ -1898,6 +1927,8 @@ impl Shell {
                 theming::spawn_wallpaper_changed();
             }
         }
+        self.live.check_files(self.services.clock.hour);
+        backdrop::set_live(self.live.picture());
         if backdrop::refresh_wallpaper() {
             self.render(Changes::NONE);
         }

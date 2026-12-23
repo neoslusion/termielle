@@ -92,6 +92,12 @@ impl Cli {
 
 /// Runs Termielle and returns the process exit code.
 pub fn run() -> i32 {
+    // Before the panic hook below: a crash of the wallpaper's own process must
+    // not bring back the taskbar the shell hides.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(("--live-wallpaper", rest)) = args.split_first().map(|(a, r)| (a.as_str(), r)) {
+        return crate::live_wallpaper::run(rest);
+    }
     let cli = Cli::parse(std::env::args().skip(1));
     let paths = RuntimePaths::current();
     if let Some(directory) = paths.data_dir.as_ref() {

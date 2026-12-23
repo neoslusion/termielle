@@ -10,6 +10,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use termielle_wm::dotfiles::Transparency;
@@ -31,7 +32,10 @@ const SHRINK: i32 = 8;
 const BLUR_RADIUS: usize = 3;
 const BLUR_PASSES: usize = 3;
 
-type Stamp = (PathBuf, Option<SystemTime>);
+/// A file and when it was last changed.
+pub(super) type Stamp = (PathBuf, Option<SystemTime>);
+/// A picture of the moving wallpaper, and the file it shows.
+pub(super) type LivePicture = Arc<(Stamp, FrameBuffer)>;
 
 thread_local! {
     static LOOK: Cell<Option<Transparency>> = const { Cell::new(None) };
@@ -40,6 +44,8 @@ thread_local! {
     /// The wallpaper as blurred for each monitor drawn so far.
     static WALLPAPERS: RefCell<Vec<(RECT, Option<Rc<Backdrop>>)>> = const { RefCell::new(Vec::new()) };
     static WALLPAPER: RefCell<Option<Stamp>> = const { RefCell::new(None) };
+    /// A picture of the moving wallpaper, while that is in use.
+    static LIVE: RefCell<Option<LivePicture>> = const { RefCell::new(None) };
     static GENERATION: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -74,6 +80,12 @@ pub(super) fn generation() -> u64 {
     GENERATION.get()
 }
 
+/// Sets the picture that stands for the moving wallpaper; `None` goes back to
+/// Windows' own. Shows after the next [`refresh_wallpaper`].
+pub(super) fn set_live(picture: Option<LivePicture>) {
+    LIVE.set(picture);
+}
+
 /// Looks for a new wallpaper; returns whether surfaces need a redraw.
 pub(super) fn refresh_wallpaper() -> bool {
     if !is_on() {
@@ -92,8 +104,12 @@ pub(super) fn refresh_wallpaper() -> bool {
     changed
 }
 
-/// Windows' wallpaper image, or its own copy when the original is gone.
+/// The moving wallpaper, else Windows' wallpaper image, or its own copy when
+/// the original is gone.
 fn wallpaper_stamp() -> Option<Stamp> {
+    if let Some(live) = LIVE.with_borrow(|l| l.as_ref().map(|l| l.0.clone())) {
+        return Some(live);
+    }
     let path = wallpaper::current_wallpaper_path().or_else(|| {
         let copy = PathBuf::from(std::env::var_os("APPDATA")?)
             .join(r"Microsoft\Windows\Themes\TranscodedWallpaper");
@@ -256,6 +272,9 @@ impl Backdrop {
     /// The wallpaper as Windows' "Fill" puts it on `area`. Other fits give
     /// `None`: a picture in the wrong place looks worse than no blur.
     fn from_wallpaper(area: RECT) -> Option<Self> {
+        if let Some(live) = LIVE.with_borrow(Clone::clone) {
+            return Some(Self::from_picture(area, &live.1));
+        }
         if !wallpaper_fills() {
             return None;
         }
@@ -278,6 +297,24 @@ impl Backdrop {
             .copied()
             .collect();
         Some(Self::new(area, w as usize, h as usize, pixels))
+    }
+
+    /// `picture` cropped to cover `area`, as the moving wallpaper is. Picking
+    /// single pixels is enough, since the result is blurred.
+    fn from_picture(area: RECT, picture: &FrameBuffer) -> Self {
+        let (w, h) = Self::small_size(area);
+        let (w, h) = (w as usize, h as usize);
+        let (pw, ph) = (picture.width as usize, picture.height as usize);
+        let k = (pw as f32 / w as f32).min(ph as f32 / h as f32);
+        let at = |i: usize, len: usize, full: usize| {
+            let pos = full as f32 / 2.0 + (i as f32 + 0.5 - len as f32 / 2.0) * k;
+            (pos.max(0.0) as usize).min(full - 1)
+        };
+        let pixels = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (at(y, h, ph) * pw + at(x, w, pw)) * 4))
+            .flat_map(|i| [0, 1, 2, 3].map(|c| picture.pixels_pbgra[i + c]))
+            .collect();
+        Self::new(area, w, h, pixels)
     }
 
     /// Shows this picture through the see-through parts of `frame`, whose top
@@ -407,5 +444,28 @@ mod tests {
         assert_eq!(px[1], [109, 59, 34, 255], "opaque: panel over the blur");
         assert_eq!(px[2][3], 127, "the edge stays soft");
         assert_eq!(px[3], [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_wide_picture_is_cropped_at_its_sides() {
+        // Red, green, green, red columns on a square area: only green shows.
+        let mut picture = FrameBuffer::default();
+        picture.resize_cleared(400, 200, 1.0);
+        for (i, p) in picture.pixels_pbgra.chunks_exact_mut(4).enumerate() {
+            let green = (100..300).contains(&(i % 400));
+            p.copy_from_slice(if green {
+                &[0, 255, 0, 255]
+            } else {
+                &[0, 0, 255, 255]
+            });
+        }
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 800,
+        };
+        let made = Backdrop::from_picture(area, &picture);
+        assert!(made.pixels.chunks_exact(4).all(|p| p[1] > 250 && p[2] < 5));
     }
 }

@@ -134,7 +134,17 @@ pub(super) fn spawn_apply_wallpaper_file() {
             push_notification("Wallpaper Not Found", text.trim().to_owned());
             return;
         }
-        set_wallpaper(&image);
+        set_wallpaper(&image, true);
+    });
+}
+
+/// Sets the time-of-day picture `image`, without a notification or a record
+/// in `path.txt`: the picked wallpaper stays the picked one.
+pub(super) fn spawn_set_still(image: PathBuf) {
+    std::thread::spawn(move || {
+        if wallpaper::current_wallpaper_path().as_ref() != Some(&image) {
+            set_wallpaper(&image, false);
+        }
     });
 }
 
@@ -142,7 +152,7 @@ pub(super) fn spawn_apply_wallpaper_file() {
 /// shell thread: Windows tells every app, which can take a moment.
 pub(super) fn spawn_pick_wallpaper(image: PathBuf) {
     std::thread::spawn(move || {
-        if !set_wallpaper(&image) {
+        if !set_wallpaper(&image, true) {
             return;
         }
         if let Some(file) = watcher::candidate_path(None, WALLPAPER_FILE) {
@@ -153,7 +163,7 @@ pub(super) fn spawn_pick_wallpaper(image: PathBuf) {
     });
 }
 
-fn set_wallpaper(image: &Path) -> bool {
+fn set_wallpaper(image: &Path, announce: bool) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::UI::WindowsAndMessaging::{
         SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW,
@@ -175,7 +185,9 @@ fn set_wallpaper(image: &Path) -> bool {
         push_notification("Wallpaper Failed", format!("{name}: {error}"));
         return false;
     }
-    push_notification("Wallpaper Set", name);
+    if announce {
+        push_notification("Wallpaper Set", name);
+    }
     if let Err(error) = wallpaper_changed() {
         push_notification("Could not recolour from the wallpaper", error);
     }

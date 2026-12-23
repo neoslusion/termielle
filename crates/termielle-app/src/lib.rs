@@ -11,6 +11,7 @@ mod launcher {
     pub(crate) mod files;
     mod score;
 }
+mod live_wallpaper;
 mod log;
 mod paths;
 mod power;

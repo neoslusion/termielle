@@ -93,6 +93,15 @@ behind other windows, and monitor and input settings.
 `termielle-app.exe --ctl <command>` controls the running shell from scripts, for
 example `--ctl workspace 3` or `--ctl dispatch movefocus l`.
 
+### Moving and time-of-day wallpaper
+
+Put files in `Pictures\Wallpapers\Live`:
+
+- **A video or GIF** (`.mp4`, `.webm`, `.mkv`, `.mov`, `.wmv`, `.avi`, `.gif`) plays on the desktop, muted, while plugged in. It pauses while windows cover every monitor. If there are several, the first by name plays.
+- **Pictures named `morning`, `day`, `evening` and `night`** become the Windows wallpaper from 6:00, 10:00, 17:00 and 19:00. They are what you see on battery. One or two are enough.
+
+Remove the files to stop.
+
 ## The character and coding agents
 
 The character idles, thinks, works, waits for you or celebrates along with Claude
