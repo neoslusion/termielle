@@ -9,15 +9,20 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
 use windows::UI::Notifications::{NotificationKinds, UserNotification};
 
-/// Poll cadence: Action Center is low-frequency; 3 s keeps idle CPU nil.
-pub const TOAST_POLL_MS: u64 = 3000;
+/// How often to look for new toasts. Windows has no event for them that an
+/// unpackaged app may use, and asking for the list is costly, so a look only
+/// reads the time of the file Windows keeps them in ([`Changes`]).
+const TOAST_POLL_MS: u64 = 1000;
+
+/// Asks for the list anyway after this long, should that file ever move.
+const FULL_CHECK: Duration = Duration::from_secs(30);
 
 /// Budget for the consent-backed access call (once, at startup, off thread).
 const ACCESS_POLL_MS: u64 = 100;
@@ -75,6 +80,37 @@ impl ToastBatch {
     pub fn events(events: Vec<ToastEvent>) -> Self {
         Self { events }
     }
+}
+
+/// Decides whether a look at Windows' notification list is worth its cost.
+#[derive(Default)]
+struct Changes {
+    stamp: Option<(SystemTime, u64)>,
+    asked: Option<Instant>,
+    /// The file changed at the last look; the list may lag behind it.
+    again: bool,
+}
+
+impl Changes {
+    fn should_ask(&mut self, stamp: Option<(SystemTime, u64)>, now: Instant) -> bool {
+        let changed = stamp.is_none() || stamp != self.stamp;
+        let due = self.asked.is_none_or(|t| now - t >= FULL_CHECK);
+        let ask = changed || self.again || due;
+        self.again = changed;
+        self.stamp = stamp;
+        if ask {
+            self.asked = Some(now);
+        }
+        ask
+    }
+}
+
+/// Time and size of the file Windows writes every new notification to.
+fn list_stamp() -> Option<(SystemTime, u64)> {
+    let file = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+        .join(r"Microsoft\Windows\Notifications\wpndatabase.db-wal");
+    let meta = std::fs::metadata(file).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 /// Bounded seen-set of notification ids.
@@ -170,8 +206,10 @@ pub fn spawn_toast_watcher(
         }
         let mut seen = SeenIds::default();
         let mut seeded = false;
+        let mut changes = Changes::default();
         loop {
-            if let Some(ids) = current_toast_ids(&listener) {
+            let ask = changes.should_ask(list_stamp(), Instant::now());
+            if let Some(ids) = ask.then(|| current_toast_ids(&listener)).flatten() {
                 if !seeded {
                     let old: Vec<u32> = ids
                         .iter()
@@ -263,4 +301,22 @@ fn toast_lines(n: &UserNotification) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_list_is_read_only_after_a_change_and_once_more() {
+        let mut c = Changes::default();
+        let start = Instant::now();
+        let (old, new) = (SystemTime::UNIX_EPOCH, SystemTime::now());
+        let mut at = |s: u64, time| c.should_ask(Some((time, 1)), start + Duration::from_secs(s));
+        assert_eq!([at(0, old), at(1, old)], [true, true]);
+        assert_eq!([at(2, old), at(3, old)], [false, false]);
+        assert_eq!([at(4, new), at(5, new), at(6, new)], [true, true, false]);
+        assert!(at(35, new), "still checked now and then");
+        assert!(c.should_ask(None, start), "no file: always ask");
+    }
 }
