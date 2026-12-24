@@ -39,9 +39,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GLOBAL_ALLOC_FLAGS, GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB,
-    VK_UP,
+    VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, ILGetSize, IShellItem, KF_FLAG_DEFAULT,
@@ -62,6 +62,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::anim::{DrawerAnimator, slide_offset_px};
+use super::input::InputQueue;
 use super::ui::{self, icon};
 
 const LAUNCHER_CLASS: PCWSTR = w!("TermielleCaelestiaLauncher");
@@ -161,31 +162,17 @@ pub(crate) enum LauncherEvent {
 }
 
 thread_local! {
-    static LAUNCHER_TID: RefCell<u32> = const { RefCell::new(0) };
     /// The launcher window, for the outside-click watcher.
     static LAUNCHER_HWND: RefCell<HWND> = RefCell::new(HWND::default());
-    static LAUNCHER_EVENTS: RefCell<Vec<LauncherEvent>> = const { RefCell::new(Vec::new()) };
-    static LAUNCHER_TRACKING: RefCell<bool> = const { RefCell::new(false) };
-}
-
-pub(crate) fn set_launcher_thread_id(tid: u32) {
-    LAUNCHER_TID.with(|c| *c.borrow_mut() = tid);
+    static INPUT: InputQueue<LauncherEvent> = const { InputQueue::new(MSG_LAUNCHER_INPUT) };
 }
 
 pub(crate) fn drain_launcher_events() -> Vec<LauncherEvent> {
-    LAUNCHER_EVENTS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    INPUT.with(InputQueue::drain)
 }
 
 fn push_launcher_event(ev: LauncherEvent) {
-    LAUNCHER_EVENTS.with(|c| c.borrow_mut().push(ev));
-    LAUNCHER_TID.with(|c| {
-        let tid = *c.borrow();
-        if tid != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(tid, MSG_LAUNCHER_INPUT, WPARAM(0), LPARAM(0));
-            }
-        }
-    });
+    INPUT.with(|q| q.push(ev));
 }
 
 /// A button press outside the open launcher closes it. The click still
@@ -278,19 +265,7 @@ unsafe extern "system" fn launcher_wndproc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            LAUNCHER_TRACKING.with(|cell| {
-                if !*cell.borrow() {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if unsafe { TrackMouseEvent(&raw mut tme) }.is_ok() {
-                        *cell.borrow_mut() = true;
-                    }
-                }
-            });
+            INPUT.with(|q| q.track_leave(hwnd));
             push_launcher_event(LauncherEvent::Hover(
                 signed_lo(lparam.0 as usize),
                 signed_hi(lparam.0 as usize),
@@ -298,8 +273,7 @@ unsafe extern "system" fn launcher_wndproc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            LAUNCHER_TRACKING.with(|cell| *cell.borrow_mut() = false);
-            push_launcher_event(LauncherEvent::Leave);
+            INPUT.with(|q| q.left(LauncherEvent::Leave));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -495,17 +469,15 @@ impl CaelestiaLauncher {
         if query.is_empty() {
             return;
         }
-        let tid = LAUNCHER_TID.with(|c| *c.borrow());
+        let tid = unsafe { GetCurrentThreadId() };
         let folders = &self.folders;
         let files = self.files.get_or_insert_with(|| {
             FileSearch::spawn(folders.clone(), move |generation, hits| {
                 if let Ok(mut reply) = FILE_REPLY.lock() {
                     *reply = Some((generation, hits));
                 }
-                if tid != 0 {
-                    unsafe {
-                        let _ = PostThreadMessageW(tid, MSG_LAUNCHER_INPUT, WPARAM(0), LPARAM(0));
-                    }
+                unsafe {
+                    let _ = PostThreadMessageW(tid, MSG_LAUNCHER_INPUT, WPARAM(0), LPARAM(0));
                 }
             })
         });
@@ -779,7 +751,7 @@ impl CaelestiaLauncher {
             return;
         }
         let cache = Arc::clone(&self.thumbs);
-        let tid = LAUNCHER_TID.with(|c| *c.borrow());
+        let tid = unsafe { GetCurrentThreadId() };
         let _ = std::thread::Builder::new()
             .name("termielle-thumbs".into())
             .spawn(move || {
@@ -796,10 +768,8 @@ impl CaelestiaLauncher {
                     }
                 }
                 THUMBS_READY.store(true, Ordering::Release);
-                if tid != 0 {
-                    unsafe {
-                        let _ = PostThreadMessageW(tid, MSG_LAUNCHER_INPUT, WPARAM(0), LPARAM(0));
-                    }
+                unsafe {
+                    let _ = PostThreadMessageW(tid, MSG_LAUNCHER_INPUT, WPARAM(0), LPARAM(0));
                 }
             });
     }

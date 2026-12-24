@@ -1,9 +1,6 @@
 //! Built-in Material You 3 color schemes matching official `caelestia-dots/cli`
 //! palettes (`caelestia`, `catppuccin-mocha`, `tokyonight`, `gruvbox`, `nord`,
 //! `rosepine`, `dracula`, `everforest`).
-//!
-//! Pure Rust with zero OS dependencies so schemes work identically across
-//! Windows and Linux CI.
 
 use crate::dotfiles::ImportedScheme;
 

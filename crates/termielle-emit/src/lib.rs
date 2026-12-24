@@ -23,7 +23,7 @@ use termielle_core::{
     EventKind, EventMessage, MAX_EVENT_BYTES, MAX_SESSION_ID_BYTES, PROTOCOL_VERSION, Source,
     encode_event_line,
 };
-use termielle_ipc::{EventClient, default_endpoint};
+use termielle_ipc::{DEFAULT_PIPE_NAME, EventClient};
 
 /// Hook documents are bounded by the same ceiling as wire events: anything an
 /// agent could hand us that matters fits well inside 4 KiB, and a document
@@ -338,8 +338,7 @@ pub fn run(args: Vec<OsString>, stdin: &mut impl Read, stdout: &mut impl Write) 
         Err(_) => return 0,
     };
 
-    let default = default_endpoint();
-    let pipe = parsed.pipe.as_deref().unwrap_or(&default);
+    let pipe = parsed.pipe.as_deref().unwrap_or(DEFAULT_PIPE_NAME);
     let client = EventClient::new(pipe, PIPE_TIMEOUT);
     // A missing app, a timeout, and every other pipe failure are all
     // fail-open outcomes: the agent must never wait on or break over the pet.

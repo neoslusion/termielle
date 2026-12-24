@@ -3,21 +3,18 @@
 //! Anchored flush on the right edge inside the outer screen frame:
 //! Lock · Sleep · Sign out · Restart · Shut down.
 
-use std::cell::RefCell;
-
 use crate::theme::wallpaper::CaelestiaScheme;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Shutdown::{EWX_LOGOFF, ExitWindowsEx, SHUTDOWN_REASON};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostThreadMessageW, SetCursor, WM_APP,
-    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
+    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, SetCursor, WM_APP, WM_KEYDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
 };
 use windows::core::{PCWSTR, w};
 
 use super::drawer::Drawer;
+use super::input::InputQueue;
 use super::ui::{self, icon};
 
 const SESSION_CLASS: PCWSTR = w!("TermielleCaelestiaSession");
@@ -37,29 +34,15 @@ pub(crate) enum SessionEvent {
 }
 
 thread_local! {
-    static SESS_TID: RefCell<u32> = const { RefCell::new(0) };
-    static SESS_EVENTS: RefCell<Vec<SessionEvent>> = const { RefCell::new(Vec::new()) };
-    static SESS_TRACKING: RefCell<bool> = const { RefCell::new(false) };
-}
-
-pub(crate) fn set_session_thread_id(tid: u32) {
-    SESS_TID.with(|c| *c.borrow_mut() = tid);
+    static INPUT: InputQueue<SessionEvent> = const { InputQueue::new(MSG_SESSION_INPUT) };
 }
 
 pub(crate) fn drain_session_events() -> Vec<SessionEvent> {
-    SESS_EVENTS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    INPUT.with(InputQueue::drain)
 }
 
 fn push_session_event(ev: SessionEvent) {
-    SESS_EVENTS.with(|c| c.borrow_mut().push(ev));
-    SESS_TID.with(|c| {
-        let tid = *c.borrow();
-        if tid != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(tid, MSG_SESSION_INPUT, WPARAM(0), LPARAM(0));
-            }
-        }
-    });
+    INPUT.with(|q| q.push(ev));
 }
 
 #[inline]
@@ -93,19 +76,7 @@ unsafe extern "system" fn session_wndproc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            SESS_TRACKING.with(|cell| {
-                if !*cell.borrow() {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if unsafe { TrackMouseEvent(&raw mut tme) }.is_ok() {
-                        *cell.borrow_mut() = true;
-                    }
-                }
-            });
+            INPUT.with(|q| q.track_leave(hwnd));
             push_session_event(SessionEvent::Hover(
                 signed_lo(lparam.0 as usize),
                 signed_hi(lparam.0 as usize),
@@ -113,8 +84,7 @@ unsafe extern "system" fn session_wndproc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            SESS_TRACKING.with(|cell| *cell.borrow_mut() = false);
-            push_session_event(SessionEvent::Leave);
+            INPUT.with(|q| q.left(SessionEvent::Leave));
             LRESULT(0)
         }
         WM_LBUTTONUP => {

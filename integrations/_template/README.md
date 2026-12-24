@@ -27,10 +27,7 @@ part most likely to go stale.
    `--event <event name>` and `--input stdin|argv`, and nothing else. The source
    is any short lowercase name (`[a-z0-9_-]+`, at most 32 bytes). A new agent
    only needs a new name, not an emitter change.
-4. **Add the fixtures.** `crates/termielle-emit/tests/fixture_commands.rs` runs
-   every checked-in `command_windows` line against the real emitter. Add your
-   hooks there and update its hook count, or the test fails.
-5. **Write down the gaps.** Keep the "Boundary:" note in your comment block
+4. **Write down the gaps.** Keep the "Boundary:" note in your comment block
    honest about every approximation.
 
 ## Files
@@ -51,4 +48,4 @@ cargo test -p termielle-emit    # unit and fixture tests
 cargo test -p termielle-core    # protocol and session state
 ```
 
-Both must pass, with the updated hook count in `fixture_commands.rs`.
+Both must pass.

@@ -9,12 +9,12 @@
 //! The [`Character`] plays beside the clock and the track. Its frames go over
 //! a kept copy of the settled island, so moving it redraws no text or shapes.
 
-use std::cell::RefCell;
 use std::time::Instant;
 
 use super::backdrop;
 use super::character::Character;
 use super::frame::{Corner, paint_concave_corner};
+use super::input::InputQueue;
 use super::ui::{self, icon};
 use crate::animation::FrameBuffer;
 use crate::animation::notch::{
@@ -28,13 +28,11 @@ use crate::theme::wallpaper::CaelestiaScheme;
 use termielle_core::VisualState;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, MA_NOACTIVATE,
-    PostThreadMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -152,22 +150,15 @@ enum Hit {
 }
 
 thread_local! {
-    static ISLAND_TID: RefCell<u32> = const { RefCell::new(0) };
-    static ISLAND_EVENTS: RefCell<Vec<IslandEvent>> = const { RefCell::new(Vec::new()) };
+    static INPUT: InputQueue<IslandEvent> = const { InputQueue::new(MSG_ISLAND_INPUT) };
 }
 
 pub(crate) fn drain_island_events() -> Vec<IslandEvent> {
-    ISLAND_EVENTS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    INPUT.with(InputQueue::drain)
 }
 
 fn push_event(ev: IslandEvent) {
-    ISLAND_EVENTS.with(|c| c.borrow_mut().push(ev));
-    let tid = ISLAND_TID.with(|c| *c.borrow());
-    if tid != 0 {
-        unsafe {
-            let _ = PostThreadMessageW(tid, MSG_ISLAND_INPUT, WPARAM(0), LPARAM(0));
-        }
-    }
+    INPUT.with(|q| q.push(ev));
 }
 
 unsafe extern "system" fn island_wndproc(
@@ -179,17 +170,11 @@ unsafe extern "system" fn island_wndproc(
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
-            let mut track = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: hwnd,
-                dwHoverTime: 0,
-            };
-            let _ = unsafe { TrackMouseEvent(&mut track) };
+            INPUT.with(|q| q.track_leave(hwnd));
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            push_event(IslandEvent::Leave);
+            INPUT.with(|q| q.left(IslandEvent::Leave));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -288,9 +273,6 @@ impl Island {
                 None,
             )?
         };
-        ISLAND_TID.with(|c| {
-            *c.borrow_mut() = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
-        });
         let view = View::Clock(String::new());
         Ok(Self {
             hwnd,

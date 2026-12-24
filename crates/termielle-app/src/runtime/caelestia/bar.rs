@@ -11,10 +11,10 @@
 //! Reserves the left screen edge via Win32 `SHAppBarMessage(ABE_LEFT)` and
 //! unregisters cleanly on drop.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 
 use super::backdrop;
+use super::input::InputQueue;
 use super::popout::PopoutKind;
 use super::services::{Clock, SystemStats};
 use super::ui::{self, icon};
@@ -26,14 +26,13 @@ use crate::theme::wallpaper::CaelestiaScheme;
 use termielle_wm::snapshot::{MonitorId, WmSnapshot};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::{
     ABE_LEFT, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_HAND, LoadCursorW,
-    MA_NOACTIVATE, PostThreadMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetWindowPos, ShowWindow, WM_LBUTTONUP,
+    MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetWindowPos, ShowWindow, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -55,30 +54,16 @@ pub(crate) enum BarInputEvent {
 }
 
 thread_local! {
-    static BAR_THREAD_ID: RefCell<u32> = const { RefCell::new(0) };
-    static BAR_EVENTS: RefCell<Vec<(HWND, BarInputEvent)>> = const { RefCell::new(Vec::new()) };
-    static BAR_TRACKING: RefCell<bool> = const { RefCell::new(false) };
-}
-
-pub(crate) fn set_bar_thread_id(tid: u32) {
-    BAR_THREAD_ID.with(|cell| *cell.borrow_mut() = tid);
+    static INPUT: InputQueue<(HWND, BarInputEvent)> = const { InputQueue::new(MSG_BAR_INPUT) };
 }
 
 /// Input since the last drain, with the bar window it happened on.
 pub(crate) fn drain_bar_events() -> Vec<(HWND, BarInputEvent)> {
-    BAR_EVENTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+    INPUT.with(InputQueue::drain)
 }
 
 fn push_bar_event(hwnd: HWND, ev: BarInputEvent) {
-    BAR_EVENTS.with(|cell| cell.borrow_mut().push((hwnd, ev)));
-    BAR_THREAD_ID.with(|cell| {
-        let tid = *cell.borrow();
-        if tid != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(tid, MSG_BAR_INPUT, WPARAM(0), LPARAM(0));
-            }
-        }
-    });
+    INPUT.with(|q| q.push((hwnd, ev)));
 }
 
 #[inline]
@@ -108,27 +93,14 @@ unsafe extern "system" fn bar_wndproc(
             LRESULT(1)
         }
         WM_MOUSEMOVE => {
-            BAR_TRACKING.with(|cell| {
-                if !*cell.borrow() {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if unsafe { TrackMouseEvent(&raw mut tme) }.is_ok() {
-                        *cell.borrow_mut() = true;
-                    }
-                }
-            });
+            INPUT.with(|q| q.track_leave(hwnd));
             let x = signed_lo_word(lparam.0 as usize);
             let y = signed_hi_word(lparam.0 as usize);
             push_bar_event(hwnd, BarInputEvent::Hover(x, y));
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            BAR_TRACKING.with(|cell| *cell.borrow_mut() = false);
-            push_bar_event(hwnd, BarInputEvent::Leave);
+            INPUT.with(|q| q.left((hwnd, BarInputEvent::Leave)));
             LRESULT(0)
         }
         WM_LBUTTONUP => {

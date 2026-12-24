@@ -7,10 +7,10 @@
 //!
 //! Themes are switched in the launcher (`>scheme`), as in Caelestia.
 
-use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::input::InputQueue;
 use super::services::{Clock, SystemStats};
 use crate::animation::FrameBuffer;
 use crate::animation::notch::blit_rounded_pixels;
@@ -22,12 +22,10 @@ use termielle_wm::snapshot::WmSnapshot;
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::GetSystemTimes;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostThreadMessageW, SetCursor, WM_APP,
-    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR,
+    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, SetCursor, WM_APP, WM_KEYDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR,
 };
 use windows::core::{PCWSTR, w};
 
@@ -133,29 +131,15 @@ impl DashHit {
 }
 
 thread_local! {
-    static DASH_TID: RefCell<u32> = const { RefCell::new(0) };
-    static DASH_EVENTS: RefCell<Vec<DashEvent>> = const { RefCell::new(Vec::new()) };
-    static DASH_TRACKING: RefCell<bool> = const { RefCell::new(false) };
-}
-
-pub(crate) fn set_dash_thread_id(tid: u32) {
-    DASH_TID.with(|c| *c.borrow_mut() = tid);
+    static INPUT: InputQueue<DashEvent> = const { InputQueue::new(MSG_DASH_INPUT) };
 }
 
 pub(crate) fn drain_dash_events() -> Vec<DashEvent> {
-    DASH_EVENTS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    INPUT.with(InputQueue::drain)
 }
 
 fn push_dash_event(ev: DashEvent) {
-    DASH_EVENTS.with(|c| c.borrow_mut().push(ev));
-    DASH_TID.with(|c| {
-        let tid = *c.borrow();
-        if tid != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(tid, MSG_DASH_INPUT, WPARAM(0), LPARAM(0));
-            }
-        }
-    });
+    INPUT.with(|q| q.push(ev));
 }
 
 #[inline]
@@ -189,19 +173,7 @@ unsafe extern "system" fn dash_wndproc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            DASH_TRACKING.with(|cell| {
-                if !*cell.borrow() {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if unsafe { TrackMouseEvent(&raw mut tme) }.is_ok() {
-                        *cell.borrow_mut() = true;
-                    }
-                }
-            });
+            INPUT.with(|q| q.track_leave(hwnd));
             push_dash_event(DashEvent::Hover(
                 signed_lo(lparam.0 as usize),
                 signed_hi(lparam.0 as usize),
@@ -209,8 +181,7 @@ unsafe extern "system" fn dash_wndproc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            DASH_TRACKING.with(|cell| *cell.borrow_mut() = false);
-            push_dash_event(DashEvent::Leave);
+            INPUT.with(|q| q.left(DashEvent::Leave));
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {

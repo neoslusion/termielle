@@ -1,8 +1,5 @@
 //! Hyprland (`hyprland.conf`) and Caelestia (`shell.json`, `scheme.json`) dotfile
 //! parser, translator, and exporter for seamless Linux <-> Windows workflows.
-//!
-//! Pure Rust with zero OS dependencies so it builds and tests cleanly on both
-//! Windows and Linux CI.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

@@ -6,7 +6,6 @@
 //!   wallpaper palette sync, keep awake and screenshot
 //! - Quick launch pills for Windows Sound & Display settings
 
-use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -19,9 +18,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
-};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostThreadMessageW, SetCursor, WM_APP,
     WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
@@ -29,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::drawer::Drawer;
+use super::input::InputQueue;
 use super::notifications;
 use super::ui::{self, icon};
 
@@ -48,7 +47,7 @@ static RADIO_REV: AtomicU64 = AtomicU64::new(0);
 /// Reads both radios on a worker thread, first flipping `toggle` if given,
 /// then asks the panel to redraw.
 fn refresh_radios(toggle: Option<RadioKind>) {
-    let tid = QS_TID.with(|cell| *cell.borrow());
+    let tid = unsafe { GetCurrentThreadId() };
     std::thread::spawn(move || {
         // One Windows Runtime apartment for every call: closing the last one
         // between radio calls leaves a cached factory dangling (a crash).
@@ -150,29 +149,15 @@ impl QsHit {
 }
 
 thread_local! {
-    static QS_TID: RefCell<u32> = const { RefCell::new(0) };
-    static QS_EVENTS: RefCell<Vec<QuickSettingsEvent>> = const { RefCell::new(Vec::new()) };
-    static QS_TRACKING: RefCell<bool> = const { RefCell::new(false) };
-}
-
-pub(crate) fn set_qs_thread_id(tid: u32) {
-    QS_TID.with(|c| *c.borrow_mut() = tid);
+    static INPUT: InputQueue<QuickSettingsEvent> = const { InputQueue::new(MSG_QS_INPUT) };
 }
 
 pub(crate) fn drain_qs_events() -> Vec<QuickSettingsEvent> {
-    QS_EVENTS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    INPUT.with(InputQueue::drain)
 }
 
 fn push_qs_event(ev: QuickSettingsEvent) {
-    QS_EVENTS.with(|c| c.borrow_mut().push(ev));
-    QS_TID.with(|c| {
-        let tid = *c.borrow();
-        if tid != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(tid, MSG_QS_INPUT, WPARAM(0), LPARAM(0));
-            }
-        }
-    });
+    INPUT.with(|q| q.push(ev));
 }
 
 #[inline]
@@ -206,19 +191,7 @@ unsafe extern "system" fn qs_wndproc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            QS_TRACKING.with(|cell| {
-                if !*cell.borrow() {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if unsafe { TrackMouseEvent(&raw mut tme) }.is_ok() {
-                        *cell.borrow_mut() = true;
-                    }
-                }
-            });
+            INPUT.with(|q| q.track_leave(hwnd));
             push_qs_event(QuickSettingsEvent::Hover(
                 signed_lo(lparam.0 as usize),
                 signed_hi(lparam.0 as usize),
@@ -226,8 +199,7 @@ unsafe extern "system" fn qs_wndproc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            QS_TRACKING.with(|cell| *cell.borrow_mut() = false);
-            push_qs_event(QuickSettingsEvent::Leave);
+            INPUT.with(|q| q.left(QuickSettingsEvent::Leave));
             LRESULT(0)
         }
         WM_LBUTTONUP => {

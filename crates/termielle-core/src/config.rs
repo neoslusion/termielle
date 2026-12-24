@@ -259,7 +259,6 @@ fn temporary_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-#[cfg(windows)]
 fn replace_atomically(temporary: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
@@ -284,11 +283,6 @@ fn replace_atomically(temporary: &Path, destination: &Path) -> std::io::Result<(
         )
     }
     .map_err(std::io::Error::from)
-}
-
-#[cfg(not(windows))]
-fn replace_atomically(temporary: &Path, destination: &Path) -> std::io::Result<()> {
-    fs::rename(temporary, destination)
 }
 
 /// Where the app looks for the approved animation files.

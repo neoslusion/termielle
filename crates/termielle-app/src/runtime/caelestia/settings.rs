@@ -4,17 +4,14 @@
 //! stays Caelestia's; the dotfile watcher then reloads it like a hand edit.
 //! Opened with `--ctl toggle-settings`.
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostThreadMessageW, SetCursor, WM_APP,
-    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
+    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, SetCursor, WM_APP, WM_KEYDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
 };
 use windows::core::{PCWSTR, w};
 
@@ -22,6 +19,7 @@ use crate::animation::FrameBuffer;
 use crate::theme::wallpaper::CaelestiaScheme;
 
 use super::drawer::Drawer;
+use super::input::InputQueue;
 use super::ui;
 
 const SETTINGS_CLASS: PCWSTR = w!("TermielleCaelestiaSettings");
@@ -425,29 +423,15 @@ pub(crate) enum SettingsEvent {
 }
 
 thread_local! {
-    static ST_TID: RefCell<u32> = const { RefCell::new(0) };
-    static ST_EVENTS: RefCell<Vec<SettingsEvent>> = const { RefCell::new(Vec::new()) };
-    static ST_TRACKING: RefCell<bool> = const { RefCell::new(false) };
-}
-
-pub(crate) fn set_settings_thread_id(tid: u32) {
-    ST_TID.with(|c| *c.borrow_mut() = tid);
+    static INPUT: InputQueue<SettingsEvent> = const { InputQueue::new(MSG_SETTINGS_INPUT) };
 }
 
 pub(crate) fn drain_settings_events() -> Vec<SettingsEvent> {
-    ST_EVENTS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    INPUT.with(InputQueue::drain)
 }
 
 fn push_event(ev: SettingsEvent) {
-    ST_EVENTS.with(|c| c.borrow_mut().push(ev));
-    ST_TID.with(|c| {
-        let tid = *c.borrow();
-        if tid != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(tid, MSG_SETTINGS_INPUT, WPARAM(0), LPARAM(0));
-            }
-        }
-    });
+    INPUT.with(|q| q.push(ev));
 }
 
 fn point(lparam: LPARAM) -> (i32, i32) {
@@ -479,26 +463,13 @@ unsafe extern "system" fn settings_wndproc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            ST_TRACKING.with(|cell| {
-                if !*cell.borrow() {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if unsafe { TrackMouseEvent(&raw mut tme) }.is_ok() {
-                        *cell.borrow_mut() = true;
-                    }
-                }
-            });
+            INPUT.with(|q| q.track_leave(hwnd));
             let (x, y) = point(lparam);
             push_event(SettingsEvent::Hover(x, y));
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            ST_TRACKING.with(|cell| *cell.borrow_mut() = false);
-            push_event(SettingsEvent::Leave);
+            INPUT.with(|q| q.left(SettingsEvent::Leave));
             LRESULT(0)
         }
         WM_LBUTTONUP => {

@@ -21,15 +21,6 @@ impl Rect {
         }
     }
 
-    pub const fn from_xywh(x: i32, y: i32, width: i32, height: i32) -> Self {
-        Self {
-            left: x,
-            top: y,
-            right: x + width,
-            bottom: y + height,
-        }
-    }
-
     pub const fn width(self) -> i32 {
         let d = self.right - self.left;
         if d > 0 { d } else { 0 }

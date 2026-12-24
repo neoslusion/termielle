@@ -5,7 +5,6 @@
 //! Network and Bluetooth state are read on a short-lived thread only when the
 //! network card opens, so nothing polls them in the background.
 
-use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 use crate::animation::notch::{draw_progress_bar, draw_rounded_rect};
@@ -15,7 +14,6 @@ use crate::bar::volume::{self, VolumeSnapshot};
 use crate::theme::wallpaper::CaelestiaScheme;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostThreadMessageW, SetCursor, WM_APP,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
@@ -23,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::drawer::Drawer;
+use super::input::InputQueue;
 use super::services::SystemStats;
 use super::ui;
 use super::wifi::WifiNetwork;
@@ -55,29 +54,15 @@ pub(crate) enum PopoutEvent {
 }
 
 thread_local! {
-    static PO_TID: RefCell<u32> = const { RefCell::new(0) };
-    static PO_EVENTS: RefCell<Vec<PopoutEvent>> = const { RefCell::new(Vec::new()) };
-    static PO_TRACKING: RefCell<bool> = const { RefCell::new(false) };
-}
-
-pub(crate) fn set_popout_thread_id(tid: u32) {
-    PO_TID.with(|c| *c.borrow_mut() = tid);
+    static INPUT: InputQueue<PopoutEvent> = const { InputQueue::new(MSG_POPOUT_INPUT) };
 }
 
 pub(crate) fn drain_popout_events() -> Vec<PopoutEvent> {
-    PO_EVENTS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    INPUT.with(InputQueue::drain)
 }
 
 fn push_event(ev: PopoutEvent) {
-    PO_EVENTS.with(|c| c.borrow_mut().push(ev));
-    PO_TID.with(|c| {
-        let tid = *c.borrow();
-        if tid != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(tid, MSG_POPOUT_INPUT, WPARAM(0), LPARAM(0));
-            }
-        }
-    });
+    INPUT.with(|q| q.push(ev));
 }
 
 fn point(lparam: LPARAM) -> (i32, i32) {
@@ -105,26 +90,13 @@ unsafe extern "system" fn popout_wndproc(
             LRESULT(1)
         }
         WM_MOUSEMOVE => {
-            PO_TRACKING.with(|cell| {
-                if !*cell.borrow() {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if unsafe { TrackMouseEvent(&raw mut tme) }.is_ok() {
-                        *cell.borrow_mut() = true;
-                    }
-                }
-            });
+            INPUT.with(|q| q.track_leave(hwnd));
             let (x, y) = point(lparam);
             push_event(PopoutEvent::Hover(x, y));
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            PO_TRACKING.with(|cell| *cell.borrow_mut() = false);
-            push_event(PopoutEvent::Leave);
+            INPUT.with(|q| q.left(PopoutEvent::Leave));
             LRESULT(0)
         }
         WM_LBUTTONUP => {

@@ -4,7 +4,6 @@
 //! corner of the outer frame with smooth slide+fade animation (`DrawerAnimator`),
 //! click-to-dismiss, "Clear All" pill, Do Not Disturb support, and auto-expiry.
 
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -15,17 +14,17 @@ use crate::runtime::layered::present_layered;
 use crate::theme::wallpaper::CaelestiaScheme;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_HAND, LoadCursorW,
-    MA_NOACTIVATE, PostThreadMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetWindowPos, ShowWindow, WM_APP,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use super::anim::{DrawerAnimator, slide_offset_px};
+use super::input::InputQueue;
 use super::truncate_chars;
 use super::ui::{self, icon};
 
@@ -303,29 +302,15 @@ pub(crate) fn clear_notifications() {
 }
 
 thread_local! {
-    static NOTIF_TID: RefCell<u32> = const { RefCell::new(0) };
-    static NOTIF_EVENTS: RefCell<Vec<NotifEvent>> = const { RefCell::new(Vec::new()) };
-    static NOTIF_TRACKING: RefCell<bool> = const { RefCell::new(false) };
-}
-
-pub(crate) fn set_notif_thread_id(tid: u32) {
-    NOTIF_TID.with(|c| *c.borrow_mut() = tid);
+    static INPUT: InputQueue<NotifEvent> = const { InputQueue::new(MSG_NOTIF_INPUT) };
 }
 
 pub(crate) fn drain_notif_events() -> Vec<NotifEvent> {
-    NOTIF_EVENTS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    INPUT.with(InputQueue::drain)
 }
 
 fn push_notif_event(ev: NotifEvent) {
-    NOTIF_EVENTS.with(|c| c.borrow_mut().push(ev));
-    NOTIF_TID.with(|c| {
-        let tid = *c.borrow();
-        if tid != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(tid, MSG_NOTIF_INPUT, WPARAM(0), LPARAM(0));
-            }
-        }
-    });
+    INPUT.with(|q| q.push(ev));
 }
 
 #[inline]
@@ -355,19 +340,7 @@ unsafe extern "system" fn notif_wndproc(
             LRESULT(1)
         }
         WM_MOUSEMOVE => {
-            NOTIF_TRACKING.with(|cell| {
-                if !*cell.borrow() {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if unsafe { TrackMouseEvent(&raw mut tme) }.is_ok() {
-                        *cell.borrow_mut() = true;
-                    }
-                }
-            });
+            INPUT.with(|q| q.track_leave(hwnd));
             push_notif_event(NotifEvent::Hover(
                 signed_lo(lparam.0 as usize),
                 signed_hi(lparam.0 as usize),
@@ -375,8 +348,7 @@ unsafe extern "system" fn notif_wndproc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            NOTIF_TRACKING.with(|cell| *cell.borrow_mut() = false);
-            push_notif_event(NotifEvent::Leave);
+            INPUT.with(|q| q.left(NotifEvent::Leave));
             LRESULT(0)
         }
         WM_LBUTTONUP => {

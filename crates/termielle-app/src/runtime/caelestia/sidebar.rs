@@ -4,21 +4,17 @@
 //! Opened with `caelestia:sidebar` (Super+N in Caelestia's keybinds) or
 //! `--ctl toggle-sidebar`.
 
-use std::cell::RefCell;
-
 use crate::theme::wallpaper::CaelestiaScheme;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostThreadMessageW, SetCursor,
-    WHEEL_DELTA, WM_APP, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_SETCURSOR,
+    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, SetCursor, WHEEL_DELTA, WM_APP,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR,
 };
 use windows::core::{PCWSTR, w};
 
 use super::drawer::Drawer;
+use super::input::InputQueue;
 use super::notifications::{self, HistoryItem};
 use super::ui::{self, icon};
 
@@ -48,29 +44,15 @@ pub(crate) enum SidebarEvent {
 }
 
 thread_local! {
-    static SB_TID: RefCell<u32> = const { RefCell::new(0) };
-    static SB_EVENTS: RefCell<Vec<SidebarEvent>> = const { RefCell::new(Vec::new()) };
-    static SB_TRACKING: RefCell<bool> = const { RefCell::new(false) };
-}
-
-pub(crate) fn set_sidebar_thread_id(tid: u32) {
-    SB_TID.with(|c| *c.borrow_mut() = tid);
+    static INPUT: InputQueue<SidebarEvent> = const { InputQueue::new(MSG_SIDEBAR_INPUT) };
 }
 
 pub(crate) fn drain_sidebar_events() -> Vec<SidebarEvent> {
-    SB_EVENTS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    INPUT.with(InputQueue::drain)
 }
 
 fn push_event(ev: SidebarEvent) {
-    SB_EVENTS.with(|c| c.borrow_mut().push(ev));
-    SB_TID.with(|c| {
-        let tid = *c.borrow();
-        if tid != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(tid, MSG_SIDEBAR_INPUT, WPARAM(0), LPARAM(0));
-            }
-        }
-    });
+    INPUT.with(|q| q.push(ev));
 }
 
 fn point(lparam: LPARAM) -> (i32, i32) {
@@ -102,26 +84,13 @@ unsafe extern "system" fn sidebar_wndproc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            SB_TRACKING.with(|cell| {
-                if !*cell.borrow() {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if unsafe { TrackMouseEvent(&raw mut tme) }.is_ok() {
-                        *cell.borrow_mut() = true;
-                    }
-                }
-            });
+            INPUT.with(|q| q.track_leave(hwnd));
             let (x, y) = point(lparam);
             push_event(SidebarEvent::Hover(x, y));
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            SB_TRACKING.with(|cell| *cell.borrow_mut() = false);
-            push_event(SidebarEvent::Leave);
+            INPUT.with(|q| q.left(SidebarEvent::Leave));
             LRESULT(0)
         }
         WM_LBUTTONUP => {

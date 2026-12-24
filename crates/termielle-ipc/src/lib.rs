@@ -4,104 +4,17 @@
 //! [`MAX_EVENT_BYTES`] bytes and is then closed. The transport never retains,
 //! parses, or logs the payload; decoding is the caller's job.
 //!
-//! The transport is platform-abstracted. Windows uses an owner-only named pipe
-//! (`\\.\pipe\termielle-v1`); Unix-like systems use an owner-only Unix domain
-//! socket in the user's runtime or data directory. Both backends expose the
-//! same [`EventClient`] and [`EventServer`] API and honor the same
-//! one-connection-per-event contract, so the emitter and the app never
-//! mention a transport.
-
-use std::sync::atomic::{AtomicU64, Ordering};
+//! The transport is an owner-only named pipe, [`DEFAULT_PIPE_NAME`].
 
 use termielle_core::MAX_EVENT_BYTES;
 
-#[cfg(windows)]
 mod security;
-#[cfg(unix)]
-mod unix_socket;
-#[cfg(windows)]
 mod windows_pipe;
 
-#[cfg(unix)]
-pub use unix_socket::{EventClient, EventServer};
-#[cfg(windows)]
 pub use windows_pipe::{EventClient, EventServer};
 
 /// The endpoint the app listens on when nothing is configured.
-///
-/// Windows keeps the historical constant so the app and diagnostics can
-/// compare against it; Unix derives a per-user socket path from the
-/// environment, so callers use [`default_endpoint`].
-#[cfg(windows)]
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\termielle-v1";
-
-/// The default endpoint the app listens on, as a pipe name on Windows and
-/// a socket path on Unix.
-///
-/// On Unix the socket lives under `$XDG_RUNTIME_DIR` when that is set, else
-/// under the user's data directory, else in the system temp directory as a
-/// last resort. Every choice is per-user so a multi-user machine never mixes
-/// apps.
-pub fn default_endpoint() -> String {
-    #[cfg(windows)]
-    {
-        DEFAULT_PIPE_NAME.to_owned()
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-            return std::path::Path::new(&runtime)
-                .join("termielle-v1.sock")
-                .to_string_lossy()
-                .into_owned();
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return std::path::Path::new(&home)
-                .join(".local")
-                .join("share")
-                .join("termielle")
-                .join("termielle-v1.sock")
-                .to_string_lossy()
-                .into_owned();
-        }
-        std::env::temp_dir()
-            .join("termielle-v1.sock")
-            .to_string_lossy()
-            .into_owned()
-    }
-}
-
-/// A unique, per-process test endpoint: a named pipe on Windows, a socket in
-/// the system temp directory on Unix. Two calls never collide, and no test can
-/// reach a developer's live app. For diagnostics harnesses and integration
-/// tests only; not part of the stable API.
-#[doc(hidden)]
-pub fn test_endpoint(label: &str) -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
-
-    #[cfg(windows)]
-    {
-        format!(
-            r"\\.\pipe\termielle-test-{}-{}-{}",
-            std::process::id(),
-            label,
-            ticket
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::temp_dir()
-            .join(format!(
-                "termielle-test-{}-{}-{}.sock",
-                std::process::id(),
-                label,
-                ticket
-            ))
-            .to_string_lossy()
-            .into_owned()
-    }
-}
 
 /// Why an event could not be delivered or received.
 ///
@@ -130,8 +43,7 @@ pub enum IpcError {
     /// The line is longer than the protocol allows and was never transmitted.
     #[error("event line exceeds {MAX_EVENT_BYTES} bytes")]
     TooLarge,
-    /// Any other OS failure, carrying only its numeric code: a Win32 error on
-    /// Windows, an errno on Unix.
+    /// Any other OS failure, carrying only its Win32 error code.
     #[error("transport operation failed with OS error {0}")]
     Os(u32),
 }
@@ -140,7 +52,6 @@ pub enum IpcError {
 ///
 /// `HRESULT::from_win32` maps a DWORD `code` to `0x8007_0000 | code`; this is
 /// the inverse for facility-Win32 results and a passthrough for anything else.
-#[cfg(windows)]
 pub(crate) fn win32_code(error: &windows::core::Error) -> u32 {
     let hresult = error.code().0 as u32;
     if hresult & 0xFFFF_0000 == 0x8007_0000 {
@@ -151,7 +62,6 @@ pub(crate) fn win32_code(error: &windows::core::Error) -> u32 {
 }
 
 /// Classifies a `windows` error that has no more specific handling.
-#[cfg(windows)]
 pub(crate) fn from_win32(error: windows::core::Error) -> IpcError {
     IpcError::Os(win32_code(&error))
 }

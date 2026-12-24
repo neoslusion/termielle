@@ -13,6 +13,7 @@ mod desktop_clock;
 mod drawer;
 mod edges;
 mod frame;
+mod input;
 mod island;
 mod launcher;
 mod live;
@@ -46,29 +47,23 @@ pub(crate) use standalone::run_standalone_shell;
 
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
-use bar::{MSG_BAR_INPUT, VerticalBar, drain_bar_events, set_bar_thread_id};
-use dashboard::{DashboardDrawer, MSG_DASH_INPUT, drain_dash_events, set_dash_thread_id};
+use bar::{MSG_BAR_INPUT, VerticalBar, drain_bar_events};
+use dashboard::{DashboardDrawer, MSG_DASH_INPUT, drain_dash_events};
 use frame::OuterFrame;
 use island::{Island, IslandAction, MSG_ISLAND_INPUT};
-use launcher::{
-    CaelestiaLauncher, MSG_LAUNCHER_INPUT, drain_launcher_events, set_launcher_thread_id,
-};
-use notifications::{MSG_NOTIF_INPUT, NotificationStack, drain_notif_events, set_notif_thread_id};
+use launcher::{CaelestiaLauncher, MSG_LAUNCHER_INPUT, drain_launcher_events};
+use notifications::{MSG_NOTIF_INPUT, NotificationStack, drain_notif_events};
 use osd::VolumeOsd;
-use popout::{
-    MSG_POPOUT_DATA, MSG_POPOUT_INPUT, Popout, drain_popout_events, set_popout_thread_id,
-};
-use quick_settings::{MSG_QS_INPUT, QuickSettingsDrawer, drain_qs_events, set_qs_thread_id};
+use popout::{MSG_POPOUT_DATA, MSG_POPOUT_INPUT, Popout, drain_popout_events};
+use quick_settings::{MSG_QS_INPUT, QuickSettingsDrawer, drain_qs_events};
 use services::{Changes, Services};
-use session::{MSG_SESSION_INPUT, SessionDrawer, drain_session_events, set_session_thread_id};
-use settings::{MSG_SETTINGS_INPUT, SettingsDrawer, drain_settings_events, set_settings_thread_id};
-use sidebar::{MSG_SIDEBAR_INPUT, SidebarDrawer, drain_sidebar_events, set_sidebar_thread_id};
+use session::{MSG_SESSION_INPUT, SessionDrawer, drain_session_events};
+use settings::{MSG_SETTINGS_INPUT, SettingsDrawer, drain_settings_events};
+use sidebar::{MSG_SIDEBAR_INPUT, SidebarDrawer, drain_sidebar_events};
 use termielle_core::{IslandConfig, WmConfig, load_config, save_config_atomic};
 use termielle_wm::snapshot::{MonitorId, MonitorSnapshot, WmSnapshot};
 use watcher::DotfileWatcher;
-use window_info::{
-    MSG_WININFO_INPUT, WindowInfoDrawer, drain_window_info_events, set_window_info_thread_id,
-};
+use window_info::{MSG_WININFO_INPUT, WindowInfoDrawer, drain_window_info_events};
 use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
@@ -540,16 +535,6 @@ fn spawn_shell_thread(initial: ShellParams) -> windows::core::Result<MessageThre
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
         let thread_id = unsafe { GetCurrentThreadId() };
-        set_bar_thread_id(thread_id);
-        set_dash_thread_id(thread_id);
-        set_session_thread_id(thread_id);
-        set_launcher_thread_id(thread_id);
-        set_notif_thread_id(thread_id);
-        set_qs_thread_id(thread_id);
-        set_window_info_thread_id(thread_id);
-        set_popout_thread_id(thread_id);
-        set_sidebar_thread_id(thread_id);
-        set_settings_thread_id(thread_id);
 
         let (tx, rx) = mpsc::channel::<ShellMsg>();
         if let Ok(mut guard) = handle_slot().lock() {
@@ -2133,16 +2118,6 @@ impl Shell {
         if let Ok(mut guard) = handle_slot().lock() {
             *guard = None;
         }
-        set_bar_thread_id(0);
-        set_dash_thread_id(0);
-        set_session_thread_id(0);
-        set_launcher_thread_id(0);
-        set_notif_thread_id(0);
-        set_qs_thread_id(0);
-        set_window_info_thread_id(0);
-        set_popout_thread_id(0);
-        set_sidebar_thread_id(0);
-        set_settings_thread_id(0);
         self.volume_watcher = None;
         self.mic_watcher = None;
     }

@@ -3,8 +3,6 @@
 //! to move it to a workspace, float or tile it, or close it. Unlike
 //! Caelestia it has no live preview.
 
-use std::cell::RefCell;
-
 use crate::animation::notch::draw_rounded_rect;
 use crate::runtime::wm::{self, WmCommand};
 use crate::theme::wallpaper::CaelestiaScheme;
@@ -13,17 +11,16 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARA
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetWindowRect, GetWindowThreadProcessId, IDC_HAND, LoadCursorW, MA_NOACTIVATE,
-    PostMessageW, PostThreadMessageW, SetCursor, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
+    PostMessageW, SetCursor, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_SETCURSOR,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
 use super::drawer::Drawer;
+use super::input::InputQueue;
 use super::preview::LivePreview;
 use super::services::ActiveWindow;
 use super::ui;
@@ -51,29 +48,15 @@ pub(crate) enum WindowInfoEvent {
 }
 
 thread_local! {
-    static WI_TID: RefCell<u32> = const { RefCell::new(0) };
-    static WI_EVENTS: RefCell<Vec<WindowInfoEvent>> = const { RefCell::new(Vec::new()) };
-    static WI_TRACKING: RefCell<bool> = const { RefCell::new(false) };
-}
-
-pub(crate) fn set_window_info_thread_id(tid: u32) {
-    WI_TID.with(|c| *c.borrow_mut() = tid);
+    static INPUT: InputQueue<WindowInfoEvent> = const { InputQueue::new(MSG_WININFO_INPUT) };
 }
 
 pub(crate) fn drain_window_info_events() -> Vec<WindowInfoEvent> {
-    WI_EVENTS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    INPUT.with(InputQueue::drain)
 }
 
 fn push_event(ev: WindowInfoEvent) {
-    WI_EVENTS.with(|c| c.borrow_mut().push(ev));
-    WI_TID.with(|c| {
-        let tid = *c.borrow();
-        if tid != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(tid, MSG_WININFO_INPUT, WPARAM(0), LPARAM(0));
-            }
-        }
-    });
+    INPUT.with(|q| q.push(ev));
 }
 
 fn point(lparam: LPARAM) -> (i32, i32) {
@@ -105,26 +88,13 @@ unsafe extern "system" fn window_info_wndproc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            WI_TRACKING.with(|cell| {
-                if !*cell.borrow() {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if unsafe { TrackMouseEvent(&raw mut tme) }.is_ok() {
-                        *cell.borrow_mut() = true;
-                    }
-                }
-            });
+            INPUT.with(|q| q.track_leave(hwnd));
             let (x, y) = point(lparam);
             push_event(WindowInfoEvent::Hover(x, y));
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            WI_TRACKING.with(|cell| *cell.borrow_mut() = false);
-            push_event(WindowInfoEvent::Leave);
+            INPUT.with(|q| q.left(WindowInfoEvent::Leave));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
