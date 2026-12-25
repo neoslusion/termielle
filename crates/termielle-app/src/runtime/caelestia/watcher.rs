@@ -107,6 +107,18 @@ fn record_dir_shallow(map: &mut Files, dir: &Path, depth: u8) {
     }
 }
 
+/// User overrides that Caelestia's hyprland.conf or hyprland.lua loads.
+fn record_user_overrides(map: &mut Files, dir: &Path) {
+    for name in [
+        "hypr-vars.conf",
+        "hypr-user.conf",
+        "hypr-vars.lua",
+        "hypr-user.lua",
+    ] {
+        record_file(map, &dir.join(name));
+    }
+}
+
 fn compute_fingerprint(cfg: &DotfilesConfig) -> Fingerprint {
     let mut snap = Fingerprint::default();
     let entries = &mut snap.config;
@@ -124,14 +136,8 @@ fn compute_fingerprint(cfg: &DotfilesConfig) -> Fingerprint {
         record_file(entries, &shell);
         record_file(entries, &shell.with_file_name("shell-tokens.json"));
     }
-    // User overrides that Caelestia's hyprland.lua loads.
-    for rel in [
-        r".config\caelestia\hypr-vars.lua",
-        r".config\caelestia\hypr-user.lua",
-    ] {
-        if let Some(path) = candidate_path(None, rel) {
-            record_file(entries, &path);
-        }
+    if let Some(dir) = candidate_path(None, r".config\caelestia") {
+        record_user_overrides(entries, &dir);
     }
     if let Some(scheme) = candidate_path(cfg.caelestia_scheme_json.as_deref(), SCHEME_FILE) {
         record_file(&mut snap.scheme, &scheme);
@@ -145,6 +151,26 @@ fn compute_fingerprint(cfg: &DotfilesConfig) -> Fingerprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_overrides_are_watched_in_conf_and_lua_form() {
+        let dir = std::env::temp_dir().join(format!("termielle-overrides-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = [
+            "hypr-user.conf",
+            "hypr-user.lua",
+            "hypr-vars.conf",
+            "hypr-vars.lua",
+        ];
+        for name in names {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        let mut files = Files::default();
+        record_user_overrides(&mut files, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let watched: Vec<_> = files.keys().filter_map(|p| p.file_name()).collect();
+        assert_eq!(watched, names);
+    }
 
     #[test]
     fn a_theme_change_is_told_apart_from_a_config_change() {
