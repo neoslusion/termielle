@@ -24,10 +24,6 @@ const TOAST_POLL_MS: u64 = 1000;
 /// Asks for the list anyway after this long, should that file ever move.
 const FULL_CHECK: Duration = Duration::from_secs(30);
 
-/// Budget for the consent-backed access call (once, at startup, off thread).
-const ACCESS_POLL_MS: u64 = 100;
-const ACCESS_BUDGET_ROUNDS: u32 = 100;
-
 /// How many notification ids the seen-set retains; older ones may re-fire
 /// after heavy churn, which is preferable to unbounded growth.
 const MAX_SEEN: usize = 128;
@@ -82,17 +78,20 @@ impl ToastBatch {
     }
 }
 
+type FileStamp = (SystemTime, u64);
+type DbStamp = (FileStamp, Option<FileStamp>);
+
 /// Decides whether a look at Windows' notification list is worth its cost.
 #[derive(Default)]
 struct Changes {
-    stamp: Option<(SystemTime, u64)>,
+    stamp: Option<DbStamp>,
     asked: Option<Instant>,
     /// The file changed at the last look; the list may lag behind it.
     again: bool,
 }
 
 impl Changes {
-    fn should_ask(&mut self, stamp: Option<(SystemTime, u64)>, now: Instant) -> bool {
+    fn should_ask(&mut self, stamp: Option<DbStamp>, now: Instant) -> bool {
         let changed = stamp.is_none() || stamp != self.stamp;
         let due = self.asked.is_none_or(|t| now - t >= FULL_CHECK);
         let ask = changed || self.again || due;
@@ -105,12 +104,26 @@ impl Changes {
     }
 }
 
-/// Time and size of the file Windows writes every new notification to.
-fn list_stamp() -> Option<(SystemTime, u64)> {
-    let file = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-        .join(r"Microsoft\Windows\Notifications\wpndatabase.db-wal");
-    let meta = std::fs::metadata(file).ok()?;
+fn open_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    // Open the file handle instead of calling `fs::metadata`, because NTFS
+    // directory metadata can lag behind while SQLite keeps the WAL open.
+    let meta = std::fs::File::open(path).ok()?.metadata().ok()?;
     Some((meta.modified().ok()?, meta.len()))
+}
+
+fn notifications_dir() -> Option<std::path::PathBuf> {
+    Some(
+        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join(r"Microsoft\Windows\Notifications"),
+    )
+}
+
+/// Time and size of Windows' notification database and its optional WAL file.
+fn list_stamp() -> Option<DbStamp> {
+    let dir = notifications_dir()?;
+    let db = dir.join("wpndatabase.db");
+    let wal = dir.join("wpndatabase.db-wal");
+    Some((open_stamp(&db)?, open_stamp(&wal)))
 }
 
 /// Bounded seen-set of notification ids.
@@ -150,26 +163,6 @@ fn trim_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-/// Blocks a WinRT async operation by polling status (Startup/access path;
-/// never the GUI thread).
-fn block_async<T, Op>(
-    op: &Op,
-    status: impl Fn(&Op) -> windows::core::Result<windows_future::AsyncStatus>,
-    results: impl FnOnce() -> windows::core::Result<T>,
-    rounds: u32,
-    wait_ms: u64,
-) -> windows::core::Result<T> {
-    use windows_future::AsyncStatus;
-    for _ in 0..rounds {
-        match status(op)? {
-            AsyncStatus::Completed => return results(),
-            AsyncStatus::Canceled | AsyncStatus::Error => return Err(windows::core::Error::empty()),
-            _ => std::thread::sleep(Duration::from_millis(wait_ms)),
-        }
-    }
-    Err(windows::core::Error::empty())
-}
-
 /// Starts the toast watcher. It exits when the receiver is dropped, or
 /// silently after one access denial (fail-open: the island is unaffected).
 /// `wake` runs after each batch is sent, so the receiver can paint promptly.
@@ -191,22 +184,25 @@ pub fn spawn_toast_watcher(
             Ok(l) => l,
             Err(_) => return,
         };
-        let access = listener.RequestAccessAsync().ok().and_then(|op| {
-            block_async(
-                &op,
-                |o| o.Status(),
-                || op.GetResults(),
-                ACCESS_BUDGET_ROUNDS,
-                ACCESS_POLL_MS,
-            )
+        let access = listener
+            .RequestAccessAsync()
             .ok()
-        });
+            .and_then(|op| op.join().ok());
         if access != Some(UserNotificationListenerAccessStatus::Allowed) {
             return;
         }
         let mut seen = SeenIds::default();
         let mut seeded = false;
         let mut changes = Changes::default();
+        let (dir_tx, dir_rx) = std::sync::mpsc::channel::<()>();
+        let _dir_watcher = notifications_dir().and_then(|dir| {
+            crate::runtime::caelestia::watcher::DirChangeWatcher::start(
+                vec![(dir, false)],
+                move || {
+                    let _ = dir_tx.send(());
+                },
+            )
+        });
         loop {
             let ask = changes.should_ask(list_stamp(), Instant::now());
             if let Some(ids) = ask.then(|| current_toast_ids(&listener)).flatten() {
@@ -233,7 +229,17 @@ pub fn spawn_toast_watcher(
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(TOAST_POLL_MS));
+            if _dir_watcher.is_some() {
+                let wait = if changes.again {
+                    Duration::from_millis(350)
+                } else {
+                    FULL_CHECK
+                };
+                let _ = dir_rx.recv_timeout(wait);
+                while dir_rx.try_recv().is_ok() {}
+            } else {
+                std::thread::sleep(Duration::from_millis(TOAST_POLL_MS));
+            }
         }
     })
 }
@@ -241,10 +247,11 @@ pub fn spawn_toast_watcher(
 /// Ids currently in Action Center; `None` on transient failure (keeps the
 /// old seen-set and retries next poll).
 fn current_toast_ids(listener: &UserNotificationListener) -> Option<Vec<u32>> {
-    let op = listener
+    let list = listener
         .GetNotificationsAsync(NotificationKinds::Toast)
+        .ok()?
+        .join()
         .ok()?;
-    let list = block_async(&op, |o| o.Status(), || op.GetResults(), 50, 50).ok()?;
     Some(list.into_iter().filter_map(|n| n.Id().ok()).collect())
 }
 
@@ -312,11 +319,39 @@ mod tests {
         let mut c = Changes::default();
         let start = Instant::now();
         let (old, new) = (SystemTime::UNIX_EPOCH, SystemTime::now());
-        let mut at = |s: u64, time| c.should_ask(Some((time, 1)), start + Duration::from_secs(s));
-        assert_eq!([at(0, old), at(1, old)], [true, true]);
-        assert_eq!([at(2, old), at(3, old)], [false, false]);
-        assert_eq!([at(4, new), at(5, new), at(6, new)], [true, true, false]);
-        assert!(at(35, new), "still checked now and then");
+        let mut at =
+            |s: u64, db, wal| c.should_ask(Some((db, wal)), start + Duration::from_secs(s));
+        // WAL absent: still tracks the database without polling every second.
+        assert_eq!(
+            [at(0, (old, 10), None), at(1, (old, 10), None)],
+            [true, true]
+        );
+        assert_eq!(
+            [at(2, (old, 10), None), at(3, (old, 10), None)],
+            [false, false]
+        );
+        // WAL created: triggers a check and one follow-up.
+        assert_eq!(
+            [
+                at(4, (old, 10), Some((new, 1))),
+                at(5, (old, 10), Some((new, 1))),
+                at(6, (old, 10), Some((new, 1))),
+            ],
+            [true, true, false]
+        );
+        // DB modified: triggers again.
+        assert_eq!(
+            [
+                at(7, (new, 12), Some((new, 1))),
+                at(8, (new, 12), Some((new, 1))),
+                at(9, (new, 12), Some((new, 1))),
+            ],
+            [true, true, false]
+        );
+        assert!(
+            at(40, (new, 12), Some((new, 1))),
+            "still checked now and then"
+        );
         assert!(c.should_ask(None, start), "no file: always ask");
     }
 }

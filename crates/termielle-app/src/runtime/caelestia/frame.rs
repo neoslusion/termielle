@@ -84,6 +84,7 @@ impl Piece {
                 None,
             )?
         };
+        crate::win_util::mark_shell_overlay(hwnd);
         Ok(Self {
             hwnd,
             visible: false,

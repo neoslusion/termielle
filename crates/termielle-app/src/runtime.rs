@@ -3,6 +3,7 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +23,12 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, PROCESS_ACCESS_RIGHTS, WaitForSingleObject,
+    CREATE_NEW_PROCESS_GROUP, CreateMutexW, DETACHED_PROCESS, GetCurrentProcess,
+    GetExitCodeProcess, OpenMutexW, OpenProcess, PROCESS_ACCESS_RIGHTS,
+    SYNCHRONIZATION_SYNCHRONIZE, SetProcessWorkingSetSize, WaitForSingleObject,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::core::PCWSTR;
 
@@ -36,6 +42,11 @@ mod worker;
 /// `SYNCHRONIZE` from winnt.h (0x00100000). The `windows` crate does not bind
 /// the constant, and the watchdog needs nothing else from the process.
 const PROCESS_SYNCHRONIZE_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(0x0010_0000);
+/// `PROCESS_QUERY_LIMITED_INFORMATION` from winnt.h (0x1000), used by the
+/// watchdog to read the parent's exit code for crash recovery.
+const PROCESS_QUERY_LIMITED_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(0x1000);
+/// Exit code returned when the shell thread catches a panic.
+const PANIC_EXIT_CODE: i32 = 101;
 
 /// `INFINITE` from winbase.h. The `windows` crate does not bind it, and a
 /// watchdog that outlives its parent is exactly the wait that never times out.
@@ -46,10 +57,12 @@ struct Cli {
     pipe: Option<String>,
     config_path: Option<PathBuf>,
     restore_taskbar: bool,
+    try_mode: bool,
     power: Option<bool>,
     power_only: bool,
     power_conflict: bool,
     watchdog_parent_pid: Option<u32>,
+    watchdog_detach_pid: Option<u32>,
     ctl: Option<Vec<String>>,
     apply_preset: Option<String>,
 }
@@ -60,6 +73,12 @@ impl Cli {
         self.pipe
             .clone()
             .unwrap_or_else(|| DEFAULT_PIPE_NAME.to_string())
+    }
+
+    fn has_conflict(&self) -> bool {
+        self.power_conflict
+            || (self.power.is_some() && self.restore_taskbar)
+            || (self.try_mode && (self.power.is_some() || self.restore_taskbar))
     }
 
     fn parse(mut args: impl Iterator<Item = String>) -> Self {
@@ -75,8 +94,12 @@ impl Cli {
                 "--pipe" => cli.pipe = args.next(),
                 "--config" => cli.config_path = args.next().map(PathBuf::from),
                 "--restore-taskbar" => cli.restore_taskbar = true,
+                "--try" => cli.try_mode = true,
                 "--watchdog-parent-pid" => {
                     cli.watchdog_parent_pid = args.next().and_then(|value| value.parse().ok());
+                }
+                "--watchdog-detach" => {
+                    cli.watchdog_detach_pid = args.next().and_then(|value| value.parse().ok());
                 }
                 "--apply-preset" => cli.apply_preset = args.next(),
                 "--ctl" => {
@@ -90,15 +113,28 @@ impl Cli {
     }
 }
 
+/// Keeps `--try` safe alongside the untouched Windows desktop: never hide the
+/// taskbar, never reserve work-area space, and never start the tiling WM.
+pub(crate) fn apply_try_mode(config: &mut AppConfig) {
+    config.island.bar.replace_taskbar = false;
+    config.island.bar.reserve_space = false;
+    config.island.wm.enabled = false;
+}
+
 /// Runs Termielle and returns the process exit code.
 pub fn run() -> i32 {
-    // Before the panic hook below: a crash of the wallpaper's own process must
-    // not bring back the taskbar the shell hides.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // Before the panic hook below: a crash of the wallpaper's own process or
+    // the short-lived watchdog trampoline must not disturb the taskbar.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(("--live-wallpaper", rest)) = args.split_first().map(|(a, r)| (a.as_str(), r)) {
         return crate::live_wallpaper::run(rest);
     }
     let cli = Cli::parse(std::env::args().skip(1));
+    if let Some(pid) = cli.watchdog_detach_pid {
+        detach_taskbar_watchdog(pid);
+        return 0;
+    }
     let paths = RuntimePaths::current();
     if let Some(directory) = paths.data_dir.as_ref() {
         let _ = std::fs::create_dir_all(directory);
@@ -124,12 +160,13 @@ pub fn run() -> i32 {
                     "location: {}",
                     info.location().map(|l| l.to_string()).unwrap_or_default()
                 );
+                let _ = writeln!(f, "{}", std::backtrace::Backtrace::force_capture());
             }
         }
     }));
 
-    if cli.power_conflict || (cli.power.is_some() && cli.restore_taskbar) {
-        report_power_error("Use --enable or --disable separately from taskbar recovery.");
+    if cli.has_conflict() {
+        report_power_error("Use --enable, --disable, --try, and --restore-taskbar separately.");
         return 2;
     }
     // Recovery must run even when Termielle itself is deliberately off.
@@ -156,29 +193,33 @@ pub fn run() -> i32 {
         return ctl::run_ctl_cli(ctl_args, &cfg_path);
     }
 
-    let Some(directory) = paths.power_directory() else {
-        report_power_error("Termielle has no data directory in this environment.");
-        return 1;
-    };
-    if let Some(enabled) = cli.power {
-        if let Err(error) = crate::power::PowerStore::new(directory.clone()).set_enabled(enabled) {
-            report_power_error(&format!(
-                "Couldn't change Termielle's on/off preference: {error}"
-            ));
+    if !cli.try_mode {
+        let Some(directory) = paths.power_directory() else {
+            report_power_error("Termielle has no data directory in this environment.");
             return 1;
+        };
+        if let Some(enabled) = cli.power {
+            if let Err(error) =
+                crate::power::PowerStore::new(directory.clone()).set_enabled(enabled)
+            {
+                report_power_error(&format!(
+                    "Couldn't change Termielle's on/off preference: {error}"
+                ));
+                return 1;
+            }
+            if !enabled || cli.power_only {
+                return 0;
+            }
         }
-        if !enabled || cli.power_only {
-            return 0;
-        }
-    }
-    match crate::power::PowerStore::new(directory).is_disabled() {
-        Ok(true) => return 0,
-        Ok(false) => {}
-        Err(error) => {
-            report_power_error(&format!(
-                "Couldn't read Termielle's on/off preference: {error}"
-            ));
-            return 1;
+        match crate::power::PowerStore::new(directory).is_disabled() {
+            Ok(true) => return 0,
+            Ok(false) => {}
+            Err(error) => {
+                report_power_error(&format!(
+                    "Couldn't read Termielle's on/off preference: {error}"
+                ));
+                return 1;
+            }
         }
     }
 
@@ -232,11 +273,34 @@ pub fn run() -> i32 {
         }
     }
 
+    if cli.try_mode {
+        apply_try_mode(&mut config);
+    } else if !config.island.bar.replace_taskbar && crate::bar::appbar::has_pending_restore() {
+        // Recover any taskbar left hidden by an earlier crash.
+        crate::bar::appbar::restore_taskbar_force();
+    }
+
     config.island.clamp();
     let cfg_path = cli.config_path.or_else(|| paths.config_path());
     caelestia::agents::listen(endpoint, config.ready_hold_ms, config.busy_stall_ms);
-    let restart = caelestia::run_standalone_shell(config, cfg_path, &paths, spawn_taskbar_watchdog);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        caelestia::run_standalone_shell(
+            config,
+            cfg_path,
+            &paths,
+            cli.try_mode,
+            spawn_taskbar_watchdog,
+        )
+    }));
     drop(instance);
+    let restart = match result {
+        Ok(restart) => restart,
+        Err(_) => {
+            crate::bar::appbar::restore_taskbar();
+            wm::recover_cloaked_windows();
+            return PANIC_EXIT_CODE;
+        }
+    };
     if restart {
         if let Ok(exe) = std::env::current_exe() {
             let _ = Command::new(exe)
@@ -247,10 +311,11 @@ pub fn run() -> i32 {
     0
 }
 
-/// Starts the helper that hands the taskbar back if this process dies without
-/// getting to its own teardown. Spawned at most once per process: a config
-/// reload that re-enters replacement mode must not pile up watchers, and a
-/// restart gets a fresh process (and therefore a fresh watchdog) anyway.
+/// Starts the helper that hands the taskbar and cloaked windows back if this
+/// process dies without getting to its own teardown. Launches a short-lived
+/// trampoline (`--watchdog-detach`) that exits immediately so the real watchdog
+/// is orphaned from our process tree and survives Task Manager's "End process
+/// tree". Spawned at most once per process.
 fn spawn_taskbar_watchdog() {
     static SPAWNED: AtomicBool = AtomicBool::new(false);
     if SPAWNED.swap(true, Ordering::Relaxed) {
@@ -261,39 +326,134 @@ fn spawn_taskbar_watchdog() {
     };
     let pid = std::process::id().to_string();
     let _ = Command::new(exe)
-        .args(["--restore-taskbar", "--watchdog-parent-pid"])
-        .arg(pid)
+        .args(["--watchdog-detach", &pid])
+        .creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0)
         .spawn();
+}
+
+/// Trampoline invoked with `--watchdog-detach <pid>`: spawns the detached
+/// watchdog process and exits right away so the watchdog has no live parent in
+/// Termielle's process tree.
+fn detach_taskbar_watchdog(parent_pid: u32) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let pid = parent_pid.to_string();
+    let _ = Command::new(exe)
+        .args(["--restore-taskbar", "--watchdog-parent-pid", &pid])
+        .creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0)
+        .spawn();
+}
+
+fn should_auto_restart(exit_code: Option<u32>, lived: Duration, disabled: bool) -> bool {
+    !disabled
+        && lived > Duration::from_secs(60)
+        && exit_code.is_some_and(|code| code == PANIC_EXIT_CODE as u32 || code >= 0xC000_0000)
 }
 
 fn run_taskbar_watchdog(parent_pid: Option<u32>) {
     if let Some(pid) = parent_pid {
-        wait_for_process_exit(pid);
-        // Give a replacement instance time to claim the taskbar before the
-        // watchdog restores it.
-        std::thread::sleep(Duration::from_millis(1_200));
+        // Trim idle working set so the waiting watchdog costs next to nothing.
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+        let (exit_code, lived) = wait_for_process_exit(pid);
+        // Give a replacement instance time to claim the instance lock.
+        std::thread::sleep(Duration::from_millis(500));
+        if another_termielle_active(pid) {
+            return;
+        }
+        wm::recover_cloaked_windows();
+        let restored = crate::bar::appbar::restore_taskbar_force();
+        let disabled = RuntimePaths::current()
+            .power_directory()
+            .and_then(|dir| crate::power::is_disabled(&dir).ok())
+            .unwrap_or(false);
+        if should_auto_restart(exit_code, lived, disabled) && !another_termielle_active(pid) {
+            std::thread::sleep(Duration::from_millis(1500));
+            if !another_termielle_active(pid) {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = Command::new(exe)
+                        .creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0)
+                        .spawn();
+                }
+                return;
+            }
+        }
+        if !restored {
+            // Explorer may be down or restarting; retry for up to 60 seconds.
+            for _ in 0..60 {
+                if !crate::bar::appbar::has_pending_restore() || another_termielle_active(pid) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                if crate::bar::appbar::restore_taskbar_force() {
+                    break;
+                }
+            }
+        }
+        return;
     }
-    crate::bar::appbar::restore_taskbar_force();
+    wm::recover_cloaked_windows();
+    let _ = crate::bar::appbar::restore_taskbar_force();
 }
 
-/// Blocks until `pid` exits without polling.
+fn another_termielle_active(exited_pid: u32) -> bool {
+    is_another_instance_running(DEFAULT_PIPE_NAME)
+        || crate::bar::appbar::pending_owner_pid()
+            .is_some_and(|owner| owner != exited_pid && process_alive(owner))
+}
+
+fn is_another_instance_running(pipe: &str) -> bool {
+    let (label, mutex_name) = instance_names(pipe);
+    let wide: Vec<u16> = mutex_name.encode_utf16().chain(Some(0)).collect();
+    if let Ok(handle) =
+        unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(wide.as_ptr())) }
+    {
+        let _ = unsafe { CloseHandle(handle) };
+        return true;
+    }
+    let Some(path) = lock_file_path(&label, &RuntimePaths::current()) else {
+        return false;
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .is_some_and(|pid| pid != std::process::id() && process_alive(pid))
+}
+
+/// Blocks until `pid` exits without polling, returning its exit code (when
+/// readable) and how long the watchdog observed it running.
 ///
 /// `WaitForSingleObject` on a `SYNCHRONIZE` handle parks the watchdog in the
 /// kernel, so it costs nothing while Termielle runs. A parent that cannot be
 /// opened with that right falls back to the process snapshot, which keeps its
 /// conservative "assume alive" behavior.
-fn wait_for_process_exit(pid: u32) {
-    let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE_ACCESS, false, pid) }) else {
+fn wait_for_process_exit(pid: u32) -> (Option<u32>, Duration) {
+    let started = std::time::Instant::now();
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE_ACCESS | PROCESS_QUERY_LIMITED_ACCESS,
+            false,
+            pid,
+        )
+    }
+    .or_else(|_| unsafe { OpenProcess(PROCESS_SYNCHRONIZE_ACCESS, false, pid) });
+    let Ok(handle) = handle else {
         while process_alive(pid) {
             std::thread::sleep(Duration::from_millis(200));
         }
-        return;
+        return (None, started.elapsed());
     };
+    let mut exit_code = 0u32;
     // SAFETY: `handle` is a process-owned kernel handle valid for this call.
-    unsafe {
+    let code = unsafe {
         let _ = WaitForSingleObject(handle, WAIT_FOREVER);
+        let ok = GetExitCodeProcess(handle, &raw mut exit_code).is_ok();
         let _ = CloseHandle(handle);
-    }
+        ok.then_some(exit_code)
+    };
+    (code, started.elapsed())
 }
 
 fn power_wide(value: &str) -> Vec<u16> {
@@ -413,18 +573,38 @@ impl Drop for InstanceGuard {
     }
 }
 
-/// Claims the single-instance claim; the first process wins, later ones get
-/// `ERROR_ALREADY_EXISTS`. A custom pipe gets its own claim.
-fn acquire_single_instance(pipe: &str) -> Result<InstanceGuard, u32> {
+fn instance_names(pipe: &str) -> (String, String) {
     // The pipe name keeps its `\\.\pipe\` prefix; the mutex name must not,
     // or CreateMutexW fails on the embedded device-path components.
-    let label = pipe.strip_prefix(r"\\.\pipe\").unwrap_or(pipe);
+    let label = pipe.strip_prefix(r"\\.\pipe\").unwrap_or(pipe).to_string();
     let mut name = if pipe == DEFAULT_PIPE_NAME {
         String::from("Termielle")
     } else {
         format!("Termielle-{label}")
     };
     name.truncate(250);
+    (label, name)
+}
+
+fn lock_file_path(label: &str, paths: &RuntimePaths) -> Option<PathBuf> {
+    let mut path = paths.data_dir.clone()?;
+    let mut file_name = String::from("instance-");
+    for ch in label.chars() {
+        file_name.push(if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' {
+            ch
+        } else {
+            '-'
+        });
+    }
+    path.push(file_name);
+    path.set_extension("lock");
+    Some(path)
+}
+
+/// Claims the single-instance claim; the first process wins, later ones get
+/// `ERROR_ALREADY_EXISTS`. A custom pipe gets its own claim.
+fn acquire_single_instance(pipe: &str) -> Result<InstanceGuard, u32> {
+    let (label, name) = instance_names(pipe);
     let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
 
     // SAFETY: kernel object creation with an in-bounds name; a returned
@@ -455,7 +635,7 @@ fn acquire_single_instance(pipe: &str) -> Result<InstanceGuard, u32> {
         mutex,
         lock_file: None,
     };
-    guard.lock_file = acquire_lock_file(label, &RuntimePaths::current())?;
+    guard.lock_file = acquire_lock_file(&label, &RuntimePaths::current())?;
     Ok(guard)
 }
 
@@ -463,20 +643,9 @@ fn acquire_single_instance(pipe: &str) -> Result<InstanceGuard, u32> {
 /// owner PID is no longer running. Returns `ERROR_ALREADY_EXISTS` when a
 /// live process holds the claim.
 fn acquire_lock_file(label: &str, paths: &RuntimePaths) -> Result<Option<PathBuf>, u32> {
-    let mut path = match paths.data_dir.clone() {
-        Some(dir) => dir,
-        None => return Ok(None),
+    let Some(path) = lock_file_path(label, paths) else {
+        return Ok(None);
     };
-    let mut file_name = String::from("instance-");
-    for ch in label.chars() {
-        file_name.push(if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' {
-            ch
-        } else {
-            '-'
-        });
-    }
-    path.push(file_name);
-    path.set_extension("lock");
 
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -568,5 +737,75 @@ fn config_error_code(error: &termielle_core::ConfigError) -> i32 {
     match error {
         termielle_core::ConfigError::Malformed(_) => 1,
         termielle_core::ConfigError::Io(error) => error.raw_os_error().unwrap_or(2),
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::parse(args.iter().map(|s| (*s).to_string()))
+    }
+
+    #[test]
+    fn parses_try_and_watchdog_detach_flags() {
+        let cli = parse(&["--try"]);
+        assert!(cli.try_mode);
+        assert!(!cli.has_conflict());
+
+        let detached = parse(&["--watchdog-detach", "12345"]);
+        assert_eq!(detached.watchdog_detach_pid, Some(12345));
+        assert!(!detached.has_conflict());
+
+        let bad = parse(&["--watchdog-detach", "nope"]);
+        assert_eq!(bad.watchdog_detach_pid, None);
+    }
+
+    #[test]
+    fn rejects_try_conflicts_with_power_and_recovery_flags() {
+        assert!(parse(&["--try", "--enable"]).has_conflict());
+        assert!(parse(&["--try", "--enable-only"]).has_conflict());
+        assert!(parse(&["--try", "--disable"]).has_conflict());
+        assert!(parse(&["--try", "--restore-taskbar"]).has_conflict());
+        assert!(parse(&["--enable", "--restore-taskbar"]).has_conflict());
+    }
+
+    #[test]
+    fn apply_try_mode_disables_desktop_takeover() {
+        let mut cfg = AppConfig::default();
+        cfg.island.bar.replace_taskbar = true;
+        cfg.island.bar.reserve_space = true;
+        cfg.island.wm.enabled = true;
+
+        apply_try_mode(&mut cfg);
+
+        assert!(!cfg.island.bar.replace_taskbar);
+        assert!(!cfg.island.bar.reserve_space);
+        assert!(!cfg.island.wm.enabled);
+    }
+
+    #[test]
+    fn should_auto_restart_only_on_crash_after_uptime() {
+        let short = Duration::from_secs(10);
+        let long = Duration::from_secs(61);
+        assert!(!should_auto_restart(Some(0), long, false));
+        assert!(!should_auto_restart(
+            Some(PANIC_EXIT_CODE as u32),
+            short,
+            false
+        ));
+        assert!(should_auto_restart(
+            Some(PANIC_EXIT_CODE as u32),
+            long,
+            false
+        ));
+        assert!(should_auto_restart(Some(0xC000_0005), long, false));
+        assert!(!should_auto_restart(
+            Some(PANIC_EXIT_CODE as u32),
+            long,
+            true
+        ));
+        assert!(!should_auto_restart(None, long, false));
     }
 }

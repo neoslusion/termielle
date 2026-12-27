@@ -41,12 +41,7 @@ impl NowPlaying {
     /// Must run on a thread that may block briefly (not the shell's UI loop
     /// during input), since Windows answers the first request asynchronously.
     pub(super) fn start(toast: bool) -> Option<Self> {
-        let manager = crate::tasks::block_async(
-            Sessions::RequestAsync().ok()?,
-            |op| op.Status(),
-            |op| op.GetResults(),
-        )
-        .ok()?;
+        let manager = Sessions::RequestAsync().ok()?.join().ok()?;
         let inner = Arc::new(Inner {
             manager,
             state: Mutex::new(State::default()),

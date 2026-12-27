@@ -1,7 +1,7 @@
 # Termielle
 
 [![CI](https://github.com/neoslusion/termielle/actions/workflows/ci.yml/badge.svg)](https://github.com/neoslusion/termielle/actions/workflows/ci.yml)
-[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+[![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 
 A Hyprland-style tiling desktop for Windows 11, with a shell modelled on
 [Caelestia](https://github.com/caelestia-dots/shell). Bring your existing Hyprland
@@ -39,6 +39,7 @@ to update.
 
 | To | Run |
 | --- | --- |
+| Preview safely alongside the Windows taskbar | `termielle-app.exe --try` |
 | Turn it off, and keep it off | `termielle-app.exe --disable` |
 | Turn it back on | `termielle-app.exe --enable` |
 | Uninstall | `pwsh -File "$env:LOCALAPPDATA\Termielle\bin\uninstall.ps1"` |
@@ -149,6 +150,9 @@ cargo test --workspace --all-targets
 The design follows Caelestia and Hyprland; no code is taken from either, and
 Termielle is not affiliated with them. The character comes from
 [Gemielle](https://github.com/Rainan1010/Gemielle) by Rainan1010, under the Apache
-License 2.0; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+License 2.0; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Watchdog,
+analytical spring, and `Windows.UI.Composition` glass/motion patterns are adapted
+from [Smooth](https://github.com/fursonek/smooth); see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-Termielle is licensed under the [Apache License 2.0](LICENSE).
+Termielle is licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).

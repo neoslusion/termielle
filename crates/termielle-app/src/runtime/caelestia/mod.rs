@@ -7,7 +7,9 @@ mod anim;
 mod backdrop;
 mod bar;
 mod brightness;
+mod bubble;
 mod character;
+mod compose;
 mod dashboard;
 mod desktop_clock;
 mod drawer;
@@ -36,7 +38,7 @@ mod tray;
 mod ui;
 mod visualiser;
 mod vpn;
-mod watcher;
+pub(crate) mod watcher;
 mod weather;
 mod wifi;
 mod window_icons;
@@ -45,7 +47,10 @@ mod window_info;
 pub(crate) use notifications::{clear_notifications, push_notification};
 pub(crate) use standalone::run_standalone_shell;
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use bar::{MSG_BAR_INPUT, VerticalBar, drain_bar_events};
 use dashboard::{DashboardDrawer, MSG_DASH_INPUT, drain_dash_events};
@@ -64,16 +69,20 @@ use termielle_core::{IslandConfig, WmConfig, load_config, save_config_atomic};
 use termielle_wm::snapshot::{MonitorId, MonitorSnapshot, WmSnapshot};
 use watcher::DotfileWatcher;
 use window_info::{MSG_WININFO_INPUT, WindowInfoDrawer, drain_window_info_events};
-use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetMessageW, GetWindowRect, KillTimer,
-    MSG, PostThreadMessageW, SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_TIMER,
+    DispatchMessageW, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EnumWindows, GA_ROOT,
+    GWL_EXSTYLE, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetLastActivePopup,
+    GetMessageW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, KillTimer, MSG, OBJID_WINDOW, PostThreadMessageW, SetTimer, TranslateMessage,
+    WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_TIMER,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 use crate::bar::volume::{VolumeNotify, VolumeSnapshot, VolumeWatcher, watch_mic, watch_volume};
@@ -92,6 +101,16 @@ const MSG_MIC_CHANGED: u32 = WM_APP + 61;
 const MSG_FOREGROUND: u32 = WM_APP + 49;
 /// New Windows notifications are waiting in `Shell::toasts`.
 const MSG_TOASTS: u32 = WM_APP + 60;
+/// Explorer's small flyout (`XamlExplorerHostIslandWindow`) appeared.
+const MSG_BUBBLE_SHOWN: u32 = WM_APP + 64;
+/// A new top-level window appeared during a launcher app/file handoff.
+const MSG_LAUNCH_WINDOW: u32 = WM_APP + 65;
+/// A watched dotfile directory signaled a change via `FindFirstChangeNotificationW`.
+const MSG_DOTFILES_CHANGED: u32 = WM_APP + 66;
+/// How long after launching from the launcher we wait to hand focus to the new window.
+const LAUNCH_HANDOFF_MS: u32 = 2_500;
+/// Lets `on_object_show` skip window inspection whenever no launch is pending.
+static LAUNCH_HANDOFF_ACTIVE: AtomicBool = AtomicBool::new(false);
 // The timers below have no window, so Windows ignores the id asked for and
 // returns its own: the loop matches ticks against the returned ids.
 
@@ -141,6 +160,7 @@ struct ShellParams {
     launcher_size: termielle_wm::dotfiles::LauncherSize,
     forward_toasts: bool,
     dynamic_island: bool,
+    claim_tray: bool,
 }
 
 impl ShellParams {
@@ -172,6 +192,7 @@ impl ShellParams {
             launcher_size: cfg.wm.launcher_size,
             forward_toasts: cfg.wm.forward_toasts,
             dynamic_island: cfg.wm.dynamic_island,
+            claim_tray: true,
         }
     }
 }
@@ -189,6 +210,10 @@ enum ShellMsg {
     Brightness(u8),
     /// Caps or Num Lock was just pressed.
     CheckStatus,
+    /// Display power state or session lock state changed.
+    SessionVisible(bool),
+    /// Windows wallpaper or theme broadcast (`WM_SETTINGCHANGE`).
+    WallpaperChanged,
 }
 
 /// The drawers; at most one is open at a time.
@@ -372,6 +397,20 @@ pub(crate) fn poke_status() {
     }
 }
 
+/// Pauses or resumes background ticks and live wallpaper on lock/display-off.
+pub(crate) fn set_session_visible(visible: bool) {
+    if let Some(h) = handle_slot().lock().ok().and_then(|g| g.clone()) {
+        h.send(ShellMsg::SessionVisible(visible));
+    }
+}
+
+/// Refreshes wallpaper-derived colors and backdrop after `WM_SETTINGCHANGE`.
+pub(crate) fn notify_wallpaper_changed() {
+    if let Some(h) = handle_slot().lock().ok().and_then(|g| g.clone()) {
+        h.send(ShellMsg::WallpaperChanged);
+    }
+}
+
 /// Caps Lock, Num Lock and charger state, compared between looks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StatusState {
@@ -496,8 +535,14 @@ pub(crate) struct CaelestiaShell {
 }
 
 impl CaelestiaShell {
+    #[allow(dead_code)]
     pub(crate) fn configure(&mut self, config: &IslandConfig) {
-        let params = ShellParams::from_config(config);
+        self.configure_with_mode(config, true);
+    }
+
+    pub(crate) fn configure_with_mode(&mut self, config: &IslandConfig, claim_tray: bool) {
+        let mut params = ShellParams::from_config(config);
+        params.claim_tray = claim_tray;
         if self.last.as_ref() == Some(&params) {
             return;
         }
@@ -592,6 +637,8 @@ struct Shell {
     /// Windows' own notifications, read by a watcher thread.
     toasts: Option<mpsc::Receiver<crate::toast::ToastBatch>>,
     watcher: DotfileWatcher,
+    /// Kernel directory watcher waking the shell only when dotfiles change.
+    dir_watcher: Option<watcher::DirChangeWatcher>,
     /// The Windows wallpaper at the last look, once there was one.
     wallpaper_seen: Option<WallpaperStamp>,
     live: live::LiveWallpaper,
@@ -607,6 +654,13 @@ struct Shell {
     thread_id: u32,
     /// Foreground-change hook; invalid when it could not be set.
     focus_hook: HWINEVENTHOOK,
+    /// Object-show hook for duplicate volume flyout suppression and launch focus handoff.
+    show_hook: HWINEVENTHOOK,
+    /// Explorer's last volume/brightness flyout window and correlation state.
+    volume_bubble: (HWND, bubble::VolumeBubble),
+    /// Pending app/file launch focus handoff state.
+    launch_handoff: Option<LaunchHandoff>,
+    launch_timer: usize,
     volume_notify: VolumeNotify,
     volume_watcher: Option<VolumeWatcher>,
     /// Only while the pop-up shows the microphone.
@@ -620,13 +674,16 @@ struct Shell {
     now_playing: Arc<Mutex<Option<now_playing::NowPlaying>>>,
     mic_notify: VolumeNotify,
     mic: Option<VolumeSnapshot>,
-    /// Declared last, so COM stays initialized until the watcher is gone.
-    _com: ComGuard,
+    /// False while the display is off or the session is locked.
+    session_visible: bool,
+    /// Declared last, so COM, the DispatcherQueue, and the composition device
+    /// stay initialized until every composed panel and watcher is gone.
+    _compose: compose::ComposeThreadGuard,
 }
 
 impl Shell {
     fn new(params: ShellParams, thread_id: u32, rx: mpsc::Receiver<ShellMsg>) -> Self {
-        let com = ComGuard::new();
+        let compose = compose::ComposeThreadGuard::new();
         let volume_notify: VolumeNotify = Arc::new(move || unsafe {
             let _ = PostThreadMessageW(thread_id, MSG_VOLUME_CHANGED, WPARAM(0), LPARAM(0));
         });
@@ -665,7 +722,11 @@ impl Shell {
             hover_open: None,
             toasts: None,
             watcher: DotfileWatcher::default(),
-            wallpaper_seen: None,
+            dir_watcher: None,
+            wallpaper_seen: crate::theme::wallpaper::current_wallpaper_path().map(|path| {
+                let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                (path, modified)
+            }),
             live: live::LiveWallpaper::default(),
             slow_ticks: 0,
             slow_timer: 0,
@@ -676,6 +737,10 @@ impl Shell {
             character_timer: 0,
             thread_id,
             focus_hook: HWINEVENTHOOK::default(),
+            show_hook: HWINEVENTHOOK::default(),
+            volume_bubble: (HWND::default(), bubble::VolumeBubble::default()),
+            launch_handoff: None,
+            launch_timer: 0,
             volume_notify,
             volume_watcher,
             mic_watcher: None,
@@ -686,7 +751,8 @@ impl Shell {
                 let _ = PostThreadMessageW(thread_id, MSG_MIC_CHANGED, WPARAM(0), LPARAM(0));
             }),
             mic: None,
-            _com: com,
+            session_visible: true,
+            _compose: compose,
         }
     }
 
@@ -924,9 +990,22 @@ impl Shell {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             )
         };
-        self.tray = tray::TrayHost::start(self.thread_id)
-            .map_err(|e| eprintln!("system tray unavailable: {e}"))
-            .ok();
+        self.show_hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_SHOW,
+                None,
+                Some(on_object_show),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if self.params.claim_tray {
+            self.tray = tray::TrayHost::start(self.thread_id)
+                .map_err(|e| eprintln!("system tray unavailable: {e}"))
+                .ok();
+        }
         if self.params.forward_toasts {
             let (sender, receiver) = mpsc::channel();
             let thread_id = self.thread_id;
@@ -938,6 +1017,7 @@ impl Shell {
         self.edges = edges::EdgeStrips::new(self.thread_id)
             .map_err(|e| eprintln!("hover edges unavailable: {e}"))
             .ok();
+        self.sync_dir_watcher();
         self.render(Changes::ALL);
         let mut msg = MSG::default();
         while unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.as_bool() {
@@ -946,10 +1026,47 @@ impl Shell {
                 MSG_VOLUME_CHANGED => self.on_volume_changed(),
                 MSG_MIC_CHANGED => self.on_mic_changed(),
                 vpn::MSG_NET_CHANGED => self.on_net_changed(),
-                MSG_WM_UPDATED | MSG_FOREGROUND | tray::MSG_TRAY_CHANGED => {
-                    self.repaint(Changes::NONE)
+                MSG_WM_UPDATED | tray::MSG_TRAY_CHANGED => self.repaint(Changes::NONE),
+                MSG_FOREGROUND => {
+                    if let Some(handoff) = self.launch_handoff.as_ref() {
+                        let fg = unsafe { GetForegroundWindow() };
+                        if !fg.is_invalid() && Some(fg) != handoff.before {
+                            let mut pid = 0u32;
+                            unsafe { GetWindowThreadProcessId(fg, Some(&raw mut pid)) };
+                            if pid != 0 && pid != unsafe { GetCurrentProcessId() } {
+                                self.cancel_launch_handoff();
+                            }
+                        }
+                    }
+                    self.repaint(Changes::NONE);
+                }
+                MSG_BUBBLE_SHOWN => {
+                    let hwnd = HWND(msg.wParam.0 as *mut _);
+                    self.volume_bubble.0 = hwnd;
+                    if self.volume_bubble.1.on_window(Instant::now())
+                        && !game_mode()
+                        && !self.suppressed()
+                    {
+                        bubble::hide_bubble(hwnd);
+                        self.show_volume_osd();
+                    }
+                }
+                MSG_LAUNCH_WINDOW => {
+                    let hwnd = HWND(msg.wParam.0 as *mut _);
+                    let promote = self
+                        .launch_handoff
+                        .as_ref()
+                        .is_some_and(|h| h.should_promote(hwnd.0 as isize, Instant::now()))
+                        && is_promotable_window(hwnd);
+                    if promote {
+                        let popup = unsafe { GetLastActivePopup(hwnd) };
+                        let target = if popup.is_invalid() { hwnd } else { popup };
+                        let _ = crate::runtime::layered::force_foreground(target);
+                        self.cancel_launch_handoff();
+                    }
                 }
                 edges::MSG_EDGE_HOVER => self.on_edge_hover(msg.wParam.0),
+                MSG_DOTFILES_CHANGED => self.check_dotfiles(),
                 MSG_TOASTS => self.on_toasts(),
                 MSG_BAR_INPUT => {
                     let mut dirty = false;
@@ -1059,7 +1176,7 @@ impl Shell {
                 MSG_NOTIF_INPUT => self.on_notification_input(),
                 MSG_LAUNCHER_INPUT => self.on_launcher_input(),
                 MSG_ISLAND_INPUT => self.on_island_input(),
-                WM_TIMER => {
+                WM_TIMER if msg.hwnd.is_invalid() => {
                     let id = msg.wParam.0;
                     if id == self.slow_timer {
                         self.on_slow_tick();
@@ -1073,6 +1190,8 @@ impl Shell {
                         self.on_hover_timer();
                     } else if self.character_timer != 0 && id == self.character_timer {
                         self.on_character_timer();
+                    } else if self.launch_timer != 0 && id == self.launch_timer {
+                        self.on_launch_timer();
                     }
                 }
                 _ => unsafe {
@@ -1469,10 +1588,12 @@ impl Shell {
     }
 
     fn on_commands(&mut self) {
-        let changes = self.services.refresh();
+        let mut changes = self.services.refresh();
         while let Ok(cmd) = self.rx.try_recv() {
             match cmd {
                 ShellMsg::Reconfigure(next) => {
+                    let dotfiles_changed = next.dotfiles != self.params.dotfiles
+                        || next.watch_dotfiles != self.params.watch_dotfiles;
                     if next.dotfiles != self.params.dotfiles {
                         self.watcher.reset();
                     }
@@ -1482,6 +1603,9 @@ impl Shell {
                     self.sync_mic_watch();
                     self.sync_net_watch();
                     self.sync_now_playing();
+                    if dotfiles_changed {
+                        self.sync_dir_watcher();
+                    }
                 }
                 ShellMsg::ToggleLauncher => {
                     self.hide_drawers_except(Drawer::Launcher);
@@ -1525,10 +1649,45 @@ impl Shell {
                     self.toggle_sidebar();
                 }
                 ShellMsg::CheckStatus => self.check_status(),
+                ShellMsg::SessionVisible(visible) => {
+                    if self.session_visible != visible {
+                        self.session_visible = visible;
+                        if visible {
+                            if self.slow_timer == 0 {
+                                self.slow_timer = unsafe { SetTimer(None, 0, TIMER_SLOW_MS, None) };
+                            }
+                        } else {
+                            if self.slow_timer != 0 {
+                                unsafe {
+                                    let _ = KillTimer(None, self.slow_timer);
+                                }
+                                self.slow_timer = 0;
+                            }
+                            if self.character_timer != 0 {
+                                unsafe {
+                                    let _ = KillTimer(None, self.character_timer);
+                                }
+                                self.character_timer = 0;
+                            }
+                            self.sync_live_wallpaper();
+                        }
+                    }
+                }
                 ShellMsg::Brightness(level) => {
                     self.brightness = Some(level);
                     self.show_volume_osd();
                     self.sync_anim_timer(false);
+                }
+                ShellMsg::WallpaperChanged => {
+                    if let Some(path) = crate::theme::wallpaper::current_wallpaper_path() {
+                        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                        let seen = self.wallpaper_seen.replace((path, modified));
+                        if seen.is_some() && seen != self.wallpaper_seen {
+                            theming::spawn_wallpaper_changed();
+                        }
+                    }
+                    let _ = backdrop::refresh_wallpaper();
+                    changes |= Changes::SCHEME;
                 }
                 ShellMsg::ToggleSettings => {
                     self.hide_drawers_except(Drawer::Settings);
@@ -1542,7 +1701,9 @@ impl Shell {
                 }
             }
         }
-        self.render(changes | Changes::ALL);
+        if self.session_visible {
+            self.render(changes | Changes::ALL);
+        }
     }
 
     fn hide_launcher(&mut self) {
@@ -1649,6 +1810,10 @@ impl Shell {
         }
         let changes = self.services.refresh_volume();
         if changes.any(Changes::VOLUME) {
+            if self.volume_bubble.1.on_volume(Instant::now()) && !game_mode() && !self.suppressed()
+            {
+                bubble::hide_bubble(self.volume_bubble.0);
+            }
             self.show_volume_osd();
             self.render(changes);
         }
@@ -1709,7 +1874,8 @@ impl Shell {
             })
         };
         let shown = wm::latest_monitors();
-        let covered = s.fullscreen
+        let covered = !self.session_visible
+            || s.fullscreen
             || if shown.is_empty() {
                 busy(s.wm.active_workspace)
             } else {
@@ -1890,30 +2056,92 @@ impl Shell {
     fn on_launcher_input(&mut self) {
         let (left, bottom) = (self.left_inset_dp(), self.launcher_bottom_dp());
         let s = &self.services;
+        let mut pending_launch = None;
         if let Some(l) = self.launcher.as_mut() {
             let mut dirty = launcher::take_thumbs_ready();
             dirty |= l.take_file_results();
             for ev in drain_launcher_events() {
                 dirty |= l.handle_event(ev);
             }
+            pending_launch = l.take_pending_launch();
             if dirty && l.is_visible() {
                 l.present(s.panel.0, s.panel.1, left, bottom, s.scheme, false);
             }
         }
+        if let Some(before) = pending_launch {
+            self.begin_launch_handoff(before);
+        }
         self.sync_anim_timer(false);
+    }
+
+    fn begin_launch_handoff(&mut self, before: Option<HWND>) {
+        self.launch_handoff = Some(LaunchHandoff {
+            known: snapshot_visible_windows(),
+            before,
+            deadline: Instant::now() + Duration::from_millis(LAUNCH_HANDOFF_MS as u64),
+        });
+        LAUNCH_HANDOFF_ACTIVE.store(true, Ordering::Relaxed);
+        self.launch_timer = unsafe { SetTimer(None, self.launch_timer, LAUNCH_HANDOFF_MS, None) };
+    }
+
+    fn cancel_launch_handoff(&mut self) {
+        self.launch_handoff = None;
+        LAUNCH_HANDOFF_ACTIVE.store(false, Ordering::Relaxed);
+        if self.launch_timer != 0 {
+            unsafe {
+                let _ = KillTimer(None, self.launch_timer);
+            }
+            self.launch_timer = 0;
+        }
+    }
+
+    fn on_launch_timer(&mut self) {
+        let before = self.launch_handoff.as_ref().and_then(|h| h.before);
+        self.cancel_launch_handoff();
+        let fg = unsafe { GetForegroundWindow() };
+        let own_pid = unsafe { GetCurrentProcessId() };
+        let mut fg_pid = 0u32;
+        if !fg.is_invalid() {
+            unsafe { GetWindowThreadProcessId(fg, Some(&raw mut fg_pid)) };
+        }
+        if (fg.is_invalid() || fg_pid == own_pid)
+            && let Some(prev) = before
+            && unsafe { IsWindow(Some(prev)).as_bool() && IsWindowVisible(prev).as_bool() }
+        {
+            let _ = crate::runtime::layered::force_foreground(prev);
+        }
     }
 
     fn on_slow_tick(&mut self) {
         self.slow_ticks = self.slow_ticks.wrapping_add(1);
         if self.slow_ticks % DOTFILE_CHECK_TICKS == 0 {
-            self.check_files();
+            if self.dir_watcher.is_none() {
+                self.check_dotfiles();
+            }
+            self.live.check_files(self.services.clock.hour);
         }
         self.repaint(Changes::TICK);
         self.check_status();
     }
 
-    /// Picks up edited dotfiles, a new theme file and a new wallpaper.
-    fn check_files(&mut self) {
+    /// Starts or refreshes the kernel directory watcher for dotfiles, seeding
+    /// the initial fingerprint baseline so existing files do not trigger reload.
+    fn sync_dir_watcher(&mut self) {
+        self.dir_watcher = None;
+        if !self.params.watch_dotfiles {
+            return;
+        }
+        let _ = self.watcher.poll_changed(&self.params.dotfiles);
+        let dirs = watcher::watched_dirs(&self.params.dotfiles);
+        let tid = self.thread_id;
+        self.dir_watcher = watcher::DirChangeWatcher::start(dirs, move || unsafe {
+            let _ = PostThreadMessageW(tid, MSG_DOTFILES_CHANGED, WPARAM(0), LPARAM(0));
+        });
+    }
+
+    /// Picks up edited dotfiles when signaled by `dir_watcher` (or fallback poll).
+    /// System wallpaper and theme changes arrive via `WM_SETTINGCHANGE`.
+    fn check_dotfiles(&mut self) {
         if self.params.watch_dotfiles {
             let changed = self.watcher.poll_changed(&self.params.dotfiles);
             if changed.config {
@@ -1927,17 +2155,6 @@ impl Shell {
             if changed.wallpaper {
                 theming::spawn_apply_wallpaper_file();
             }
-        }
-        if let Some(path) = crate::theme::wallpaper::current_wallpaper_path() {
-            let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-            let seen = self.wallpaper_seen.replace((path, modified));
-            if seen.is_some() && seen != self.wallpaper_seen {
-                theming::spawn_wallpaper_changed();
-            }
-        }
-        self.live.check_files(self.services.clock.hour);
-        if backdrop::refresh_wallpaper() {
-            self.render(Changes::NONE);
         }
     }
 
@@ -2059,10 +2276,15 @@ impl Shell {
             *slot = None;
         }
         self.end_hover();
+        self.cancel_launch_handoff();
+        self.dir_watcher = None;
         self.edges = None;
         unsafe {
             if !self.focus_hook.is_invalid() {
                 let _ = UnhookWinEvent(self.focus_hook);
+            }
+            if !self.show_hook.is_invalid() {
+                let _ = UnhookWinEvent(self.show_hook);
             }
             let _ = KillTimer(None, self.slow_timer);
             if self.osd_timer != 0 {
@@ -2123,29 +2345,6 @@ impl Shell {
     }
 }
 
-/// Initializes COM on this thread and uninitializes it on drop.
-struct ComGuard(bool);
-
-impl ComGuard {
-    fn new() -> Self {
-        let hr = unsafe {
-            windows::Win32::System::Com::CoInitializeEx(
-                None,
-                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-            )
-        };
-        Self(hr.is_ok())
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { windows::Win32::System::Com::CoUninitialize() };
-        }
-    }
-}
-
 /// Shortens `s` to at most `max` characters, ending in `…` when cut.
 fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -2181,6 +2380,83 @@ fn hot_reload_dotfiles() {
     }
 }
 
+struct LaunchHandoff {
+    known: HashSet<isize>,
+    before: Option<HWND>,
+    deadline: Instant,
+}
+
+impl LaunchHandoff {
+    fn should_promote(&self, hwnd: isize, now: Instant) -> bool {
+        now <= self.deadline && !self.known.contains(&hwnd)
+    }
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+    cloaked != 0
+}
+
+fn is_promotable_window(hwnd: HWND) -> bool {
+    unsafe {
+        if hwnd.is_invalid()
+            || !IsWindow(Some(hwnd)).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || GetAncestor(hwnd, GA_ROOT) != hwnd
+            || is_window_cloaked(hwnd)
+        {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return false;
+        }
+        let ex = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+        if ex.contains(WS_EX_TRANSPARENT | WS_EX_LAYERED) || ex.contains(WS_EX_NOACTIVATE) {
+            return false;
+        }
+        if ex.contains(WS_EX_TOOLWINDOW) && !ex.contains(WS_EX_APPWINDOW) {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut buf).max(0) as usize;
+        !matches!(
+            String::from_utf16_lossy(&buf[..len]).as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "XamlExplorerHostIslandWindow"
+        )
+    }
+}
+
+fn snapshot_visible_windows() -> HashSet<isize> {
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        if is_promotable_window(hwnd) {
+            // SAFETY: `lparam` points to the stack `HashSet<isize>` for the duration of `EnumWindows`.
+            unsafe {
+                (*(lparam.0 as *mut HashSet<isize>)).insert(hwnd.0 as isize);
+            }
+        }
+        true.into()
+    }
+    let mut set = HashSet::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&raw mut set as isize));
+    }
+    set
+}
+
 /// Another app window took focus: refresh the title and fullscreen state now
 /// instead of on the next tick.
 unsafe extern "system" fn on_foreground(
@@ -2194,6 +2470,41 @@ unsafe extern "system" fn on_foreground(
 ) {
     unsafe {
         let _ = PostThreadMessageW(GetCurrentThreadId(), MSG_FOREGROUND, WPARAM(0), LPARAM(0));
+    }
+}
+
+unsafe extern "system" fn on_object_show(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: windows::Win32::Foundation::HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if object != OBJID_WINDOW.0 || child != 0 || hwnd.is_invalid() {
+        return;
+    }
+    if bubble::is_explorer_bubble(hwnd) {
+        unsafe {
+            let _ = PostThreadMessageW(
+                GetCurrentThreadId(),
+                MSG_BUBBLE_SHOWN,
+                WPARAM(hwnd.0 as usize),
+                LPARAM(0),
+            );
+        }
+        return;
+    }
+    if LAUNCH_HANDOFF_ACTIVE.load(Ordering::Relaxed) && is_promotable_window(hwnd) {
+        unsafe {
+            let _ = PostThreadMessageW(
+                GetCurrentThreadId(),
+                MSG_LAUNCH_WINDOW,
+                WPARAM(hwnd.0 as usize),
+                LPARAM(0),
+            );
+        }
     }
 }
 
@@ -2328,5 +2639,18 @@ mod status_tests {
         );
         // An unknown layout (no focused window) is no change.
         assert!(status_toasts(base, StatusState { layout: 0, ..base }, all).is_empty());
+    }
+
+    #[test]
+    fn launch_handoff_promotes_only_new_windows_before_deadline() {
+        let now = std::time::Instant::now();
+        let handoff = super::LaunchHandoff {
+            known: std::collections::HashSet::from([10]),
+            before: None,
+            deadline: now + std::time::Duration::from_millis(2500),
+        };
+        assert!(handoff.should_promote(20, now + std::time::Duration::from_millis(100)));
+        assert!(!handoff.should_promote(10, now + std::time::Duration::from_millis(100)));
+        assert!(!handoff.should_promote(20, now + std::time::Duration::from_millis(2600)));
     }
 }

@@ -527,7 +527,7 @@ impl SettingsDrawer {
     }
 
     pub(crate) fn is_animating(&self) -> bool {
-        self.win.anim.is_animating()
+        self.win.is_animating()
     }
 
     /// Opens on the `shell.json` at `path`, or closes.

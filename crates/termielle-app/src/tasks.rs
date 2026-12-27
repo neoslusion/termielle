@@ -5,7 +5,6 @@ mod bitmap;
 pub mod transport;
 pub(crate) use bitmap::{bitmap_dims, decode_icon, dib_bits, frame_from_bitmap};
 use std::sync::Arc;
-use std::time::Duration;
 
 /// Edge length of a decoded media artwork thumbnail, in pixels (high-resolution).
 pub const ICON_PX: u32 = 160;
@@ -100,11 +99,7 @@ fn current_media_inner(
         GlobalSystemMediaTransportControlsSessionManager as Sessions,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as Playback,
     };
-    let manager = block_async(
-        Sessions::RequestAsync()?,
-        |op| op.Status(),
-        |op| op.GetResults(),
-    )?;
+    let manager = Sessions::RequestAsync()?.join()?;
     let session = match manager.GetCurrentSession() {
         Ok(session) => session,
         Err(_error) if manager.GetSessions()?.Size()? == 0 => return Ok(None),
@@ -114,11 +109,7 @@ fn current_media_inner(
     if !matches!(status, Playback::Playing | Playback::Paused) {
         return Ok(None);
     }
-    let props = block_async(
-        session.TryGetMediaPropertiesAsync()?,
-        |op| op.Status(),
-        |op| op.GetResults(),
-    )?;
+    let props = session.TryGetMediaPropertiesAsync()?.join()?;
     let title = props.Title()?.to_string();
     let artist = props.Artist()?.to_string();
     if title.is_empty() && artist.is_empty() {
@@ -185,27 +176,6 @@ fn current_media_inner(
     }))
 }
 
-/// Blocks a WinRT async operation by polling `Status()` on the worker thread
-/// (2.5s budget). There is no blocking `get()` on `IAsyncOperation`, and this
-/// must never run on the GUI thread.
-pub(crate) fn block_async<T, Op>(
-    op: Op,
-    status: impl Fn(&Op) -> windows::core::Result<windows_future::AsyncStatus>,
-    results: impl FnOnce(&Op) -> windows::core::Result<T>,
-) -> windows::core::Result<T> {
-    use windows_future::AsyncStatus;
-    for _ in 0..50 {
-        match status(&op)? {
-            AsyncStatus::Completed => return results(&op),
-            AsyncStatus::Canceled | AsyncStatus::Error => {
-                return Err(windows::core::Error::empty());
-            }
-            _ => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-    Err(windows::core::Error::empty())
-}
-
 /// Decodes the SMTC artwork thumbnail to a small premultiplied BGRA bitmap.
 /// The WinRT random-access stream is bridged to a COM IStream with
 /// `CreateStreamOverRandomAccessStream`, then decoded through WIC and
@@ -220,11 +190,7 @@ fn decode_media_thumbnail(
     use windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
 
     let stream_ref = props.Thumbnail()?;
-    let stream = block_async(
-        stream_ref.OpenReadAsync()?,
-        |op| op.Status(),
-        |op| op.GetResults(),
-    )?;
+    let stream = stream_ref.OpenReadAsync()?.join()?;
 
     // Bridge WinRT stream -> COM IStream for WIC.
     let istream: windows::Win32::System::Com::IStream = unsafe {

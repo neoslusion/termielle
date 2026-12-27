@@ -164,24 +164,11 @@ pub(super) fn spawn_pick_wallpaper(image: PathBuf) {
 }
 
 fn set_wallpaper(image: &Path, announce: bool) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW,
-    };
-    let mut wide: Vec<u16> = image.as_os_str().encode_wide().chain(Some(0)).collect();
     let name = image
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let set = unsafe {
-        SystemParametersInfoW(
-            SPI_SETDESKWALLPAPER,
-            0,
-            Some(wide.as_mut_ptr().cast()),
-            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-        )
-    };
-    if let Err(error) = set {
+    if let Err(error) = wallpaper::set_desktop_wallpaper(image) {
         push_notification("Wallpaper Failed", format!("{name}: {error}"));
         return false;
     }

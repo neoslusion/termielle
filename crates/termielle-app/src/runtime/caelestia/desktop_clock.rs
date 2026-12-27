@@ -116,6 +116,7 @@ impl DesktopClockWidget {
                 None,
             )?
         };
+        crate::win_util::mark_shell_overlay(hwnd);
         Ok(Self {
             hwnd,
             frame: FrameBuffer::default(),

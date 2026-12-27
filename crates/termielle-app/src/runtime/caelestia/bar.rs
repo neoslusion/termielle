@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 use super::backdrop;
+use super::compose::{self, ComposedPanel};
 use super::input::InputQueue;
 use super::popout::PopoutKind;
 use super::services::{Clock, SystemStats};
@@ -34,7 +35,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetWindowPos, ShowWindow, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -234,6 +236,7 @@ pub(crate) struct VerticalBar {
     /// App icons under the workspace numbers (`bar.workspaces.showWindows`).
     ws_windows: termielle_wm::dotfiles::WorkspaceWindows,
     monitor: Option<MonitorId>,
+    composed: Option<ComposedPanel>,
 }
 
 /// Size of a window icon in a workspace pill, and the space each takes.
@@ -346,8 +349,8 @@ impl VerticalBar {
         unsafe {
             let _ = RegisterClassW(&wc);
         }
-        let ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let hwnd = unsafe {
+        let base_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let create = |ex_style| unsafe {
             CreateWindowExW(
                 ex_style,
                 BAR_CLASS,
@@ -361,7 +364,24 @@ impl VerticalBar {
                 None,
                 Some(instance),
                 None,
-            )?
+            )
+        };
+        let (hwnd, composed) = if compose::is_available() {
+            let h = create(base_style | WS_EX_NOREDIRECTIONBITMAP)?;
+            compose::configure_composed_window(h);
+            match ComposedPanel::new(h) {
+                Ok(panel) => (h, Some(panel)),
+                Err(_) => {
+                    let _ = unsafe { DestroyWindow(h) };
+                    let fallback = create(base_style | WS_EX_LAYERED)?;
+                    crate::win_util::mark_shell_overlay(fallback);
+                    (fallback, None)
+                }
+            }
+        } else {
+            let fallback = create(base_style | WS_EX_LAYERED)?;
+            crate::win_util::mark_shell_overlay(fallback);
+            (fallback, None)
         };
         Ok(Self {
             hwnd,
@@ -379,6 +399,7 @@ impl VerticalBar {
             locks: (false, false),
             ws_windows: termielle_wm::dotfiles::WorkspaceWindows::default(),
             monitor: None,
+            composed,
         })
     }
 
@@ -390,6 +411,9 @@ impl VerticalBar {
     /// Hides the bar but keeps its strip reserved, so the usable screen
     /// area, and with it every tiled window, stays put.
     fn hide_window(&mut self) {
+        if let Some(panel) = self.composed.as_mut() {
+            panel.hide_static();
+        }
         if self.visible {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -465,18 +489,36 @@ impl VerticalBar {
             BarInputEvent::Click(dx, dy) => {
                 let lx = (dx as f32 / scale).round() as i32;
                 let ly = (dy as f32 / scale).round() as i32;
-                if let Some(hit) = self.hits.iter().find(|z| z.contains(lx, ly)) {
+                if let Some(hit) = self.hits.iter().find(|z| z.contains(lx, ly)).copied() {
+                    if let Some(panel) = self.composed.as_mut() {
+                        let col = self.last_key.as_ref().map_or([255, 255, 255, 90], |k| {
+                            [
+                                k.scheme.accent[0],
+                                k.scheme.accent[1],
+                                k.scheme.accent[2],
+                                95,
+                            ]
+                        });
+                        let rw = hit.w as f32 * scale;
+                        let rh = hit.h as f32 * scale;
+                        panel.bloom(
+                            (hit.x as f32 * scale, hit.y as f32 * scale, rw, rh),
+                            (rw.min(rh) * 0.5).min(14.0 * scale),
+                            (dx as f32, dy as f32),
+                            col,
+                        );
+                    }
                     self.focus_own_monitor();
-                    dispatch_hit(hit.target, false);
+                    dispatch_hit(hit.target, false, self.hit_screen_rect(hit, scale));
                 }
                 false
             }
             BarInputEvent::RightClick(dx, dy) => {
                 let lx = (dx as f32 / scale).round() as i32;
                 let ly = (dy as f32 / scale).round() as i32;
-                if let Some(hit) = self.hits.iter().find(|z| z.contains(lx, ly)) {
+                if let Some(hit) = self.hits.iter().find(|z| z.contains(lx, ly)).copied() {
                     self.focus_own_monitor();
-                    dispatch_hit(hit.target, true);
+                    dispatch_hit(hit.target, true, self.hit_screen_rect(hit, scale));
                 }
                 false
             }
@@ -522,6 +564,21 @@ impl VerticalBar {
         }
     }
 
+    fn hit_screen_rect(&self, hit: HitZone, scale: f32) -> RECT {
+        let mut wr = RECT::default();
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd, &raw mut wr)
+        };
+        let left = wr.left + (hit.x as f32 * scale).round() as i32;
+        let top = wr.top + (hit.y as f32 * scale).round() as i32;
+        RECT {
+            left,
+            top,
+            right: left + (hit.w as f32 * scale).round() as i32,
+            bottom: top + (hit.h as f32 * scale).round() as i32,
+        }
+    }
+
     /// Renders and presents the vertical bar; returns `true` while morphing animations
     /// are still settling so the caller knows whether to keep ticking at 60Hz.
     #[allow(clippy::too_many_arguments)]
@@ -557,7 +614,9 @@ impl VerticalBar {
             self.unregister_appbar();
         }
 
-        // Advance spring-like lerp for Caelestia workspace pill heights.
+        // Advance workspace pill heights: when composed, jump straight to the
+        // target height so the GPU gliding highlight animates at native Hz with
+        // zero 60 Hz full-bar CPU repaints.
         let mut animating = false;
         let ws_count = if wm_snap.workspaces.is_empty() {
             5
@@ -574,12 +633,16 @@ impl VerticalBar {
             let icon_count = ws_icons.get(&id).map_or(0, Vec::len);
             let target_h = ws_base_height(active, occupied) + (icon_count as f32 * WS_ICON_STEP_DP);
             let entry = self.ws_heights.entry(id).or_insert(target_h);
-            let diff = target_h - *entry;
-            if diff.abs() > 0.35 {
-                *entry += diff * 0.28;
-                animating = true;
-            } else {
+            if self.composed.is_some() {
                 *entry = target_h;
+            } else {
+                let diff = target_h - *entry;
+                if diff.abs() > 0.35 {
+                    *entry += diff * 0.28;
+                    animating = true;
+                } else {
+                    *entry = target_h;
+                }
             }
         }
 
@@ -661,6 +724,7 @@ impl VerticalBar {
         }
 
         // 2. Morphing Vertical Workspace Rail
+        let mut active_pill: Option<(f32, f32, f32, f32, f32)> = None;
         {
             let inner_pad = 4i32;
             let gap = 5i32;
@@ -708,6 +772,15 @@ impl VerticalBar {
                     break;
                 }
                 let shown = wm_snap.active_special_workspace.as_ref() == Some(name);
+                if shown {
+                    active_pill = Some((
+                        inner_x as f32 * scale,
+                        sy as f32 * scale,
+                        inner_w as f32 * scale,
+                        24.0 * scale,
+                        (inner_w / 2).min(12) as f32 * scale,
+                    ));
+                }
                 let fill = if shown {
                     scheme.accent
                 } else if self.hovered == Some(target) {
@@ -752,6 +825,15 @@ impl VerticalBar {
                 });
             }
             for (id, sy, sh, active, occupied) in slot_specs {
+                if active {
+                    active_pill = Some((
+                        inner_x as f32 * scale,
+                        sy as f32 * scale,
+                        inner_w as f32 * scale,
+                        sh as f32 * scale,
+                        (inner_w / 2).min(sh / 2) as f32 * scale,
+                    ));
+                }
                 let hovered = self.hovered == Some(HitTarget::Workspace(id));
                 let fill = if active {
                     scheme.accent
@@ -1185,6 +1267,23 @@ impl VerticalBar {
 
         let origin = (monitor.left, monitor.top);
         backdrop::under_wallpaper(&mut self.frame, origin, monitor);
+        if let Some(panel) = self.composed.as_mut() {
+            let _ = panel.upload_with_backdrop(self.hwnd, &self.frame, origin, 0.0, false, false);
+            let [b, g, r, _] = scheme.accent;
+            let (rect, radius) = match active_pill {
+                Some((x, y, w, h, rad)) => (Some((x, y, w, h)), rad),
+                None => (None, 0.0),
+            };
+            panel.set_highlight(
+                rect,
+                radius,
+                [b, g, r, 40],
+                [b, g, r, 210],
+                (1.5 * scale).max(1.0),
+            );
+            self.visible = true;
+            return animating;
+        }
         let _ = present_layered(self.hwnd, &self.frame, origin, 255);
         if !self.visible {
             unsafe {
@@ -1300,7 +1399,7 @@ fn blit_rotated_cw(dst: &mut FrameBuffer, src: &FrameBuffer, x: i32, y: i32) {
     }
 }
 
-fn dispatch_hit(target: HitTarget, right_click: bool) {
+fn dispatch_hit(target: HitTarget, right_click: bool, place: RECT) {
     match target {
         HitTarget::Launcher => {
             wm::dispatch(WmCommand::ToggleLauncher);
@@ -1359,7 +1458,7 @@ fn dispatch_hit(target: HitTarget, right_click: bool) {
                 let _ = super::toggle_session();
             }
         }
-        HitTarget::Tray(index) => super::tray::activate(usize::from(index), right_click),
+        HitTarget::Tray(index) => super::tray::activate(usize::from(index), right_click, place),
     }
 }
 

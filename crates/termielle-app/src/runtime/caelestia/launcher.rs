@@ -9,7 +9,7 @@
 //! - Built-in Caelestia/Hyprland commands (`>scheme ...`, `>retile`, `>sync`,
 //!   `>layout`, `>dashboard`, `>session`, `>reload`)
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ use std::os::windows::ffi::OsStrExt as _;
 use termielle_core::{load_config, save_config_atomic};
 use termielle_wm::dotfiles::LauncherSize;
 use termielle_wm::schemes::PRESETS;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
@@ -40,28 +40,39 @@ use windows::Win32::System::Memory::{
     GLOBAL_ALLOC_FLAGS, GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::Ime::{
+    CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR, GCS_RESULTSTR,
+    HIMC, IME_COMPOSITION_STRING, ISC_SHOWUICOMPOSITIONWINDOW, ImmGetCompositionStringW,
+    ImmGetContext, ImmNotifyIME, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
+    NI_COMPOSITIONSTR,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP,
+    VK_BACK, VK_DOWN, VK_ESCAPE, VK_PROCESSKEY, VK_RETURN, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, ILGetSize, IShellItem, KF_FLAG_DEFAULT,
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_IDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
-    SHGetIDListFromObject, SHGetKnownFolderItem, SIGDN_NORMALDISPLAY, ShellExecuteExW,
+    BHID_EnumItems, BHID_SFUIObject, FOLDERID_AppsFolder, GIL_FORSHELL, GIL_NOTFILENAME,
+    IEnumShellItems, IExtractIconW, ILGetSize, IShellItem, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI,
+    SEE_MASK_IDLIST, SEE_MASK_NOASYNC, SHDefExtractIconW, SHELLEXECUTEINFOW, SHGetIDListFromObject,
+    SHGetKnownFolderItem, SIGDN_NORMALDISPLAY, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetWindowRect, HC_ACTION, HHOOK, MSLLHOOKSTRUCT, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
+    ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    GetForegroundWindow, HWND_TOPMOST, IDC_HAND, LoadCursorW, PostThreadMessageW, RegisterClassW,
+    SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_KEYDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, HWND_TOPMOST, IDC_HAND,
-    LoadCursorW, PostThreadMessageW, RegisterClassW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CallNextHookEx, DestroyIcon, GetWindowRect, HC_ACTION, HHOOK, HICON, MSLLHOOKSTRUCT,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_RBUTTONDOWN,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{Interface, PCWSTR, w};
 
 use super::anim::{DrawerAnimator, slide_offset_px};
+use super::compose::{self, ComposedPanel};
 use super::input::InputQueue;
 use super::ui::{self, icon};
 
@@ -151,6 +162,9 @@ struct LauncherEntry {
 #[derive(Clone, Debug)]
 pub(crate) enum LauncherEvent {
     Char(char),
+    ImePreedit(String),
+    ImeCommit(String),
+    ImeEnd,
     Backspace,
     Clear,
     MoveSelection(i32),
@@ -164,7 +178,91 @@ pub(crate) enum LauncherEvent {
 thread_local! {
     /// The launcher window, for the outside-click watcher.
     static LAUNCHER_HWND: RefCell<HWND> = RefCell::new(HWND::default());
+    static HIGH_SURROGATE: Cell<u16> = const { Cell::new(0) };
     static INPUT: InputQueue<LauncherEvent> = const { InputQueue::new(MSG_LAUNCHER_INPUT) };
+}
+
+/// Decodes a `WM_CHAR` UTF-16 code unit, pairing high and low surrogates.
+fn decode_wm_char(high: &mut u16, code_unit: u16) -> Option<char> {
+    if (0xD800..0xDC00).contains(&code_unit) {
+        *high = code_unit;
+        return None;
+    }
+    if (0xDC00..0xE000).contains(&code_unit) {
+        let hi = std::mem::take(high);
+        if hi == 0 {
+            return None;
+        }
+        return char::decode_utf16([hi, code_unit]).next()?.ok();
+    }
+    *high = 0;
+    char::from_u32(u32::from(code_unit))
+}
+
+unsafe fn read_ime_string(ctx: HIMC, kind: IME_COMPOSITION_STRING) -> Option<String> {
+    let bytes = unsafe { ImmGetCompositionStringW(ctx, kind, None, 0) };
+    if bytes < 0 {
+        return None;
+    }
+    if bytes == 0 {
+        return Some(String::new());
+    }
+    let mut buf = vec![0u16; bytes as usize / 2];
+    let got =
+        unsafe { ImmGetCompositionStringW(ctx, kind, Some(buf.as_mut_ptr().cast()), bytes as u32) };
+    if got < 0 {
+        return None;
+    }
+    buf.truncate(got as usize / 2);
+    Some(String::from_utf16_lossy(&buf))
+}
+
+fn cancel_ime(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ctx = ImmGetContext(hwnd);
+        if !ctx.is_invalid() {
+            let _ = ImmNotifyIME(ctx, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            let _ = ImmReleaseContext(hwnd, ctx);
+        }
+    }
+}
+
+fn place_ime_candidate(hwnd: HWND, x: i32, y: i32, height: i32) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ctx = ImmGetContext(hwnd);
+        if !ctx.is_invalid() {
+            let pt = POINT { x, y };
+            let _ = ImmSetCompositionWindow(
+                ctx,
+                &COMPOSITIONFORM {
+                    dwStyle: CFS_POINT,
+                    ptCurrentPos: pt,
+                    rcArea: RECT::default(),
+                },
+            );
+            let _ = ImmSetCandidateWindow(
+                ctx,
+                &CANDIDATEFORM {
+                    dwIndex: 0,
+                    dwStyle: CFS_EXCLUDE,
+                    ptCurrentPos: pt,
+                    rcArea: RECT {
+                        left: x,
+                        top: y,
+                        right: x + 1,
+                        bottom: y + height + 3,
+                    },
+                },
+            );
+            let _ = ImmReleaseContext(hwnd, ctx);
+        }
+    }
 }
 
 pub(crate) fn drain_launcher_events() -> Vec<LauncherEvent> {
@@ -230,6 +328,10 @@ unsafe extern "system" fn launcher_wndproc(
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
+            if vk == VK_PROCESSKEY.0 {
+                // Handled by the active IME; do not fire launcher navigation keys.
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
             if vk == VK_ESCAPE.0 {
                 push_launcher_event(LauncherEvent::Dismiss);
                 return LRESULT(0);
@@ -252,13 +354,50 @@ unsafe extern "system" fn launcher_wndproc(
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        WM_IME_SETCONTEXT => {
+            // Render preedit inline; keep the IME candidate list window visible.
+            let flags = lparam.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, LPARAM(flags)) }
+        }
+        WM_IME_COMPOSITION => {
+            let flags = lparam.0 as u32;
+            unsafe {
+                let ctx = ImmGetContext(hwnd);
+                if !ctx.is_invalid() {
+                    if flags & GCS_RESULTSTR.0 != 0 {
+                        if let Some(s) = read_ime_string(ctx, GCS_RESULTSTR) {
+                            push_launcher_event(LauncherEvent::ImeCommit(s));
+                        }
+                    }
+                    if flags & GCS_COMPSTR.0 != 0 {
+                        if let Some(s) = read_ime_string(ctx, GCS_COMPSTR) {
+                            push_launcher_event(LauncherEvent::ImePreedit(s));
+                        }
+                    } else if flags == 0 {
+                        push_launcher_event(LauncherEvent::ImePreedit(String::new()));
+                    }
+                    let _ = ImmReleaseContext(hwnd, ctx);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_IME_ENDCOMPOSITION => {
+            push_launcher_event(LauncherEvent::ImeEnd);
+            LRESULT(0)
+        }
         WM_CHAR => {
-            let ch = wparam.0 as u32;
-            if ch == 0x15 {
+            let unit = wparam.0 as u16;
+            if unit == 0x15 {
+                HIGH_SURROGATE.set(0);
                 // Ctrl+U clears the input line.
                 push_launcher_event(LauncherEvent::Clear);
-            } else if ch >= 0x20 {
-                if let Some(c) = char::from_u32(ch) {
+            } else if let Some(c) = HIGH_SURROGATE.with(|cell| {
+                let mut high = cell.get();
+                let ch = decode_wm_char(&mut high, unit);
+                cell.set(high);
+                ch
+            }) {
+                if c >= ' ' {
                     push_launcher_event(LauncherEvent::Char(c));
                 }
             }
@@ -287,7 +426,7 @@ unsafe extern "system" fn launcher_wndproc(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct RowHit {
     x: i32,
     y: i32,
@@ -313,13 +452,14 @@ pub(crate) struct CaelestiaLauncher {
     /// Focus requests made so far for this opening; 0 once it has focus.
     focus_tries: u8,
     query: String,
+    ime_preedit: String,
     selected: usize,
     hovered: Option<usize>,
     apps: Arc<Mutex<Vec<InstalledApp>>>,
     results: Vec<LauncherEntry>,
     row_hits: Vec<RowHit>,
     frame: FrameBuffer,
-    backdrop: super::backdrop::PanelBackdrop,
+    composed: Option<ComposedPanel>,
     /// Wallpaper images, listed once per opening on the first `>wallpaper`.
     walls: Option<Vec<PathBuf>>,
     /// Wallpaper thumbnails by path; `None` while loading or when Windows
@@ -337,6 +477,10 @@ pub(crate) struct CaelestiaLauncher {
     file_hits: Vec<(String, PathBuf)>,
     /// Row width, row height and row count, from the dotfiles.
     size: LauncherSize,
+    /// When an app or file was just launched, stores the previous foreground
+    /// window so the shell can promote the newly opened window (or restore
+    /// focus if nothing appears).
+    pending_launch: Option<Option<HWND>>,
 }
 
 /// A search's generation and the name and path of each match.
@@ -390,8 +534,8 @@ impl CaelestiaLauncher {
             let _ = RegisterClassW(&wc);
         }
         // Notice: NO WS_EX_NOACTIVATE — launcher takes keyboard focus cleanly when opened!
-        let ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let hwnd = unsafe {
+        let base_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let create = |ex_style| unsafe {
             CreateWindowExW(
                 ex_style,
                 LAUNCHER_CLASS,
@@ -405,7 +549,20 @@ impl CaelestiaLauncher {
                 None,
                 Some(instance),
                 None,
-            )?
+            )
+        };
+        let (hwnd, composed) = if compose::is_available() {
+            let h = create(base_style | WS_EX_NOREDIRECTIONBITMAP)?;
+            compose::configure_composed_window(h);
+            match ComposedPanel::new(h) {
+                Ok(panel) => (h, Some(panel)),
+                Err(_) => {
+                    let _ = unsafe { DestroyWindow(h) };
+                    (create(base_style | WS_EX_LAYERED)?, None)
+                }
+            }
+        } else {
+            (create(base_style | WS_EX_LAYERED)?, None)
         };
 
         let apps = Arc::new(Mutex::new(Vec::new()));
@@ -422,13 +579,14 @@ impl CaelestiaLauncher {
             clicked_away_at: None,
             focus_tries: 0,
             query: String::new(),
+            ime_preedit: String::new(),
             selected: 0,
             hovered: None,
             apps,
             results: Vec::new(),
             row_hits: Vec::new(),
             frame: FrameBuffer::default(),
-            backdrop: Default::default(),
+            composed,
             walls: None,
             user_actions: Vec::new(),
             thumbs: Arc::new(Mutex::new(HashMap::new())),
@@ -438,7 +596,13 @@ impl CaelestiaLauncher {
             file_generation: 0,
             file_hits: Vec::new(),
             size: LauncherSize::default(),
+            pending_launch: None,
         })
+    }
+
+    /// Takes any pending app/file launch handoff requested by [`Self::execute_selected`].
+    pub(crate) fn take_pending_launch(&mut self) -> Option<Option<HWND>> {
+        self.pending_launch.take()
     }
 
     pub(crate) fn set_size(&mut self, size: LauncherSize) {
@@ -502,11 +666,27 @@ impl CaelestiaLauncher {
     }
 
     pub(crate) fn is_animating(&self) -> bool {
-        self.anim.is_animating()
+        match self.composed.as_ref() {
+            Some(panel) => panel.needs_tick(&self.anim),
+            None => self.anim.is_animating(),
+        }
     }
 
     pub(crate) fn step_anim(&mut self) -> bool {
         self.keep_asking_for_focus();
+        if let Some(panel) = self.composed.as_mut() {
+            if panel.check_close_done(&self.anim, (0.0, LAUNCHER_SLIDE_DP), self.last_scale) {
+                self.anim.snap_closed();
+                self.frame = FrameBuffer::default();
+                panel.hide(&self.anim);
+                self.release_thumbs();
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                return false;
+            }
+            return panel.needs_tick(&self.anim);
+        }
         if !self.anim.is_active() || self.frame.pixels_pbgra.is_empty() {
             return false;
         }
@@ -514,7 +694,6 @@ impl CaelestiaLauncher {
         if s.just_closed || !s.active {
             // Fully closed: free the image; the next open redraws it.
             self.frame = FrameBuffer::default();
-            self.backdrop.clear();
             self.release_thumbs();
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -600,6 +779,8 @@ impl CaelestiaLauncher {
         }
         self.visible = false;
         self.hovered = None;
+        self.ime_preedit.clear();
+        cancel_ime(self.hwnd);
         self.anim.close();
         self.focus_tries = 0;
         self.remove_outside_click_hook();
@@ -622,9 +803,13 @@ impl CaelestiaLauncher {
         self.visible = false;
         self.hovered = None;
         self.previous_fg = None;
+        self.ime_preedit.clear();
+        cancel_ime(self.hwnd);
         self.anim.snap_closed();
         self.frame = FrameBuffer::default();
-        self.backdrop.clear();
+        if let Some(panel) = self.composed.as_mut() {
+            panel.hide(&self.anim);
+        }
         self.release_thumbs();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -646,12 +831,44 @@ impl CaelestiaLauncher {
                 false
             }
             LauncherEvent::Char(c) => {
-                if self.query.len() < 120 {
+                if self.query.chars().count() < 120 {
                     self.query.push(c);
                     self.selected = 0;
                     self.rebuild_results();
                 }
                 true
+            }
+            LauncherEvent::ImePreedit(s) => {
+                if self.ime_preedit != s {
+                    self.ime_preedit = s;
+                    true
+                } else {
+                    false
+                }
+            }
+            LauncherEvent::ImeCommit(s) => {
+                self.ime_preedit.clear();
+                let room = 120usize.saturating_sub(self.query.chars().count());
+                let mut added = false;
+                for c in s.chars().take(room) {
+                    if !c.is_control() {
+                        self.query.push(c);
+                        added = true;
+                    }
+                }
+                if added {
+                    self.selected = 0;
+                    self.rebuild_results();
+                }
+                true
+            }
+            LauncherEvent::ImeEnd => {
+                if !self.ime_preedit.is_empty() {
+                    self.ime_preedit.clear();
+                    true
+                } else {
+                    false
+                }
             }
             LauncherEvent::Backspace => {
                 if self.query.pop().is_some() {
@@ -663,7 +880,12 @@ impl CaelestiaLauncher {
                 }
             }
             LauncherEvent::Clear => {
-                if !self.query.is_empty() {
+                let had_preedit = !self.ime_preedit.is_empty();
+                self.ime_preedit.clear();
+                if had_preedit {
+                    cancel_ime(self.hwnd);
+                }
+                if !self.query.is_empty() || had_preedit {
                     self.query.clear();
                     self.selected = 0;
                     self.rebuild_results();
@@ -713,14 +935,29 @@ impl CaelestiaLauncher {
                 }
             }
             LauncherEvent::Click(x, y) => {
-                let inv = 1.0 / self.last_scale.max(0.5);
+                let scale = self.last_scale.max(0.5);
+                let inv = 1.0 / scale;
                 let lx = (x as f32 * inv).round() as i32;
                 let ly = (y as f32 * inv).round() as i32;
                 if let Some(hit) = self
                     .row_hits
                     .iter()
                     .find(|r| lx >= r.x && lx < r.x + r.w && ly >= r.y && ly < r.y + r.h)
+                    .copied()
                 {
+                    if let Some(panel) = self.composed.as_mut() {
+                        panel.bloom(
+                            (
+                                hit.x as f32 * scale,
+                                (hit.y + 2) as f32 * scale,
+                                hit.w as f32 * scale,
+                                (hit.h - 4).max(1) as f32 * scale,
+                            ),
+                            14.0 * scale,
+                            (x as f32, y as f32),
+                            [255, 255, 255, 85],
+                        );
+                    }
                     self.selected = hit.index;
                     return self.execute_selected();
                 }
@@ -803,6 +1040,15 @@ impl CaelestiaLauncher {
                 | LauncherAction::CycleLayout
                 | LauncherAction::SyncDotfiles
         );
+        if matches!(
+            entry.action,
+            LauncherAction::App(_) | LauncherAction::OpenFile(_)
+        ) {
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+            }
+            self.pending_launch = Some(self.previous_fg);
+        }
         self.hide(restores_focus);
         match entry.action {
             LauncherAction::App(idlist) => {
@@ -862,9 +1108,7 @@ impl CaelestiaLauncher {
             }
             LauncherAction::Shell(crate::bar::shell::ShellAction::Lock) => super::lock_screen(),
             LauncherAction::Shell(action) => crate::bar::shell::activate(action),
-            LauncherAction::SignOut => {
-                let _ = std::process::Command::new("shutdown.exe").arg("/l").spawn();
-            }
+            LauncherAction::SignOut => crate::bar::shell::sign_out(),
             LauncherAction::RandomWallpaper => {
                 let walls = list_wallpapers();
                 if walls.is_empty() {
@@ -1087,11 +1331,14 @@ impl CaelestiaLauncher {
         let win_x = monitor.left + left_px + (avail_w - w_px as i32) / 2;
         let win_y = monitor.bottom - edge_px - h_px as i32 - gap_px;
 
+        let draw_static_caret = self.composed.is_none();
         paint_launcher_surface(
             &mut self.frame,
             &mut self.row_hits,
             &self.results,
             &self.query,
+            &self.ime_preedit,
+            draw_static_caret,
             self.selected,
             self.hovered,
             &self.thumbs.lock().unwrap_or_else(|e| e.into_inner()),
@@ -1101,22 +1348,80 @@ impl CaelestiaLauncher {
             scale,
             scheme,
         );
+        let search_y_dp = h_dp.saturating_sub(PAD_DP + SEARCH_BAR_H_DP) as f32;
+        place_ime_candidate(
+            self.hwnd,
+            ((PAD_DP + 48) as f32 * scale).round() as i32,
+            (search_y_dp * scale).round() as i32,
+            (SEARCH_BAR_H_DP as f32 * scale).round() as i32,
+        );
         self.target_origin = (win_x, win_y);
-        self.backdrop.put_under(&mut self.frame, (win_x, win_y));
-        let s = self.anim.sample();
-        let dy = slide_offset_px(s.progress, LAUNCHER_SLIDE_DP, scale);
-        let _ = present_layered(self.hwnd, &self.frame, (win_x, win_y + dy), s.alpha);
+        if let Some(panel) = self.composed.as_mut() {
+            let radius_px = ui::PANEL_RADIUS as f32 * scale;
+            let _ = panel.upload(
+                self.hwnd,
+                &self.frame,
+                (win_x, win_y),
+                radius_px,
+                activate_focus,
+            );
+            panel.sync_animation(&self.anim, (0.0, LAUNCHER_SLIDE_DP), scale);
+            let hl_rect = self
+                .row_hits
+                .iter()
+                .find(|r| r.index == self.selected)
+                .map(|r| {
+                    (
+                        r.x as f32 * scale,
+                        (r.y + 2) as f32 * scale,
+                        r.w as f32 * scale,
+                        (r.h - 4).max(1) as f32 * scale,
+                    )
+                });
+            let [b, g, r, _] = scheme.accent;
+            panel.set_highlight(
+                hl_rect,
+                14.0 * scale,
+                [b, g, r, 38],
+                [b, g, r, 165],
+                (1.5 * scale).max(1.0),
+            );
+            if self.ime_preedit.is_empty() {
+                let inner_w = w_dp.saturating_sub(PAD_DP * 2);
+                let input_x_px = (PAD_DP as f32 + 48.0) * scale;
+                let max_text_px = (inner_w.saturating_sub(68) as f32) * scale;
+                let text_w_dp =
+                    crate::animation::text_metrics::width(&self.query, ui::TITLE, false, scale)
+                        as f32;
+                let text_w_px = text_w_dp * scale;
+                let cx = input_x_px + text_w_px.min(max_text_px);
+                let caret_h = (18.0 * scale).round();
+                let cy = (search_y_dp * scale) + ((SEARCH_BAR_H_DP as f32 * scale - caret_h) * 0.5);
+                panel.set_caret(
+                    Some((cx, cy, (2.0 * scale).max(1.5), caret_h)),
+                    scheme.accent,
+                );
+            } else {
+                panel.set_caret(None, scheme.accent);
+            }
+        } else {
+            let s = self.anim.sample();
+            let dy = slide_offset_px(s.progress, LAUNCHER_SLIDE_DP, scale);
+            let _ = present_layered(self.hwnd, &self.frame, (win_x, win_y + dy), s.alpha);
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+        }
 
         unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE,
-            );
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             // A plain request is refused while another app has the keyboard,
             // so the launcher would show but not take typing.
@@ -1134,6 +1439,8 @@ fn paint_launcher_surface(
     row_hits: &mut Vec<RowHit>,
     results: &[LauncherEntry],
     query: &str,
+    ime_preedit: &str,
+    draw_static_caret: bool,
     selected: usize,
     hovered: Option<usize>,
     thumbs: &HashMap<ThumbKey, Option<FrameBuffer>>,
@@ -1286,7 +1593,7 @@ fn paint_launcher_surface(
         scheme.accent,
     );
     let input = (pad + 48, search_y, inner_w - 68, SEARCH_BAR_H_DP);
-    if query.is_empty() {
+    if query.is_empty() && ime_preedit.is_empty() {
         ui::text(
             frame,
             "Search apps and files, or type > for commands",
@@ -1295,15 +1602,16 @@ fn paint_launcher_surface(
             false,
             scheme.secondary,
         );
+    } else if ime_preedit.is_empty() {
+        let shown = if draw_static_caret {
+            format!("{query}|")
+        } else {
+            query.to_owned()
+        };
+        ui::text(frame, &shown, input, ui::TITLE, false, scheme.primary);
     } else {
-        ui::text(
-            frame,
-            &format!("{query}|"),
-            input,
-            ui::TITLE,
-            false,
-            scheme.primary,
-        );
+        let shown = format!("{query}[{ime_preedit}]");
+        ui::text(frame, &shown, input, ui::TITLE, false, scheme.accent);
     }
 }
 
@@ -1335,22 +1643,78 @@ pub(crate) fn take_thumbs_ready() -> bool {
     THUMBS_READY.swap(false, Ordering::AcqRel)
 }
 
-/// A wallpaper's thumbnail from the Windows shell, which keeps its own cache.
-/// An installed app's icon from its shell item.
+/// An installed app's icon: extracted straight from its icon file first
+/// (`IExtractIconW` + `SHDefExtractIconW`) so we avoid `IShellItemImageFactory`'s
+/// ~48 MB permanent 256×256 process cache (technique from Smooth).
 fn read_app_icon(idlist: &[u8]) -> Option<FrameBuffer> {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
         IShellItemImageFactory, SHCreateItemFromIDList, SIIGBF_ICONONLY,
     };
-    let factory: IShellItemImageFactory =
+    let item: IShellItem =
         unsafe { SHCreateItemFromIDList(idlist.as_ptr().cast::<ITEMIDLIST>()) }.ok()?;
+    if let Some(frame) = extract_shell_icon(&item, APP_ICON_PX) {
+        return Some(frame);
+    }
+    let factory: IShellItemImageFactory = item.cast().ok()?;
     let size = SIZE {
         cx: APP_ICON_PX,
         cy: APP_ICON_PX,
     };
     let bitmap = unsafe { factory.GetImage(size, SIIGBF_ICONONLY) }.ok()?;
     crate::tasks::frame_from_bitmap(bitmap, APP_ICON_PX)
+}
+
+fn extract_shell_icon(item: &IShellItem, px: i32) -> Option<FrameBuffer> {
+    unsafe {
+        let extractor: IExtractIconW = item.BindToHandler(None, &BHID_SFUIObject).ok()?;
+        let (mut path, mut index, mut flags) = ([0u16; 1024], 0i32, 0u32);
+        extractor
+            .GetIconLocation(GIL_FORSHELL, &mut path, &mut index, &mut flags)
+            .ok()?;
+        let mut hicon = HICON::default();
+        if flags & GIL_NOTFILENAME == 0 {
+            SHDefExtractIconW(
+                PCWSTR(path.as_ptr()),
+                index,
+                0,
+                Some(&raw mut hicon),
+                None,
+                px as u32,
+            )
+            .ok()
+            .ok()?;
+        } else {
+            extractor
+                .Extract(
+                    PCWSTR(path.as_ptr()),
+                    index as u32,
+                    Some(&raw mut hicon),
+                    None,
+                    px as u32,
+                )
+                .ok()?;
+        }
+        if hicon.is_invalid() {
+            return None;
+        }
+        let decoded = crate::tasks::decode_icon(hicon);
+        let _ = DestroyIcon(hicon);
+        let (width, height, pixels_pbgra) = decoded?;
+        let frame = FrameBuffer {
+            width,
+            height,
+            pixels_pbgra,
+            scale: 1.0,
+        };
+        let target = px as u32;
+        Some(if width > target || height > target {
+            crate::animation::resample_bilinear(&frame, target, target)
+        } else {
+            frame
+        })
+    }
 }
 
 fn read_thumbnail(path: &Path) -> Option<FrameBuffer> {
@@ -1753,6 +2117,8 @@ pub(super) fn sample_frame(scheme: CaelestiaScheme, scale: f32, query: &str) -> 
         &mut Vec::new(),
         &results,
         query,
+        "",
+        true,
         0,
         Some(2),
         &HashMap::new(),
@@ -1790,13 +2156,14 @@ mod tests {
             clicked_away_at: None,
             focus_tries: 0,
             query: query.into(),
+            ime_preedit: String::new(),
             selected: 0,
             hovered: None,
             apps: Arc::new(Mutex::new(apps)),
             results: Vec::new(),
             row_hits: Vec::new(),
             frame: FrameBuffer::default(),
-            backdrop: Default::default(),
+            composed: None,
             walls: None,
             // Fake apps have no shell item: their icon counts as already read.
             thumbs: Arc::new(Mutex::new(HashMap::from([(
@@ -1809,6 +2176,7 @@ mod tests {
             file_query: query.into(),
             file_generation: 1,
             size: LauncherSize::default(),
+            pending_launch: None,
             file_hits: files
                 .iter()
                 .map(|name| ((*name).into(), PathBuf::from(format!("C:\\Docs\\{name}"))))
@@ -1927,6 +2295,8 @@ mod tests {
             &mut hits,
             &results,
             "ala",
+            "",
+            true,
             0,
             None,
             &HashMap::new(),
@@ -1992,5 +2362,36 @@ mod tests {
         wide.resize_cleared(20, 5, 1.0);
         let out = crop_to_aspect(&wide, 2, 1);
         assert_eq!((out.width, out.height), (10, 5));
+    }
+
+    #[test]
+    fn decode_wm_char_handles_bmp_surrogates_and_stray_low_surrogate() {
+        let mut high = 0u16;
+        assert_eq!(super::decode_wm_char(&mut high, u16::from(b'a')), Some('a'));
+        assert_eq!(high, 0);
+        // '😀' (U+1F600) = D83D DE00
+        assert_eq!(super::decode_wm_char(&mut high, 0xD83D), None);
+        assert_eq!(high, 0xD83D);
+        assert_eq!(super::decode_wm_char(&mut high, 0xDE00), Some('😀'));
+        assert_eq!(high, 0);
+        // Stray low surrogate without preceding high surrogate is ignored.
+        assert_eq!(super::decode_wm_char(&mut high, 0xDE00), None);
+        assert_eq!(high, 0);
+    }
+
+    #[test]
+    fn ime_preedit_commit_and_end_update_query_cleanly() {
+        use super::LauncherEvent;
+        let mut l = launcher_with(&["Notes", "Terminal"], "", &[]);
+        assert!(l.handle_event(LauncherEvent::ImePreedit("te".into())));
+        assert_eq!(l.ime_preedit, "te");
+        assert!(!l.handle_event(LauncherEvent::ImePreedit("te".into())));
+        assert!(l.handle_event(LauncherEvent::ImeCommit("term".into())));
+        assert_eq!(l.ime_preedit, "");
+        assert_eq!(l.query, "term");
+        assert!(!l.handle_event(LauncherEvent::ImeEnd));
+        assert!(l.handle_event(LauncherEvent::ImePreedit("x".into())));
+        assert!(l.handle_event(LauncherEvent::ImeEnd));
+        assert_eq!(l.ime_preedit, "");
     }
 }

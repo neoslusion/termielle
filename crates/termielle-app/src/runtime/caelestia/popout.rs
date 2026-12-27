@@ -157,6 +157,9 @@ pub(crate) struct Popout {
     hits: Vec<Hit>,
     hovered: Option<Action>,
     pointer_inside: bool,
+    /// True once when switching cards (Sound / Network / Battery) while open.
+    card_switched: bool,
+    last_accent: [u8; 4],
     network: Arc<Mutex<Option<NetworkInfo>>>,
 }
 
@@ -169,6 +172,8 @@ impl Popout {
             hits: Vec::new(),
             hovered: None,
             pointer_inside: false,
+            card_switched: false,
+            last_accent: [255, 255, 255, 255],
             network: Arc::new(Mutex::new(None)),
         })
     }
@@ -178,7 +183,7 @@ impl Popout {
     }
 
     pub(crate) fn is_animating(&self) -> bool {
-        self.win.anim.is_animating()
+        self.win.is_animating()
     }
 
     /// The pointer is over the card, so it must stay open.
@@ -192,7 +197,11 @@ impl Popout {
         if self.win.anim.is_open_intent() && self.kind == kind && self.anchor_y == anchor_y {
             return false;
         }
-        let switched = self.kind != kind || !self.win.anim.is_open_intent();
+        let was_open = self.win.anim.is_open_intent();
+        let switched = self.kind != kind || !was_open;
+        if was_open && self.kind != kind {
+            self.card_switched = true;
+        }
         self.kind = kind;
         self.anchor_y = anchor_y;
         self.hovered = None;
@@ -264,7 +273,27 @@ impl Popout {
                 changed
             }
             PopoutEvent::Click(x, y) => {
-                match self.hit_at(to_dp(x), to_dp(y)) {
+                let (lx, ly) = (to_dp(x), to_dp(y));
+                let hit = self
+                    .hits
+                    .iter()
+                    .find(|h| lx >= h.x && ly >= h.y && lx < h.x + h.w && ly < h.y + h.h)
+                    .copied();
+                if let Some(h) = hit {
+                    let [b, g, r, _] = self.last_accent;
+                    self.win.bloom(
+                        (
+                            h.x as f32 * scale,
+                            h.y as f32 * scale,
+                            h.w as f32 * scale,
+                            h.h as f32 * scale,
+                        ),
+                        10.0 * scale,
+                        (x as f32, y as f32),
+                        [b, g, r, 95],
+                    );
+                }
+                match hit.map(|h| h.action) {
                     Some(Action::Mute) => {
                         // The volume change event redraws the card.
                         let _ = volume::toggle_mute();
@@ -590,7 +619,13 @@ impl Popout {
             monitor.top + 8,
             (monitor.bottom - h_px - 8).max(monitor.top + 8),
         );
+        let anchor = (0.0, (self.anchor_y - origin_y).clamp(0, h_px) as f32);
+        self.last_accent = scheme.accent;
+        self.win.set_anchor(Some(anchor));
         self.win.present((origin_x, origin_y));
+        if std::mem::take(&mut self.card_switched) {
+            self.win.pop_pulse(Some(anchor));
+        }
     }
 }
 

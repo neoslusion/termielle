@@ -23,7 +23,9 @@ use termielle_core::WmConfig;
 use termielle_wm::dotfiles::Keybind;
 use termielle_wm::geometry::Direction;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1,
     VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NEXT, VK_NUMLOCK, VK_OEM_1,
@@ -249,6 +251,10 @@ impl HotkeyTable {
     pub(crate) fn len(&self) -> usize {
         self.binds.len()
     }
+
+    pub(crate) fn has_win_binds(&self) -> bool {
+        self.binds.keys().any(|k| k.mods.contains(ModMask::WIN))
+    }
 }
 
 fn insert_custom_keybind(kb: &Keybind, out: &mut HashMap<ChordKey, WmCommand>) -> Option<ChordKey> {
@@ -319,6 +325,10 @@ struct HookMatcher {
     swallowed_vks: HashSet<u32>,
     super_tap_armed: bool,
     super_tap_interrupted: bool,
+    /// True when Windows refused `SendInput` at Win-down (e.g. a game blocks
+    /// synthetic keys), so we hid the Win press from Windows entirely.
+    win_hidden: bool,
+    win_hidden_at: u32,
 }
 
 impl HookMatcher {
@@ -327,12 +337,40 @@ impl HookMatcher {
         self.swallowed_vks.clear();
         self.super_tap_armed = false;
         self.super_tap_interrupted = false;
+        self.win_hidden = false;
+        self.win_hidden_at = 0;
     }
 
-    fn on_key_event(&mut self, is_down: bool, vk: u32, held_mods: ModMask) -> HookDecision {
+    /// Reconciles cached modifier/Win state against Windows' live key state so
+    /// releases lost behind `Win+L` or UAC never leave shortcuts stuck.
+    fn reconcile(&mut self, vk: u32, live_mods: ModMask, now_ms: u32) {
+        if self.win_hidden && !is_win_vk(vk) && now_ms.wrapping_sub(self.win_hidden_at) >= 5_000 {
+            self.win_hidden = false;
+            self.super_tap_armed = false;
+        } else if !self.win_hidden
+            && self.super_tap_armed
+            && !is_win_vk(vk)
+            && !live_mods.contains(ModMask::WIN)
+        {
+            self.super_tap_armed = false;
+        }
+    }
+
+    fn on_key_event(
+        &mut self,
+        is_down: bool,
+        vk: u32,
+        held_mods: ModMask,
+        now_ms: u32,
+        deaf: bool,
+    ) -> HookDecision {
         // Handle solo Super (`Win`) tap detection (`bindi = Super, Super_L, global, caelestia:launcher`).
         if is_win_vk(vk) {
             if is_down {
+                if self.win_hidden {
+                    self.win_hidden_at = now_ms;
+                    return HookDecision::SwallowOnly;
+                }
                 if !self.super_tap_armed
                     && self.table.super_tap.is_some()
                     && held_mods.without_win() == ModMask::NONE
@@ -341,26 +379,46 @@ impl HookMatcher {
                     self.super_tap_armed = true;
                     self.super_tap_interrupted = false;
                 }
+                if deaf && (self.table.super_tap.is_some() || self.table.has_win_binds()) {
+                    self.win_hidden = true;
+                    self.win_hidden_at = now_ms;
+                    return HookDecision::SwallowOnly;
+                }
                 return HookDecision::PassThrough;
             }
+            let was_hidden = std::mem::take(&mut self.win_hidden);
             if self.super_tap_armed {
                 self.super_tap_armed = false;
                 let ext = SUPER_INTERRUPTED_EXTERNALLY.swap(false, Ordering::AcqRel);
                 if !self.super_tap_interrupted && !ext {
                     if let Some(cmd) = self.table.super_tap.clone() {
-                        return HookDecision::FirePassThrough {
-                            cmd,
-                            mask_menu: true,
+                        return if was_hidden {
+                            HookDecision::Fire {
+                                cmd,
+                                mask_menu: false,
+                            }
+                        } else {
+                            HookDecision::FirePassThrough {
+                                cmd,
+                                mask_menu: true,
+                            }
                         };
                     }
                 }
             }
-            return HookDecision::PassThrough;
+            return if was_hidden {
+                HookDecision::SwallowOnly
+            } else {
+                HookDecision::PassThrough
+            };
         }
 
         // Any other key press while Super is held cancels the solo Super tap (`launcherInterrupt`).
         if is_down && self.super_tap_armed {
             self.super_tap_interrupted = true;
+        }
+        if self.win_hidden {
+            self.win_hidden_at = now_ms;
         }
 
         if is_modifier_vk(vk) {
@@ -373,11 +431,17 @@ impl HookMatcher {
             return HookDecision::PassThrough;
         }
 
-        // Key-down event: check whether `(held_mods, vk)` matches a registered WM chord.
-        if let Some(cmd) = self.table.get(held_mods, vk).cloned() {
+        let effective_mods = if self.win_hidden {
+            held_mods.union(ModMask::WIN)
+        } else {
+            held_mods
+        };
+
+        // Key-down event: check whether `(effective_mods, vk)` matches a registered WM chord.
+        if let Some(cmd) = self.table.get(effective_mods, vk).cloned() {
             if self.swallowed_vks.contains(&vk)
                 && !self.table.repeating.contains(&ChordKey {
-                    mods: held_mods,
+                    mods: effective_mods,
                     vk,
                 })
             {
@@ -387,7 +451,7 @@ impl HookMatcher {
             self.swallowed_vks.insert(vk);
             return HookDecision::Fire {
                 cmd,
-                mask_menu: held_mods.needs_menu_mask(),
+                mask_menu: !self.win_hidden && effective_mods.needs_menu_mask(),
             };
         }
 
@@ -437,7 +501,7 @@ fn live_modifier_mask() -> ModMask {
 /// cancel Menu Bar focus on `Alt` release. Because `SendInput` sets `LLKHF_INJECTED`,
 /// our own hook ignores these events immediately (zero recursion).
 pub(crate) fn inject_menu_mask_key() {
-    super::super::layered::tap_dummy_key();
+    let _ = super::super::layered::tap_dummy_key();
 }
 
 thread_local! {
@@ -450,7 +514,9 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     }
     let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
     // Never intercept synthetic/injected events (including our own menu-mask key or IMEs).
-    if (info.flags.0 & LLKHF_INJECTED.0) != 0 {
+    if info.dwExtraInfo == super::super::layered::DUMMY_KEY_EXTRA_INFO
+        || (info.flags.0 & LLKHF_INJECTED.0) != 0
+    {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
@@ -465,13 +531,17 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     if !is_down && (vk == u32::from(VK_CAPITAL.0) || vk == u32::from(VK_NUMLOCK.0)) {
         crate::runtime::caelestia::poke_status();
     }
-    let held_mods = if is_down {
-        live_modifier_mask()
-    } else {
-        ModMask::NONE
-    };
+    let held_mods = live_modifier_mask();
 
-    let decision = MATCHER.with(|cell| cell.borrow_mut().on_key_event(is_down, vk, held_mods));
+    let decision = MATCHER.with(|cell| {
+        let mut matcher = cell.borrow_mut();
+        matcher.reconcile(vk, held_mods, info.time);
+        let deaf = is_down
+            && is_win_vk(vk)
+            && !matcher.win_hidden
+            && !super::super::layered::tap_dummy_key();
+        matcher.on_key_event(is_down, vk, held_mods, info.time, deaf)
+    });
     match decision {
         HookDecision::PassThrough => unsafe { CallNextHookEx(None, code, wparam, lparam) },
         HookDecision::SwallowOnly => LRESULT(1),
@@ -508,6 +578,9 @@ impl HotkeyHook {
         let tid_for_thread = Arc::clone(&tid_slot);
 
         let thread = MessageThread::spawn("termielle-hotkeys", move || {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            }
             let tid = unsafe { GetCurrentThreadId() };
             if let Ok(mut g) = tid_for_thread.lock() {
                 *g = tid;
@@ -627,21 +700,21 @@ mod tests {
         let right = u32::from(VK_RIGHT.0);
         for _ in 0..3 {
             assert!(matches!(
-                matcher.on_key_event(true, right, ModMask::WIN),
+                matcher.on_key_event(true, right, ModMask::WIN, 0, false),
                 HookDecision::Fire { .. }
             ));
         }
         assert!(matches!(
-            matcher.on_key_event(false, right, ModMask::NONE),
+            matcher.on_key_event(false, right, ModMask::NONE, 0, false),
             HookDecision::SwallowOnly
         ));
         let left = u32::from(VK_LEFT.0);
         assert!(matches!(
-            matcher.on_key_event(true, left, ModMask::WIN),
+            matcher.on_key_event(true, left, ModMask::WIN, 0, false),
             HookDecision::Fire { .. }
         ));
         assert!(matches!(
-            matcher.on_key_event(true, left, ModMask::WIN),
+            matcher.on_key_event(true, left, ModMask::WIN, 0, false),
             HookDecision::SwallowOnly
         ));
     }
@@ -652,7 +725,7 @@ mod tests {
         matcher.set_table(HotkeyTable::from_config(&WmConfig::default()));
 
         // 1. Initial keydown fires command + requests menu/Start mask key.
-        let first = matcher.on_key_event(true, u32::from(b'1'), ModMask::WIN);
+        let first = matcher.on_key_event(true, u32::from(b'1'), ModMask::WIN, 0, false);
         assert!(matches!(
             first,
             HookDecision::Fire {
@@ -662,15 +735,15 @@ mod tests {
         ));
 
         // 2. Auto-repeat while still held is swallowed without re-firing.
-        let repeat = matcher.on_key_event(true, u32::from(b'1'), ModMask::WIN);
+        let repeat = matcher.on_key_event(true, u32::from(b'1'), ModMask::WIN, 0, false);
         assert!(matches!(repeat, HookDecision::SwallowOnly));
 
         // 3. Matching key-up is swallowed cleanly.
-        let up = matcher.on_key_event(false, u32::from(b'1'), ModMask::NONE);
+        let up = matcher.on_key_event(false, u32::from(b'1'), ModMask::NONE, 0, false);
         assert!(matches!(up, HookDecision::SwallowOnly));
 
         // 4. Subsequent normal keypress passes straight through.
-        let normal = matcher.on_key_event(true, u32::from(b'1'), ModMask::NONE);
+        let normal = matcher.on_key_event(true, u32::from(b'1'), ModMask::NONE, 0, false);
         assert!(matches!(normal, HookDecision::PassThrough));
     }
 
@@ -679,11 +752,11 @@ mod tests {
         let mut matcher = HookMatcher::default();
         matcher.set_table(HotkeyTable::from_config(&WmConfig::default()));
 
-        let _ = matcher.on_key_event(true, u32::from(b'2'), ModMask::WIN);
+        let _ = matcher.on_key_event(true, u32::from(b'2'), ModMask::WIN, 0, false);
         // Simulate missed KEYUP (e.g. UAC secure desktop), then normal typing of '2':
-        let normal_down = matcher.on_key_event(true, u32::from(b'2'), ModMask::NONE);
+        let normal_down = matcher.on_key_event(true, u32::from(b'2'), ModMask::NONE, 0, false);
         assert!(matches!(normal_down, HookDecision::PassThrough));
-        let normal_up = matcher.on_key_event(false, u32::from(b'2'), ModMask::NONE);
+        let normal_up = matcher.on_key_event(false, u32::from(b'2'), ModMask::NONE, 0, false);
         assert!(matches!(normal_up, HookDecision::PassThrough));
     }
 
@@ -715,11 +788,11 @@ mod tests {
 
         // 1. Clean solo Win down -> Win up opens Launcher with Start-menu mask.
         assert!(matches!(
-            matcher.on_key_event(true, u32::from(VK_LWIN.0), ModMask::NONE),
+            matcher.on_key_event(true, u32::from(VK_LWIN.0), ModMask::NONE, 0, false),
             HookDecision::PassThrough
         ));
         assert!(matches!(
-            matcher.on_key_event(false, u32::from(VK_LWIN.0), ModMask::NONE),
+            matcher.on_key_event(false, u32::from(VK_LWIN.0), ModMask::NONE, 0, false),
             HookDecision::FirePassThrough {
                 cmd: WmCommand::ToggleLauncher,
                 mask_menu: true
@@ -727,25 +800,89 @@ mod tests {
         ));
 
         // 2. Win down -> '1' chord -> Win up switches workspace and does NOT toggle Launcher.
-        let _ = matcher.on_key_event(true, u32::from(VK_LWIN.0), ModMask::NONE);
+        let _ = matcher.on_key_event(true, u32::from(VK_LWIN.0), ModMask::NONE, 0, false);
         assert!(matches!(
-            matcher.on_key_event(true, u32::from(b'1'), ModMask::WIN),
+            matcher.on_key_event(true, u32::from(b'1'), ModMask::WIN, 0, false),
             HookDecision::Fire {
                 cmd: WmCommand::SwitchWorkspace(1),
                 ..
             }
         ));
-        let _ = matcher.on_key_event(false, u32::from(b'1'), ModMask::NONE);
+        let _ = matcher.on_key_event(false, u32::from(b'1'), ModMask::NONE, 0, false);
         assert!(matches!(
-            matcher.on_key_event(false, u32::from(VK_LWIN.0), ModMask::NONE),
+            matcher.on_key_event(false, u32::from(VK_LWIN.0), ModMask::NONE, 0, false),
             HookDecision::PassThrough
         ));
 
         // 3. Win down -> mouse interrupt -> Win up does NOT toggle Launcher.
-        let _ = matcher.on_key_event(true, u32::from(VK_LWIN.0), ModMask::NONE);
+        let _ = matcher.on_key_event(true, u32::from(VK_LWIN.0), ModMask::NONE, 0, false);
         notify_super_interrupted();
         assert!(matches!(
-            matcher.on_key_event(false, u32::from(VK_LWIN.0), ModMask::NONE),
+            matcher.on_key_event(false, u32::from(VK_LWIN.0), ModMask::NONE, 0, false),
+            HookDecision::PassThrough
+        ));
+    }
+
+    #[test]
+    fn deaf_mode_swallows_win_and_fires_super_tap_and_chords() {
+        let mut matcher = HookMatcher::default();
+        matcher.set_table(HotkeyTable::from_config(&WmConfig::default()));
+
+        // Solo Win tap while SendInput is blocked: both down and up are swallowed.
+        assert!(matches!(
+            matcher.on_key_event(true, u32::from(VK_LWIN.0), ModMask::NONE, 100, true),
+            HookDecision::SwallowOnly
+        ));
+        assert!(matches!(
+            matcher.on_key_event(false, u32::from(VK_LWIN.0), ModMask::NONE, 150, false),
+            HookDecision::Fire {
+                cmd: WmCommand::ToggleLauncher,
+                mask_menu: false
+            }
+        ));
+
+        // Win + '1' chord while Win is hidden: chord matches even though live Win is false.
+        assert!(matches!(
+            matcher.on_key_event(true, u32::from(VK_LWIN.0), ModMask::NONE, 200, true),
+            HookDecision::SwallowOnly
+        ));
+        assert!(matches!(
+            matcher.on_key_event(true, u32::from(b'1'), ModMask::NONE, 250, false),
+            HookDecision::Fire {
+                cmd: WmCommand::SwitchWorkspace(1),
+                mask_menu: false
+            }
+        ));
+        assert!(matches!(
+            matcher.on_key_event(false, u32::from(b'1'), ModMask::NONE, 280, false),
+            HookDecision::SwallowOnly
+        ));
+        assert!(matches!(
+            matcher.on_key_event(false, u32::from(VK_LWIN.0), ModMask::NONE, 300, false),
+            HookDecision::SwallowOnly
+        ));
+
+        // 5s staleness timeout drops a stuck hidden Win state.
+        assert!(matches!(
+            matcher.on_key_event(true, u32::from(VK_LWIN.0), ModMask::NONE, 1_000, true),
+            HookDecision::SwallowOnly
+        ));
+        matcher.reconcile(u32::from(b'A'), ModMask::NONE, 6_001);
+        assert!(!matcher.win_hidden);
+        assert!(!matcher.super_tap_armed);
+    }
+
+    #[test]
+    fn reconcile_clears_stale_super_tap_after_lock_screen() {
+        let mut matcher = HookMatcher::default();
+        matcher.set_table(HotkeyTable::from_config(&WmConfig::default()));
+
+        let _ = matcher.on_key_event(true, u32::from(VK_LWIN.0), ModMask::NONE, 0, false);
+        assert!(matcher.super_tap_armed);
+        matcher.reconcile(u32::from(b'A'), ModMask::NONE, 50);
+        assert!(!matcher.super_tap_armed);
+        assert!(matches!(
+            matcher.on_key_event(false, u32::from(VK_LWIN.0), ModMask::NONE, 60, false),
             HookDecision::PassThrough
         ));
     }

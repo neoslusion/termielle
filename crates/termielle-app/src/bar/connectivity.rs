@@ -1,8 +1,6 @@
-use std::time::Duration;
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
 use windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED;
-use windows_future::AsyncStatus;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NetworkState {
@@ -133,20 +131,10 @@ pub fn focus_enabled() -> bool {
     status.is_err() || value == 1
 }
 
-/// The device's radios, waiting up to a second; the caller holds a WinRT
-/// apartment.
+/// The device's radios; the caller holds a WinRT apartment.
 fn list_radios() -> Option<Vec<Radio>> {
-    let operation = Radio::GetRadiosAsync().ok()?;
-    for _ in 0..40 {
-        match operation.Status().ok()? {
-            AsyncStatus::Completed => {
-                return operation.GetResults().ok().map(|r| r.into_iter().collect());
-            }
-            AsyncStatus::Canceled | AsyncStatus::Error => return None,
-            _ => std::thread::sleep(Duration::from_millis(25)),
-        }
-    }
-    None
+    let list = Radio::GetRadiosAsync().ok()?.join().ok()?;
+    Some(list.into_iter().collect())
 }
 
 /// Whether the `kind` radio is on; `None` when there is none. Blocks, so call
@@ -175,20 +163,9 @@ pub fn toggle_radio(kind: RadioKind) -> Result<(), String> {
         Some(RadioState::On) => RadioState::Off,
         _ => RadioState::On,
     };
-    let operation = radio
+    radio
         .SetStateAsync(target)
+        .and_then(|op| op.join())
         .map_err(|error| error.message().to_string())?;
-    for _ in 0..40 {
-        match operation
-            .Status()
-            .map_err(|error| error.message().to_string())?
-        {
-            AsyncStatus::Completed => return Ok(()),
-            AsyncStatus::Canceled | AsyncStatus::Error => {
-                return Err("radio toggle failed".into());
-            }
-            _ => std::thread::sleep(Duration::from_millis(25)),
-        }
-    }
-    Err("radio toggle timed out".into())
+    Ok(())
 }

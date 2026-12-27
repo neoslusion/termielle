@@ -21,6 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// Unassigned virtual key tapped after swallowing a Win/Alt shortcut or when
 /// Windows requires recent input before allowing `SetForegroundWindow`.
 const VK_DUMMY: u16 = 0xE8;
+/// Tag placed in `KEYBDINPUT::dwExtraInfo` on our synthetic dummy keystrokes so
+/// the low-level keyboard hook can ignore them deterministically.
+pub(crate) const DUMMY_KEY_EXTRA_INFO: usize = 0x5445_524D;
 
 pub(super) fn dpi_scale_for_monitor(monitor: HMONITOR) -> f32 {
     let (mut dpi, mut unused) = (96, 96);
@@ -50,19 +53,22 @@ pub(super) fn visible_rect(hwnd: HWND) -> Option<(RECT, RECT)> {
     Some((window, visible))
 }
 
-pub(super) fn tap_dummy_key() {
+/// Injects the unassigned dummy key (down + up). Returns `false` if Windows
+/// refused the synthetic input (for example, while a game blocks `SendInput`).
+pub(super) fn tap_dummy_key() -> bool {
     let key = |flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: VIRTUAL_KEY(VK_DUMMY),
                 dwFlags: flags,
+                dwExtraInfo: DUMMY_KEY_EXTRA_INFO,
                 ..Default::default()
             },
         },
     };
     let inputs = [key(Default::default()), key(KEYEVENTF_KEYUP)];
-    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) == 2 }
 }
 
 pub(super) fn force_foreground(hwnd: HWND) -> bool {

@@ -19,11 +19,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use super::anim::{DrawerAnimator, slide_offset_px};
+use super::compose::{self, ComposedPanel};
 use super::input::InputQueue;
 use super::truncate_chars;
 use super::ui::{self, icon};
@@ -371,6 +372,7 @@ pub(crate) struct NotificationStack {
     hits: Vec<NotifHit>,
     hovered: Option<NotifTarget>,
     frame: FrameBuffer,
+    composed: Option<ComposedPanel>,
 }
 
 impl NotificationStack {
@@ -385,8 +387,7 @@ impl NotificationStack {
         unsafe {
             let _ = RegisterClassW(&wc);
         }
-        let ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let hwnd = unsafe {
+        let create = |ex_style| unsafe {
             CreateWindowExW(
                 ex_style,
                 NOTIF_CLASS,
@@ -400,7 +401,25 @@ impl NotificationStack {
                 None,
                 Some(instance),
                 None,
-            )?
+            )
+        };
+        let base_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let (hwnd, composed) = if compose::is_available() {
+            let h = create(base_style | WS_EX_NOREDIRECTIONBITMAP)?;
+            compose::configure_composed_window(h);
+            match ComposedPanel::new(h) {
+                Ok(panel) => (h, Some(panel)),
+                Err(_) => {
+                    let _ = unsafe { DestroyWindow(h) };
+                    let fallback = create(base_style | WS_EX_LAYERED)?;
+                    crate::win_util::mark_shell_overlay(fallback);
+                    (fallback, None)
+                }
+            }
+        } else {
+            let fallback = create(base_style | WS_EX_LAYERED)?;
+            crate::win_util::mark_shell_overlay(fallback);
+            (fallback, None)
         };
         Ok(Self {
             hwnd,
@@ -411,6 +430,7 @@ impl NotificationStack {
             hits: Vec::new(),
             hovered: None,
             frame: FrameBuffer::default(),
+            composed,
         })
     }
 
@@ -418,6 +438,9 @@ impl NotificationStack {
         self.anim.snap_closed();
         self.frame = FrameBuffer::default();
         self.hovered = None;
+        if let Some(panel) = self.composed.as_mut() {
+            panel.hide(&self.anim);
+        }
         if self.visible {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -427,10 +450,20 @@ impl NotificationStack {
     }
 
     pub(crate) fn is_animating(&self) -> bool {
-        self.anim.is_animating()
+        match self.composed.as_ref() {
+            Some(panel) => panel.needs_tick(&self.anim),
+            None => self.anim.is_animating(),
+        }
     }
 
     pub(crate) fn step_anim(&mut self) -> bool {
+        if let Some(panel) = self.composed.as_mut() {
+            if panel.check_close_done(&self.anim, (TOAST_SLIDE_DP, 0.0), self.last_scale) {
+                self.hide();
+                return false;
+            }
+            return panel.needs_tick(&self.anim);
+        }
         if !self.anim.is_active() || self.frame.pixels_pbgra.is_empty() {
             return false;
         }
@@ -631,6 +664,19 @@ impl NotificationStack {
         let origin_x = monitor.right - edge_px - pad_px - w_px as i32;
         let origin_y = monitor.top + edge_px + pad_px;
         self.target_origin = (origin_x, origin_y);
+        if let Some(panel) = self.composed.as_mut() {
+            let _ = panel.upload_with_backdrop(
+                self.hwnd,
+                &self.frame,
+                (origin_x, origin_y),
+                0.0,
+                false,
+                false,
+            );
+            panel.sync_animation(&self.anim, (TOAST_SLIDE_DP, 0.0), scale);
+            self.visible = true;
+            return;
+        }
         let s = self.anim.sample();
         let dx = slide_offset_px(s.progress, TOAST_SLIDE_DP, scale);
         let _ = present_layered(self.hwnd, &self.frame, (origin_x + dx, origin_y), s.alpha);

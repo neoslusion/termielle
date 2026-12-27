@@ -68,11 +68,7 @@ fn find_session(app: &str) -> Result<Session, Error> {
     if app.trim().is_empty() {
         return Err(Error::MissingSession);
     }
-    let manager = super::block_async(
-        Sessions::RequestAsync()?,
-        |op| op.Status(),
-        |op| op.GetResults(),
-    )?;
+    let manager = Sessions::RequestAsync()?.join()?;
     if let Ok(current) = manager.GetCurrentSession() {
         if current.SourceAppUserModelId()? == app {
             return Ok(current);
@@ -131,11 +127,7 @@ pub fn execute(request: &Request) -> Result<(), Error> {
         _ => None,
     };
     if let Some(pending) = pending {
-        return accepted(super::block_async(
-            pending,
-            |op| op.Status(),
-            |op| op.GetResults(),
-        )?);
+        return accepted(pending.join()?);
     }
     let capabilities = Capabilities {
         play: controls.IsPlayEnabled()?,
@@ -157,11 +149,7 @@ pub fn execute(request: &Request) -> Result<(), Error> {
         Operation::Previous => session.TrySkipPreviousAsync()?,
         Operation::Next => session.TrySkipNextAsync()?,
     };
-    accepted(super::block_async(
-        pending,
-        |op| op.Status(),
-        |op| op.GetResults(),
-    )?)
+    accepted(pending.join()?)
 }
 
 fn accepted(success: bool) -> Result<(), Error> {

@@ -97,6 +97,7 @@ impl EdgeStrips {
                     None,
                 )?
             };
+            crate::win_util::mark_shell_overlay(hwnd);
             unsafe {
                 // Alpha 1 is invisible yet still gets the pointer; 0 would not.
                 SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA)?;

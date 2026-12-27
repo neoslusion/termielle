@@ -1,0 +1,1542 @@
+//! `Windows.UI.Composition` live GPU blur and native-Hz spring animations for
+//! Caelestia slide-in panels (adapted from Smooth's `crates/compose`).
+//!
+//! Direct2D renders panel content into a `CompositionDrawingSurface` on WARP
+//! (avoiding ~80 MB of hardware-driver overhead while keeping blur, clipping,
+//! opacity, and spring motion entirely on the GPU inside DWM).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use windows::Foundation::{IPropertyValue, IReference, PropertyValue, Size, TimeSpan};
+use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
+use windows::Graphics::Effects::{
+    IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
+};
+use windows::System::DispatcherQueueController;
+use windows::UI::Color as UiColor;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{
+    AnimationDelayBehavior, AnimationIterationBehavior, CompositionDrawingSurface,
+    CompositionEffectSourceParameter, CompositionGeometricClip, CompositionPropertySet,
+    CompositionRoundedRectangleGeometry, CompositionSpriteShape, CompositionStretch,
+    CompositionSurfaceBrush, Compositor, ContainerVisual, CubicBezierEasingFunction,
+    ExpressionAnimation, ShapeVisual, SpriteVisual, Visual,
+};
+use windows::Win32::Foundation::{E_INVALIDARG, HMODULE, HWND, POINT, RECT, SIZE};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    CLSID_D2D1Saturation, D2D1_BITMAP_PROPERTIES1, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext,
+    ID2D1Factory1,
+};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice3};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::WinRT::Composition::{
+    ICompositionDrawingSurfaceInterop, ICompositionGraphicsDeviceInterop,
+    ICompositorDesktopInterop, ICompositorInterop,
+};
+use windows::Win32::System::WinRT::Graphics::Direct2D::{
+    GRAPHICS_EFFECT_PROPERTY_MAPPING, IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
+};
+use windows::Win32::System::WinRT::{
+    CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
+    RO_INIT_SINGLETHREADED,
+};
+use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos};
+use windows::core::{BOOL, GUID, HSTRING, Interface, PCWSTR, Result, h, w};
+use windows_numerics::{Vector2, Vector3};
+
+use super::anim::{
+    Animated, CLOSE_SPRING, DrawerAnimator, OPEN_SPRING, Spring, system_animations_enabled,
+};
+use super::backdrop;
+use crate::animation::FrameBuffer;
+
+const FADE_IN_MS: u64 = 140;
+const FADE_OUT_MS: u64 = 95;
+/// Starting/ending scale for edge-anchored pop-in and pop-out animations.
+const SCALE_CLOSED: f32 = 0.94;
+/// Snappy spring for gliding selection/workspace highlights (`HighlightVisual`).
+const HIGHLIGHT_SPRING: Spring = Spring::new(30.0, 0.90);
+
+thread_local! {
+    static COMPOSE_GFX: RefCell<Option<Rc<ComposeGfx>>> = const { RefCell::new(None) };
+}
+
+/// Keeps the WinRT STA apartment, `DispatcherQueueController`, and shared
+/// composition graphics device alive for the Caelestia shell thread.
+///
+/// Must be declared **last** in `Shell` so every `ComposedPanel` drops before
+/// the thread-local device and dispatcher queue are torn down.
+pub(super) struct ComposeThreadGuard {
+    _apartment: ApartmentKind,
+    _queue: Option<DispatcherQueueController>,
+}
+
+enum ApartmentKind {
+    WinRt(crate::apartment::Apartment),
+    Com(bool),
+    None,
+}
+
+impl Drop for ApartmentKind {
+    fn drop(&mut self) {
+        if let Self::Com(true) = self {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+impl ComposeThreadGuard {
+    pub(super) fn new() -> Self {
+        let apartment = match crate::apartment::Apartment::new(RO_INIT_SINGLETHREADED) {
+            Ok(a) => ApartmentKind::WinRt(a),
+            Err(_) => {
+                let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                if hr.is_ok() {
+                    ApartmentKind::Com(true)
+                } else {
+                    ApartmentKind::None
+                }
+            }
+        };
+        let queue = unsafe {
+            CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_NONE,
+            })
+            .ok()
+        };
+        if queue.is_some() {
+            if let Ok(gfx) = ComposeGfx::new() {
+                COMPOSE_GFX.with(|slot| *slot.borrow_mut() = Some(gfx));
+            }
+        }
+        Self {
+            _apartment: apartment,
+            _queue: queue,
+        }
+    }
+}
+
+impl Drop for ComposeThreadGuard {
+    fn drop(&mut self) {
+        COMPOSE_GFX.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+pub(super) fn is_available() -> bool {
+    COMPOSE_GFX.with(|slot| slot.borrow().is_some())
+}
+
+fn current_gfx() -> Option<Rc<ComposeGfx>> {
+    COMPOSE_GFX.with(|slot| slot.borrow().clone())
+}
+
+/// Marks a `WS_EX_NOREDIRECTIONBITMAP` popup window for DWM live host backdrop,
+/// excludes it from Alt+Tab / Win+Tab Peek, and prevents Do Not Disturb triggers.
+pub(super) fn configure_composed_window(hwnd: HWND) {
+    crate::win_util::mark_shell_overlay(hwnd);
+    unsafe {
+        let on = BOOL(1);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_HOSTBACKDROPBRUSH,
+            (&raw const on).cast(),
+            size_of::<BOOL>() as u32,
+        );
+    }
+}
+
+/// WARP-first D3D11 + Direct2D device paired with the thread's `Compositor`.
+struct ComposeGfx {
+    compositor: Compositor,
+    factory: ID2D1Factory1,
+    d3d: RefCell<ID3D11Device>,
+    device: RefCell<ID2D1Device>,
+    surfaces: windows::UI::Composition::CompositionGraphicsDevice,
+}
+
+fn create_d3d_device() -> Result<ID3D11Device> {
+    unsafe {
+        let mut dev = None;
+        let mut last = windows::core::Error::empty();
+        for kind in [D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE] {
+            match D3D11CreateDevice(
+                None,
+                kind,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                None,
+            ) {
+                Ok(()) => break,
+                Err(e) => last = e,
+            }
+        }
+        dev.ok_or(last)
+    }
+}
+
+impl ComposeGfx {
+    fn new() -> Result<Rc<Self>> {
+        unsafe {
+            let compositor = Compositor::new()?;
+            let factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d3d = create_d3d_device()?;
+            let device = factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
+            let surfaces = compositor
+                .cast::<ICompositorInterop>()?
+                .CreateGraphicsDevice(&device)?;
+            Ok(Rc::new(Self {
+                compositor,
+                factory,
+                d3d: RefCell::new(d3d),
+                device: RefCell::new(device),
+                surfaces,
+            }))
+        }
+    }
+
+    fn recover(&self) -> bool {
+        unsafe {
+            if self.d3d.borrow().GetDeviceRemovedReason().is_ok() {
+                return false;
+            }
+            let rebuilt = (|| -> Result<()> {
+                let d3d = create_d3d_device()?;
+                let device = self.factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
+                self.surfaces
+                    .cast::<ICompositionGraphicsDeviceInterop>()?
+                    .SetRenderingDevice(&device)?;
+                *self.d3d.borrow_mut() = d3d;
+                *self.device.borrow_mut() = device;
+                Ok(())
+            })();
+            rebuilt.is_ok()
+        }
+    }
+
+    fn trim(&self) {
+        unsafe {
+            self.device.borrow().ClearResources(0);
+            if let Ok(dxgi) = self.d3d.borrow().cast::<IDXGIDevice3>() {
+                dxgi.Trim();
+            }
+        }
+    }
+}
+
+/// Minimal Direct2D saturation effect node for `CompositionEffectFactory`.
+#[windows_core::implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct SaturationEffect {
+    amount: f32,
+    source: IGraphicsEffectSource,
+}
+
+impl SaturationEffect {
+    fn create(source: IGraphicsEffectSource, amount: f32) -> IGraphicsEffect {
+        Self { amount, source }.into()
+    }
+}
+
+impl IGraphicsEffect_Impl for SaturationEffect_Impl {
+    fn Name(&self) -> Result<HSTRING> {
+        Ok(HSTRING::new())
+    }
+    fn SetName(&self, _: &HSTRING) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectSource_Impl for SaturationEffect_Impl {}
+
+impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
+    fn GetEffectId(&self) -> Result<GUID> {
+        Ok(CLSID_D2D1Saturation)
+    }
+    fn GetNamedPropertyMapping(
+        &self,
+        _: &PCWSTR,
+        _: *mut u32,
+        _: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    ) -> Result<()> {
+        Err(E_INVALIDARG.into())
+    }
+    fn GetPropertyCount(&self) -> Result<u32> {
+        Ok(1)
+    }
+    fn GetProperty(&self, i: u32) -> Result<IPropertyValue> {
+        if i == 0 {
+            PropertyValue::CreateSingle(self.amount)?.cast()
+        } else {
+            Err(E_INVALIDARG.into())
+        }
+    }
+    fn GetSource(&self, _: u32) -> Result<IGraphicsEffectSource> {
+        Ok(self.source.clone())
+    }
+    fn GetSourceCount(&self) -> Result<u32> {
+        Ok(1)
+    }
+}
+
+/// GPU-driven gliding rounded highlight (`ShapeVisual`), adapted from Smooth's
+/// `parts::Frame`. Springs smoothly between items at native monitor Hz.
+struct HighlightVisual {
+    visual: ShapeVisual,
+    geo: CompositionRoundedRectangleGeometry,
+    shape: CompositionSpriteShape,
+    at: Option<(f32, f32, f32, f32)>,
+    colors: Option<([u8; 4], [u8; 4], f32)>,
+}
+
+/// Expression-linked GPU morph state for floating pills (adapted from Smooth's
+/// `Glass` property set). Springs `(w, h, r)` inside DWM with zero CPU frames.
+struct PillMorph {
+    props: CompositionPropertySet,
+    w: Animated,
+    h: Animated,
+    r: Animated,
+    settle_deadline: Option<Instant>,
+}
+
+/// Visual tree hosting one Caelestia slide-in panel on `Windows.UI.Composition`.
+pub(super) struct ComposedPanel {
+    gfx: Rc<ComposeGfx>,
+    _target: DesktopWindowTarget,
+    root: ContainerVisual,
+    body: ContainerVisual,
+    clip_geo: CompositionRoundedRectangleGeometry,
+    backdrop: SpriteVisual,
+    content: SpriteVisual,
+    brush: CompositionSurfaceBrush,
+    surface: Option<CompositionDrawingSurface>,
+    surface_size: (i32, i32),
+    backdrop_key: Option<(bool, bool, [u8; 4])>,
+    synced_gen: u64,
+    close_deadline: Option<Instant>,
+    last_window_rect: Option<RECT>,
+    /// Optional explicit scale/pop-in anchor (in physical pixels relative to top-left).
+    anchor_override: Option<(f32, f32)>,
+    /// Specular 1 px top-lit glass hairline rim (visible on rounded floating panels).
+    rim: ShapeVisual,
+    rim_geo: CompositionRoundedRectangleGeometry,
+    rim_shape: CompositionSpriteShape,
+    rim_dark: Option<bool>,
+    highlight: Option<HighlightVisual>,
+    /// Last click-bloom visual; replaced on each click so visuals never accumulate.
+    bloom: Option<ContainerVisual>,
+    /// Zero-CPU DWM blinking text caret (`SpriteVisual` + infinite step animation).
+    caret: Option<(SpriteVisual, [u8; 4])>,
+    pill_morph: Option<PillMorph>,
+}
+
+impl ComposedPanel {
+    pub(super) fn new(hwnd: HWND) -> Result<Self> {
+        let gfx = current_gfx()
+            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+        let c = &gfx.compositor;
+        let target = unsafe {
+            c.cast::<ICompositorDesktopInterop>()?
+                .CreateDesktopWindowTarget(hwnd, true)?
+        };
+        let root = c.CreateContainerVisual()?;
+        root.SetIsVisible(false)?;
+        target.SetRoot(&root)?;
+
+        let body = c.CreateContainerVisual()?;
+        let clip_geo = c.CreateRoundedRectangleGeometry()?;
+        let clip: CompositionGeometricClip = c.CreateGeometricClipWithGeometry(&clip_geo)?;
+        body.SetClip(&clip)?;
+        root.Children()?.InsertAtTop(&body)?;
+
+        let backdrop = c.CreateSpriteVisual()?;
+        backdrop.SetIsVisible(false)?;
+        body.Children()?.InsertAtTop(&backdrop)?;
+
+        let content = c.CreateSpriteVisual()?;
+        let brush = c.CreateSurfaceBrush()?;
+        brush.SetStretch(CompositionStretch::None)?;
+        brush.SetHorizontalAlignmentRatio(0.0)?;
+        brush.SetVerticalAlignmentRatio(0.0)?;
+        content.SetBrush(&brush)?;
+        body.Children()?.InsertAtTop(&content)?;
+
+        let rim = c.CreateShapeVisual()?;
+        let rim_geo = c.CreateRoundedRectangleGeometry()?;
+        let rim_shape = c.CreateSpriteShapeWithGeometry(&rim_geo)?;
+        rim_shape.SetStrokeThickness(1.0)?;
+        rim.Shapes()?.Append(&rim_shape)?;
+        rim.SetIsVisible(false)?;
+        root.Children()?.InsertAtTop(&rim)?;
+
+        Ok(Self {
+            gfx,
+            _target: target,
+            root,
+            body,
+            clip_geo,
+            backdrop,
+            content,
+            brush,
+            surface: None,
+            surface_size: (0, 0),
+            backdrop_key: None,
+            synced_gen: u64::MAX,
+            close_deadline: None,
+            last_window_rect: None,
+            anchor_override: None,
+            rim,
+            rim_geo,
+            rim_shape,
+            rim_dark: None,
+            highlight: None,
+            bloom: None,
+            caret: None,
+            pill_morph: None,
+        })
+    }
+
+    /// Sets an explicit physical-pixel anchor for pop-in/pop-out scale (for
+    /// example, the hovered bar icon centre on a `Popout`). Pass `None` to
+    /// derive the anchor automatically from `slide_dp`.
+    pub(super) fn set_anchor(&mut self, anchor: Option<(f32, f32)>) {
+        self.anchor_override = anchor;
+    }
+
+    /// Plays a subtle pop-in pulse anchored at `anchor` when switching cards
+    /// inside an already-open pop-out.
+    pub(super) fn pop_pulse(&self, anchor: Option<(f32, f32)>) {
+        if !system_animations_enabled() {
+            return;
+        }
+        let (ax, ay) = anchor.unwrap_or((
+            self.surface_size.0 as f32 * 0.5,
+            self.surface_size.1 as f32 * 0.5,
+        ));
+        let _ = self.root.SetCenterPoint(Vector3 {
+            X: ax,
+            Y: ay,
+            Z: 0.0,
+        });
+        let c = &self.gfx.compositor;
+        let _ = animate_axis(
+            c,
+            &self.root,
+            h!("Scale.X"),
+            0.96,
+            1.0,
+            0.0,
+            Some(OPEN_SPRING),
+        );
+        let _ = animate_axis(
+            c,
+            &self.root,
+            h!("Scale.Y"),
+            0.96,
+            1.0,
+            0.0,
+            Some(OPEN_SPRING),
+        );
+        let _ = fade_from(&self.content, Some(0.55), 1.0, Duration::from_millis(110));
+    }
+
+    /// Moves or hides a GPU-springing rounded highlight pill over `content`
+    /// (Smooth's `parts::Frame` technique). All pixel values are physical.
+    pub(super) fn set_highlight(
+        &mut self,
+        rect: Option<(f32, f32, f32, f32)>,
+        radius_px: f32,
+        fill_bgra: [u8; 4],
+        stroke_bgra: [u8; 4],
+        stroke_px: f32,
+    ) {
+        let Some((x, y, w, h)) = rect else {
+            if let Some(hl) = self.highlight.as_mut()
+                && hl.at.take().is_some()
+            {
+                let dur = if system_animations_enabled() {
+                    Duration::from_millis(90)
+                } else {
+                    Duration::ZERO
+                };
+                let _ = fade_from(&hl.visual, None, 0.0, dur);
+            }
+            return;
+        };
+        if self.highlight.is_none() {
+            let c = &self.gfx.compositor;
+            let made = (|| -> Result<HighlightVisual> {
+                let visual = c.CreateShapeVisual()?;
+                visual.SetSize(Vector2 {
+                    X: self.surface_size.0.max(1) as f32,
+                    Y: self.surface_size.1.max(1) as f32,
+                })?;
+                visual.SetOpacity(0.0)?;
+                let geo = c.CreateRoundedRectangleGeometry()?;
+                let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
+                visual.Shapes()?.Append(&shape)?;
+                self.body.Children()?.InsertAtTop(&visual)?;
+                Ok(HighlightVisual {
+                    visual,
+                    geo,
+                    shape,
+                    at: None,
+                    colors: None,
+                })
+            })();
+            match made {
+                Ok(hl) => self.highlight = Some(hl),
+                Err(_) => return,
+            }
+        }
+        let Some(hl) = self.highlight.as_mut() else {
+            return;
+        };
+        let c = &self.gfx.compositor;
+        let color_key = (fill_bgra, stroke_bgra, stroke_px);
+        if hl.colors != Some(color_key) {
+            hl.colors = Some(color_key);
+            if fill_bgra[3] > 0
+                && let Ok(b) = c.CreateColorBrushWithColor(ui_color_bgra(fill_bgra))
+            {
+                let _ = hl.shape.SetFillBrush(&b);
+            } else {
+                let _ = hl.shape.SetFillBrush(None);
+            }
+            if stroke_bgra[3] > 0 && stroke_px > 0.0 {
+                let _ = hl.shape.SetStrokeThickness(stroke_px);
+                if let Ok(b) = c.CreateColorBrushWithColor(ui_color_bgra(stroke_bgra)) {
+                    let _ = hl.shape.SetStrokeBrush(&b);
+                }
+            } else {
+                let _ = hl.shape.SetStrokeThickness(0.0);
+                let _ = hl.shape.SetStrokeBrush(None);
+            }
+        }
+        let target = (x, y, w, h);
+        let was = hl.at.replace(target);
+        if was == Some(target) {
+            return;
+        }
+        let inset = stroke_px * 0.5;
+        let ax = x + inset;
+        let ay = y + inset;
+        let aw = (w - stroke_px).max(1.0);
+        let ah = (h - stroke_px).max(1.0);
+        let r = (radius_px - inset).clamp(0.0, aw.min(ah) * 0.5);
+        let _ = hl.geo.SetCornerRadius(Vector2 { X: r, Y: r });
+        let animate = was.is_some() && system_animations_enabled();
+        if animate {
+            for (prop, val) in [
+                (h!("Offset.X"), ax),
+                (h!("Offset.Y"), ay),
+                (h!("Size.X"), aw),
+                (h!("Size.Y"), ah),
+            ] {
+                let _ = spring_to(&hl.geo, prop, val, HIGHLIGHT_SPRING);
+            }
+        } else {
+            let _ = hl.geo.SetOffset(Vector2 { X: ax, Y: ay });
+            let _ = hl.geo.SetSize(Vector2 { X: aw, Y: ah });
+            for (prop, val) in [
+                (h!("Offset.X"), ax),
+                (h!("Offset.Y"), ay),
+                (h!("Size.X"), aw),
+                (h!("Size.Y"), ah),
+            ] {
+                let _ = put(&hl.geo, prop, val);
+            }
+        }
+        if was.is_none() {
+            let dur = if system_animations_enabled() {
+                Duration::from_millis(110)
+            } else {
+                Duration::ZERO
+            };
+            let _ = fade_from(&hl.visual, None, 1.0, dur);
+        }
+    }
+
+    /// Fires a one-shot GPU radial light bloom expanding from `click_at` inside
+    /// `rect` (Smooth's `play::bloom`). Costs 0% CPU after creation.
+    pub(super) fn bloom(
+        &mut self,
+        rect: (f32, f32, f32, f32),
+        radius_px: f32,
+        click_at: (f32, f32),
+        color_bgra: [u8; 4],
+    ) {
+        if !system_animations_enabled() {
+            return;
+        }
+        let (rx, ry, rw, rh) = rect;
+        if rw <= 1.0 || rh <= 1.0 {
+            return;
+        }
+        if let Some(prev) = self.bloom.take()
+            && let Ok(kids) = self.body.Children()
+        {
+            let _ = kids.Remove(&prev);
+        }
+        let c = &self.gfx.compositor;
+        let made = (|| -> Result<ContainerVisual> {
+            let spot = c.CreateContainerVisual()?;
+            spot.SetOffset(Vector3 {
+                X: rx,
+                Y: ry,
+                Z: 0.0,
+            })?;
+            spot.SetSize(Vector2 { X: rw, Y: rh })?;
+            let geo = c.CreateRoundedRectangleGeometry()?;
+            geo.SetSize(Vector2 { X: rw, Y: rh })?;
+            let q = radius_px.clamp(0.0, rw.min(rh) * 0.5);
+            geo.SetCornerRadius(Vector2 { X: q, Y: q })?;
+            spot.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
+
+            let lx = (click_at.0 - rx).clamp(0.0, rw);
+            let ly = (click_at.1 - ry).clamp(0.0, rh);
+            let reach = lx.max(rw - lx).hypot(ly.max(rh - ly)) * 1.35;
+            let sprite = c.CreateSpriteVisual()?;
+            sprite.SetSize(Vector2 {
+                X: reach * 2.0,
+                Y: reach * 2.0,
+            })?;
+            sprite.SetOffset(Vector3 {
+                X: lx - reach,
+                Y: ly - reach,
+                Z: 0.0,
+            })?;
+            sprite.SetCenterPoint(Vector3 {
+                X: reach,
+                Y: reach,
+                Z: 0.0,
+            })?;
+            let brush = c.CreateRadialGradientBrush()?;
+            let [b, g, r, a] = color_bgra;
+            for (at, k) in [(0.0, 1.0f32), (0.35, 0.62), (0.7, 0.18), (1.0, 0.0)] {
+                let stop_col = [b, g, r, (f32::from(a) * k).round() as u8];
+                brush.ColorStops()?.Append(
+                    &c.CreateColorGradientStopWithOffsetAndColor(at, ui_color_bgra(stop_col))?,
+                )?;
+            }
+            sprite.SetBrush(&brush)?;
+            spot.Children()?.InsertAtTop(&sprite)?;
+            self.body.Children()?.InsertAtTop(&spot)?;
+
+            let dur = Duration::from_millis(320);
+            let zoom_anim = c.CreateScalarKeyFrameAnimation()?;
+            zoom_anim.InsertKeyFrame(0.0, 0.12)?;
+            zoom_anim.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease(c)?)?;
+            zoom_anim.SetDuration(span(dur))?;
+            sprite.StartAnimation(h!("Scale.X"), &zoom_anim)?;
+            sprite.StartAnimation(h!("Scale.Y"), &zoom_anim)?;
+
+            let op_anim = c.CreateScalarKeyFrameAnimation()?;
+            for (t, v) in [(0.0, 0.7f32), (0.15, 1.0), (0.4, 0.75), (1.0, 0.0)] {
+                op_anim.InsertKeyFrame(t, v)?;
+            }
+            op_anim.SetDuration(span(dur))?;
+            sprite.StartAnimation(h!("Opacity"), &op_anim)?;
+            Ok(spot)
+        })();
+        if let Ok(spot) = made {
+            self.bloom = Some(spot);
+        }
+    }
+
+    /// Places or hides a zero-CPU DWM blinking text caret (`parts::Caret`).
+    /// Calling this on each keystroke resets the blink cycle to solid `1.0`.
+    pub(super) fn set_caret(&mut self, rect: Option<(f32, f32, f32, f32)>, color_bgra: [u8; 4]) {
+        let Some((x, y, w, h)) = rect else {
+            if let Some((v, _)) = self.caret.as_ref() {
+                let _ = v.SetIsVisible(false);
+            }
+            return;
+        };
+        if self.caret.is_none() {
+            let c = &self.gfx.compositor;
+            let made = (|| -> Result<(SpriteVisual, [u8; 4])> {
+                let v = c.CreateSpriteVisual()?;
+                v.SetBrush(&c.CreateColorBrushWithColor(ui_color_bgra(color_bgra))?)?;
+                self.body.Children()?.InsertAtTop(&v)?;
+                Ok((v, color_bgra))
+            })();
+            match made {
+                Ok(entry) => self.caret = Some(entry),
+                Err(_) => return,
+            }
+        }
+        let Some((v, col)) = self.caret.as_mut() else {
+            return;
+        };
+        if *col != color_bgra
+            && let Ok(b) = self
+                .gfx
+                .compositor
+                .CreateColorBrushWithColor(ui_color_bgra(color_bgra))
+        {
+            let _ = v.SetBrush(&b);
+            *col = color_bgra;
+        }
+        let _ = v.SetIsVisible(true);
+        let _ = v.SetOffset(Vector3 {
+            X: x.round(),
+            Y: y.round(),
+            Z: 0.0,
+        });
+        let _ = v.SetSize(Vector2 {
+            X: w.max(1.5).round(),
+            Y: h.max(2.0).round(),
+        });
+        if !system_animations_enabled() {
+            let _ = v.SetOpacity(1.0);
+            let _ = put(v, h!("Opacity"), 1.0);
+            return;
+        }
+        let c = &self.gfx.compositor;
+        let _ = (|| -> Result<()> {
+            let anim = c.CreateScalarKeyFrameAnimation()?;
+            let step = c.CreateStepEasingFunctionWithStepCount(1)?;
+            anim.InsertKeyFrame(0.0, 1.0)?;
+            anim.InsertKeyFrameWithEasingFunction(0.5, 0.0, &step)?;
+            anim.InsertKeyFrameWithEasingFunction(1.0, 1.0, &step)?;
+            anim.SetDuration(span(Duration::from_millis(1060)))?;
+            anim.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+            v.StartAnimation(h!("Opacity"), &anim)
+        })();
+    }
+
+    /// Updates the top-lit 1 px gradient glass rim brush when dark/light mode changes.
+    fn sync_rim_brush(&mut self) -> Result<()> {
+        let dark = backdrop::is_dark();
+        if self.rim_dark == Some(dark) {
+            return Ok(());
+        }
+        self.rim_dark = Some(dark);
+        let c = &self.gfx.compositor;
+        let grad = c.CreateLinearGradientBrush()?;
+        grad.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+        grad.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+        let (top, bot) = if dark {
+            ([255, 255, 255, 42], [255, 255, 255, 10])
+        } else {
+            ([255, 255, 255, 160], [0, 0, 0, 26])
+        };
+        grad.ColorStops()?
+            .Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color_bgra(top))?)?;
+        grad.ColorStops()?
+            .Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color_bgra(bot))?)?;
+        self.rim_shape.SetStrokeBrush(&grad)?;
+        Ok(())
+    }
+
+    /// Uploads `frame` into the composition surface, updates rounded clip and
+    /// live host-backdrop brush, and resizes/shows the host HWND when needed.
+    pub(super) fn upload(
+        &mut self,
+        hwnd: HWND,
+        frame: &FrameBuffer,
+        origin: (i32, i32),
+        radius_px: f32,
+        activate_show: bool,
+    ) -> Result<()> {
+        self.upload_with_backdrop(hwnd, frame, origin, radius_px, activate_show, true)
+    }
+
+    /// Variant of [`Self::upload`] that lets multi-card surfaces (such as
+    /// stacked toast notifications) disable the host-backdrop sprite so gaps
+    /// between cards stay fully transparent.
+    pub(super) fn upload_with_backdrop(
+        &mut self,
+        hwnd: HWND,
+        frame: &FrameBuffer,
+        origin: (i32, i32),
+        radius_px: f32,
+        activate_show: bool,
+        allow_live_backdrop: bool,
+    ) -> Result<()> {
+        let w = frame.width as i32;
+        let h = frame.height as i32;
+        if w <= 0 || h <= 0 || frame.pixels_pbgra.len() != (w as usize * h as usize * 4) {
+            return Ok(());
+        }
+        let size = Vector2 {
+            X: w as f32,
+            Y: h as f32,
+        };
+        let r = radius_px.clamp(0.0, (w.min(h) as f32) * 0.5);
+        if self.pill_morph.take().is_some() {
+            let _ = self.clip_geo.StopAnimation(h!("Offset"));
+            let _ = self.clip_geo.StopAnimation(h!("Size"));
+            let _ = self.clip_geo.StopAnimation(h!("CornerRadius"));
+            let _ = self.clip_geo.SetOffset(Vector2::default());
+            let _ = self.rim_geo.StopAnimation(h!("Offset"));
+            let _ = self.rim_geo.StopAnimation(h!("Size"));
+            let _ = self.rim_geo.StopAnimation(h!("CornerRadius"));
+            let _ = self.backdrop.StopAnimation(h!("Offset"));
+            let _ = self.backdrop.StopAnimation(h!("Size"));
+            let _ = self.backdrop.SetOffset(Vector3::default());
+            let _ = self.content.SetOffset(Vector3::default());
+        }
+        self.root.SetSize(size)?;
+        self.body.SetSize(size)?;
+        self.backdrop.SetSize(size)?;
+        self.content.SetSize(size)?;
+        if let Some(hl) = self.highlight.as_ref() {
+            let _ = hl.visual.SetSize(size);
+        }
+        self.clip_geo.SetSize(size)?;
+        self.clip_geo.SetCornerRadius(Vector2 { X: r, Y: r })?;
+        if r > 0.5 {
+            self.sync_rim_brush()?;
+            self.rim.SetSize(size)?;
+            self.rim_geo.SetOffset(Vector2 { X: 0.5, Y: 0.5 })?;
+            self.rim_geo.SetSize(Vector2 {
+                X: (size.X - 1.0).max(0.0),
+                Y: (size.Y - 1.0).max(0.0),
+            })?;
+            let rr = (r - 0.5).max(0.0);
+            self.rim_geo.SetCornerRadius(Vector2 { X: rr, Y: rr })?;
+            self.rim.SetIsVisible(true)?;
+        } else {
+            self.rim.SetIsVisible(false)?;
+        }
+
+        self.sync_backdrop(allow_live_backdrop)?;
+        if let Err(err) = self.draw_pixels(w, h, &frame.pixels_pbgra) {
+            if self.gfx.recover() {
+                self.surface = None;
+                self.surface_size = (0, 0);
+                self.draw_pixels(w, h, &frame.pixels_pbgra)?;
+            } else {
+                return Err(err);
+            }
+        }
+
+        let rect = RECT {
+            left: origin.0,
+            top: origin.1,
+            right: origin.0 + w,
+            bottom: origin.1 + h,
+        };
+        if self.last_window_rect != Some(rect) {
+            let mut flags = SWP_SHOWWINDOW;
+            if !activate_show {
+                flags |= SWP_NOACTIVATE;
+            }
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
+                    origin.0,
+                    origin.1,
+                    w,
+                    h,
+                    flags,
+                );
+            }
+            self.last_window_rect = Some(rect);
+        }
+        self.root.SetIsVisible(true)?;
+        Ok(())
+    }
+
+    fn sync_backdrop(&mut self, allow_live: bool) -> Result<()> {
+        let on = allow_live && backdrop::is_on();
+        let dark = backdrop::is_dark();
+        let fallback = backdrop::solid_fallback_bgra();
+        let key = (on, dark, fallback);
+        if self.backdrop_key == Some(key) {
+            return Ok(());
+        }
+        self.backdrop_key = Some(key);
+        if !on {
+            self.backdrop.SetIsVisible(false)?;
+            return Ok(());
+        }
+        let c = &self.gfx.compositor;
+        let use_live = windows_transparency_enabled();
+        let applied_live = if use_live {
+            (|| -> Result<()> {
+                let behind = c.CreateHostBackdropBrush()?;
+                let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
+                let sat = if dark { 1.55 } else { 1.35 };
+                let fx = SaturationEffect::create(src.cast::<IGraphicsEffectSource>()?, sat);
+                let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
+                brush.SetSourceParameter(h!("behind"), &behind)?;
+                self.backdrop.SetBrush(&brush)?;
+                Ok(())
+            })()
+            .is_ok()
+        } else {
+            false
+        };
+        if !applied_live {
+            let solid = c.CreateColorBrushWithColor(ui_color_bgra(fallback))?;
+            self.backdrop.SetBrush(&solid)?;
+        }
+        self.backdrop.SetIsVisible(true)?;
+        Ok(())
+    }
+
+    fn draw_pixels(&mut self, w: i32, h: i32, pixels: &[u8]) -> Result<()> {
+        if self.surface.is_none() {
+            let s = self.gfx.surfaces.CreateDrawingSurface(
+                Size {
+                    Width: w as f32,
+                    Height: h as f32,
+                },
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                DirectXAlphaMode::Premultiplied,
+            )?;
+            self.brush.SetSurface(&s)?;
+            self.surface = Some(s);
+            self.surface_size = (w, h);
+        }
+        let surface = self.surface.as_ref().unwrap();
+        let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+        if self.surface_size != (w, h) {
+            unsafe {
+                interop.Resize(SIZE { cx: w, cy: h })?;
+            }
+            self.surface_size = (w, h);
+        }
+        let mut at = POINT::default();
+        unsafe {
+            let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut at)?;
+            dc.SetDpi(96.0, 96.0);
+            let bitmap = dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: w as u32,
+                    height: h as u32,
+                },
+                Some(pixels.as_ptr().cast()),
+                (w as u32) * 4,
+                &D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                },
+            );
+            dc.Clear(None);
+            if let Ok(bitmap) = bitmap {
+                let dst = D2D_RECT_F {
+                    left: at.x as f32,
+                    top: at.y as f32,
+                    right: (at.x + w) as f32,
+                    bottom: (at.y + h) as f32,
+                };
+                dc.DrawBitmap(
+                    &bitmap,
+                    Some(&dst),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                    None,
+                );
+            }
+            interop.EndDraw()?;
+        }
+        Ok(())
+    }
+
+    /// Hands off the analytical spring transition to DWM when `anim.generation()`
+    /// changed since the last sync. Unchanged ticks never touch the compositor.
+    pub(super) fn sync_animation(
+        &mut self,
+        anim: &DrawerAnimator,
+        slide_dp: (f32, f32),
+        scale: f32,
+    ) {
+        let generation = anim.generation();
+        if self.synced_gen == generation {
+            return;
+        }
+        self.synced_gen = generation;
+        let now = Instant::now();
+        let state = anim.spring_state_at(now);
+        let c = &self.gfx.compositor;
+
+        let (x0, x1, vx) = slide_endpoints(
+            state.progress,
+            state.target,
+            state.velocity,
+            slide_dp.0,
+            scale,
+        );
+        let (y0, y1, vy) = slide_endpoints(
+            state.progress,
+            state.target,
+            state.velocity,
+            slide_dp.1,
+            scale,
+        );
+        let (s0, s1, sv) = scale_endpoints(state.progress, state.target, state.velocity);
+        let (ax, ay) = self.anchor_override.unwrap_or_else(|| {
+            slide_anchor(
+                slide_dp,
+                (self.surface_size.0 as f32, self.surface_size.1 as f32),
+            )
+        });
+        let _ = self.root.SetCenterPoint(Vector3 {
+            X: ax,
+            Y: ay,
+            Z: 0.0,
+        });
+        let _ = animate_axis(c, &self.root, h!("Offset.X"), x0, x1, vx, state.spring);
+        let _ = animate_axis(c, &self.root, h!("Offset.Y"), y0, y1, vy, state.spring);
+        let _ = animate_axis(c, &self.root, h!("Scale.X"), s0, s1, sv, state.spring);
+        let _ = animate_axis(c, &self.root, h!("Scale.Y"), s0, s1, sv, state.spring);
+
+        let opening = state.target >= 0.5;
+        let fade_dur = if state.spring.is_some() {
+            Duration::from_millis(if opening { FADE_IN_MS } else { FADE_OUT_MS })
+        } else {
+            Duration::ZERO
+        };
+        let target_alpha = if opening { 1.0 } else { 0.0 };
+        let _ = fade_from(&self.root, None, target_alpha, fade_dur);
+
+        if opening {
+            self.close_deadline = None;
+        } else {
+            let wait = state.remaining.max(fade_dur);
+            self.close_deadline = Some(now + wait);
+        }
+    }
+
+    /// Drives Smooth-style expression-linked pill morphing (`w, h, r`) inside
+    /// DWM for a floating island, plus a subtle content crossfade.
+    pub(super) fn upload_morphed_pill(
+        &mut self,
+        hwnd: HWND,
+        frame: &FrameBuffer,
+        top_centre: (i32, i32),
+        radius_px: f32,
+        allow_live_backdrop: bool,
+        animate_from: Option<(f32, f32, f32)>,
+    ) -> Result<()> {
+        let (centre_x, top_y) = top_centre;
+        let target_w = frame.width as f32;
+        let target_h = frame.height as f32;
+        if target_w <= 0.0 || target_h <= 0.0 {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if self.pill_morph.is_none() {
+            let c = &self.gfx.compositor;
+            let props = c.CreatePropertySet()?;
+            props.InsertScalar(h!("canvas_w"), target_w)?;
+            props.InsertScalar(h!("w"), target_w)?;
+            props.InsertScalar(h!("h"), target_h)?;
+            props.InsertScalar(h!("r"), radius_px)?;
+
+            let expr = |src: &HSTRING| -> Result<ExpressionAnimation> {
+                let e = c.CreateExpressionAnimationWithExpression(src)?;
+                e.SetReferenceParameter(h!("g"), &props)?;
+                Ok(e)
+            };
+            self.clip_geo.StartAnimation(
+                h!("Offset"),
+                &expr(h!("Vector2((g.canvas_w - g.w) * 0.5, 0)"))?,
+            )?;
+            self.clip_geo
+                .StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
+            self.clip_geo.StartAnimation(
+                h!("CornerRadius"),
+                &expr(h!("Vector2(Min(g.r, g.h * 0.5), Min(g.r, g.h * 0.5))"))?,
+            )?;
+            self.backdrop.StartAnimation(
+                h!("Offset"),
+                &expr(h!("Vector3((g.canvas_w - g.w) * 0.5, 0, 0)"))?,
+            )?;
+            self.backdrop
+                .StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
+            self.rim_geo.StartAnimation(
+                h!("Offset"),
+                &expr(h!("Vector2((g.canvas_w - g.w) * 0.5 + 0.5, 0.5)"))?,
+            )?;
+            self.rim_geo.StartAnimation(
+                h!("Size"),
+                &expr(h!("Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"))?,
+            )?;
+            self.rim_geo.StartAnimation(
+                h!("CornerRadius"),
+                &expr(h!(
+                    "Vector2(Max(Min(g.r, g.h * 0.5) - 0.5, 0), Max(Min(g.r, g.h * 0.5) - 0.5, 0))"
+                ))?,
+            )?;
+            self.pill_morph = Some(PillMorph {
+                props,
+                w: Animated::new(target_w),
+                h: Animated::new(target_h),
+                r: Animated::new(radius_px),
+                settle_deadline: None,
+            });
+        }
+
+        let (cur_w, cur_h) = match (animate_from, self.pill_morph.as_ref()) {
+            (Some((ow, oh, _)), _) => (ow, oh),
+            (None, Some(m)) => (m.w.at(now).0, m.h.at(now).0),
+            _ => (target_w, target_h),
+        };
+        let animated = animate_from.is_some() && system_animations_enabled();
+        let canvas_w = if animated {
+            cur_w.max(target_w).ceil()
+        } else {
+            target_w
+        };
+        let canvas_h = if animated {
+            cur_h.max(target_h).ceil()
+        } else {
+            target_h
+        };
+        let origin = (centre_x - (canvas_w * 0.5).round() as i32, top_y);
+
+        // Upload content surface at its exact painted size, centred in the canvas.
+        self.sync_backdrop(allow_live_backdrop)?;
+        let fw = frame.width as i32;
+        let fh = frame.height as i32;
+        if let Err(err) = self.draw_pixels(fw, fh, &frame.pixels_pbgra) {
+            if self.gfx.recover() {
+                self.surface = None;
+                self.surface_size = (0, 0);
+                self.draw_pixels(fw, fh, &frame.pixels_pbgra)?;
+            } else {
+                return Err(err);
+            }
+        }
+        let canvas_size = Vector2 {
+            X: canvas_w,
+            Y: canvas_h,
+        };
+        self.root.SetSize(canvas_size)?;
+        self.body.SetSize(canvas_size)?;
+        self.sync_rim_brush()?;
+        self.rim.SetSize(canvas_size)?;
+        self.rim.SetIsVisible(true)?;
+        self.content.SetSize(Vector2 {
+            X: target_w,
+            Y: target_h,
+        })?;
+        self.content.SetOffset(Vector3 {
+            X: (canvas_w - target_w) * 0.5,
+            Y: 0.0,
+            Z: 0.0,
+        })?;
+
+        let rect = RECT {
+            left: origin.0,
+            top: origin.1,
+            right: origin.0 + canvas_w as i32,
+            bottom: origin.1 + canvas_h as i32,
+        };
+        if self.last_window_rect != Some(rect) {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
+                    origin.0,
+                    origin.1,
+                    canvas_w as i32,
+                    canvas_h as i32,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                );
+            }
+            self.last_window_rect = Some(rect);
+        }
+        self.root.SetIsVisible(true)?;
+
+        let c = &self.gfx.compositor;
+        if let Some(m) = self.pill_morph.as_mut() {
+            m.props.InsertScalar(h!("canvas_w"), canvas_w)?;
+            let _ = put(&m.props, h!("canvas_w"), canvas_w);
+            let spring = if animated {
+                let expanding = target_w * target_h >= cur_w * cur_h;
+                Some(if expanding { OPEN_SPRING } else { CLOSE_SPRING })
+            } else {
+                None
+            };
+            if let Some((ow, oh, or)) = animate_from
+                && m.w.settled(now)
+                && m.h.settled(now)
+            {
+                m.w.set(ow);
+                m.h.set(oh);
+                m.r.set(or);
+            }
+            let _ = drive_prop(c, &m.props, h!("w"), &mut m.w, target_w, spring, now);
+            let _ = drive_prop(c, &m.props, h!("h"), &mut m.h, target_h, spring, now);
+            let _ = drive_prop(c, &m.props, h!("r"), &mut m.r, radius_px, spring, now);
+            if animated {
+                let _ = fade_from(&self.content, Some(0.35), 1.0, Duration::from_millis(140));
+            } else {
+                let _ = fade_from(&self.content, None, 1.0, Duration::ZERO);
+            }
+            let shrinking = canvas_w > target_w + 0.5 || canvas_h > target_h + 0.5;
+            if shrinking && spring.is_some() {
+                let rem =
+                    m.w.left(now, 0.5)
+                        .max(m.h.left(now, 0.5))
+                        .max(Duration::from_millis(120));
+                m.settle_deadline = Some(now + rem);
+            } else {
+                m.settle_deadline = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// True while a shrinking floating island needs one settle tick to compact
+    /// its HWND once the DWM spring lands.
+    pub(super) fn needs_morph_settle(&self) -> bool {
+        self.pill_morph
+            .as_ref()
+            .is_some_and(|m| m.settle_deadline.is_some())
+    }
+
+    /// Returns `true` once the shrink spring has landed and the caller should
+    /// re-upload at the compact final size.
+    pub(super) fn check_morph_settled(&mut self) -> bool {
+        let Some(m) = self.pill_morph.as_mut() else {
+            return false;
+        };
+        if m.settle_deadline.is_some_and(|d| Instant::now() >= d) {
+            m.settle_deadline = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Plays a top-center anchored GPU spring morph + content crossfade for a
+    /// frame-attached island (keeping concave top fillets crisp with zero CPU
+    /// morph frames).
+    pub(super) fn morph_attached(&mut self, old_px: (f32, f32), new_px: (f32, f32)) {
+        if !system_animations_enabled() {
+            return;
+        }
+        let expanding = new_px.0 * new_px.1 >= old_px.0 * old_px.1;
+        let spring = if expanding { OPEN_SPRING } else { CLOSE_SPRING };
+        let sx = clamped_morph_scale(old_px.0, new_px.0);
+        let sy = clamped_morph_scale(old_px.1, new_px.1);
+        let _ = self.root.SetCenterPoint(Vector3 {
+            X: new_px.0 * 0.5,
+            Y: 0.0,
+            Z: 0.0,
+        });
+        let c = &self.gfx.compositor;
+        let _ = animate_axis(c, &self.root, h!("Scale.X"), sx, 1.0, 0.0, Some(spring));
+        let _ = animate_axis(c, &self.root, h!("Scale.Y"), sy, 1.0, 0.0, Some(spring));
+        let _ = fade_from(&self.content, Some(0.35), 1.0, Duration::from_millis(140));
+    }
+
+    /// Starts any unsynced close transition and reports `true` once the closing
+    /// animation has finished and the HWND can be hidden.
+    pub(super) fn check_close_done(
+        &mut self,
+        anim: &DrawerAnimator,
+        slide_dp: (f32, f32),
+        scale: f32,
+    ) -> bool {
+        if !anim.is_open_intent() && self.synced_gen != anim.generation() {
+            self.sync_animation(anim, slide_dp, scale);
+        }
+        self.close_deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
+    /// True only while a close animation still needs a completion tick.
+    /// Open and resting states animate purely on DWM with zero timer ticks.
+    pub(super) fn needs_tick(&self, anim: &DrawerAnimator) -> bool {
+        !anim.is_open_intent()
+            && (self.synced_gen != anim.generation() || self.close_deadline.is_some())
+    }
+
+    /// Hides the visual tree, frees the drawing surface, and trims WARP memory.
+    pub(super) fn hide(&mut self, anim: &DrawerAnimator) {
+        self.hide_static();
+        self.synced_gen = anim.generation();
+    }
+
+    /// Hides a composed surface that does not use [`DrawerAnimator`].
+    pub(super) fn hide_static(&mut self) {
+        let _ = self.root.SetIsVisible(false);
+        let _ = self.brush.SetSurface(None);
+        if let Some(hl) = self.highlight.as_mut() {
+            hl.at = None;
+            let _ = hl.visual.SetOpacity(0.0);
+        }
+        if let Some(prev) = self.bloom.take()
+            && let Ok(kids) = self.body.Children()
+        {
+            let _ = kids.Remove(&prev);
+        }
+        if let Some((v, _)) = self.caret.as_ref() {
+            let _ = v.SetIsVisible(false);
+        }
+        if let Some(m) = self.pill_morph.as_mut() {
+            m.settle_deadline = None;
+        }
+        self.surface = None;
+        self.surface_size = (0, 0);
+        self.backdrop_key = None;
+        self.close_deadline = None;
+        self.last_window_rect = None;
+        self.gfx.trim();
+        crate::win_util::trim_process_heap();
+    }
+}
+
+/// Converts normalized spring progress/velocity into physical-pixel axis endpoints.
+fn slide_endpoints(
+    progress: f32,
+    target: f32,
+    velocity: f32,
+    slide_dp: f32,
+    scale: f32,
+) -> (f32, f32, f32) {
+    let slide_px = slide_dp * scale;
+    let start = (1.0 - progress) * slide_px;
+    let end = (1.0 - target) * slide_px;
+    let vel = -velocity * slide_px;
+    (start, end, vel)
+}
+
+/// Maps normalized spring progress/velocity into subtle pop-in/out scale endpoints.
+fn scale_endpoints(progress: f32, target: f32, velocity: f32) -> (f32, f32, f32) {
+    let span = 1.0 - SCALE_CLOSED;
+    (
+        SCALE_CLOSED + span * progress,
+        SCALE_CLOSED + span * target,
+        span * velocity,
+    )
+}
+
+/// Derives the edge anchor point (physical pixels) from `slide_dp` so panels
+/// scale out of the edge they emerge from.
+fn slide_anchor(slide_dp: (f32, f32), size: (f32, f32)) -> (f32, f32) {
+    if slide_dp.0 < 0.0 {
+        (0.0, size.1 * 0.5)
+    } else if slide_dp.0 > 0.0 {
+        (size.0, size.1 * 0.5)
+    } else if slide_dp.1 < 0.0 {
+        (size.0 * 0.5, 0.0)
+    } else if slide_dp.1 > 0.0 {
+        (size.0 * 0.5, size.1)
+    } else {
+        (size.0 * 0.5, size.1 * 0.5)
+    }
+}
+
+/// Bounded scale ratio for attached-island spring morphs so concave top fillets
+/// stay crisp while still giving tactile spring motion.
+fn clamped_morph_scale(old: f32, new: f32) -> f32 {
+    if new <= 0.0 || old <= 0.0 {
+        return 1.0;
+    }
+    (old / new).clamp(0.82, 1.14)
+}
+
+fn drive_prop(
+    c: &Compositor,
+    props: &CompositionPropertySet,
+    name: &HSTRING,
+    anim: &mut Animated,
+    target: f32,
+    spring: Option<Spring>,
+    now: Instant,
+) -> Result<()> {
+    let from = anim.at(now).0;
+    let vel = anim.go(now, target, spring);
+    match spring {
+        Some(s) if !anim.settled(now) => {
+            let a = c.CreateSpringScalarAnimation()?;
+            a.SetDampingRatio(s.zeta)?;
+            a.SetPeriod(span(s.period()))?;
+            a.SetInitialValue(&single(from)?)?;
+            a.SetInitialVelocity(vel)?;
+            a.SetFinalValue(&single(target)?)?;
+            props.StartAnimation(name, &a)
+        }
+        _ => {
+            props.InsertScalar(name, target)?;
+            put(props, name, target)
+        }
+    }
+}
+
+fn spring_to(obj: &impl Interface, prop: &HSTRING, to: f32, s: Spring) -> Result<()> {
+    let obj: windows::UI::Composition::CompositionObject = obj.cast()?;
+    let a = obj.Compositor()?.CreateSpringScalarAnimation()?;
+    a.SetDampingRatio(s.zeta)?;
+    a.SetPeriod(span(s.period()))?;
+    a.SetFinalValue(&single(to)?)?;
+    obj.StartAnimation(prop, &a)
+}
+
+fn animate_axis(
+    c: &Compositor,
+    visual: &ContainerVisual,
+    prop: &HSTRING,
+    from: f32,
+    to: f32,
+    velocity: f32,
+    spring: Option<Spring>,
+) -> Result<()> {
+    match spring {
+        Some(s) if (from - to).abs() > 0.001 || velocity.abs() > 0.05 => {
+            let anim = c.CreateSpringScalarAnimation()?;
+            anim.SetDampingRatio(s.zeta)?;
+            anim.SetPeriod(span(s.period()))?;
+            anim.SetInitialValue(&single(from)?)?;
+            anim.SetInitialVelocity(velocity)?;
+            anim.SetFinalValue(&single(to)?)?;
+            visual.StartAnimation(prop, &anim)
+        }
+        _ => put(visual, prop, to),
+    }
+}
+
+fn fade_from(
+    visual: &impl Interface,
+    from: Option<f32>,
+    to: f32,
+    duration: Duration,
+) -> Result<()> {
+    let visual: Visual = visual.cast()?;
+    if duration.is_zero() {
+        visual.SetOpacity(to)?;
+        return put(&visual, h!("Opacity"), to);
+    }
+    let c = visual.Compositor()?;
+    let anim = c.CreateScalarKeyFrameAnimation()?;
+    if let Some(f) = from {
+        anim.InsertKeyFrame(0.0, f)?;
+    }
+    anim.InsertKeyFrameWithEasingFunction(1.0, to, &ease(&c)?)?;
+    anim.SetDuration(span(duration))?;
+    anim.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
+    visual.StartAnimation(h!("Opacity"), &anim)
+}
+
+/// Sets a property immediately via a 1 ms keyframe animation so an interrupted
+/// compositor animation cannot be silently skipped (technique from Smooth).
+fn put(obj: &impl Interface, name: &HSTRING, value: f32) -> Result<()> {
+    let obj: windows::UI::Composition::CompositionObject = obj.cast()?;
+    let anim = obj.Compositor()?.CreateScalarKeyFrameAnimation()?;
+    anim.InsertKeyFrame(0.0, value)?;
+    anim.InsertKeyFrame(1.0, value)?;
+    anim.SetDuration(span(Duration::from_millis(1)))?;
+    obj.StartAnimation(name, &anim)
+}
+
+fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
+    c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
+}
+
+fn single(v: f32) -> Result<IReference<f32>> {
+    PropertyValue::CreateSingle(v)?.cast()
+}
+
+fn span(d: Duration) -> TimeSpan {
+    TimeSpan {
+        Duration: (d.as_nanos() / 100) as i64,
+    }
+}
+
+fn ui_color_bgra([b, g, r, a]: [u8; 4]) -> UiColor {
+    UiColor {
+        A: a,
+        R: r,
+        G: g,
+        B: b,
+    }
+}
+
+fn windows_transparency_enabled() -> bool {
+    let mut val = 1u32;
+    let mut bytes = size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut val).cast()),
+            Some(&mut bytes),
+        )
+    }
+    .is_ok();
+    !ok || val != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn span_converts_duration_to_100ns_ticks() {
+        assert_eq!(span(Duration::from_millis(1)).Duration, 10_000);
+        assert_eq!(span(Duration::from_millis(140)).Duration, 1_400_000);
+        assert_eq!(span(Duration::from_secs(1)).Duration, 10_000_000);
+    }
+
+    #[test]
+    fn ui_color_converts_bgra_order() {
+        let c = ui_color_bgra([10, 20, 30, 255]);
+        assert_eq!((c.R, c.G, c.B, c.A), (30, 20, 10, 255));
+    }
+
+    #[test]
+    fn slide_endpoints_maps_progress_and_velocity_to_pixels() {
+        // Opening from closed (progress=0, target=1, slide=20dp, scale=1.5 -> 30px to 0px).
+        let (x0, x1, vx) = slide_endpoints(0.0, 1.0, 0.0, 20.0, 1.5);
+        assert_eq!((x0, x1, vx), (30.0, 0.0, 0.0));
+
+        // Closing mid-flight with positive open velocity negates velocity in offset space.
+        let (y0, y1, vy) = slide_endpoints(0.5, 0.0, 4.0, -20.0, 2.0);
+        assert_eq!(y0, -20.0);
+        assert_eq!(y1, -40.0);
+        assert_eq!(vy, 160.0);
+    }
+
+    #[test]
+    fn scale_and_anchor_endpoints_match_slide_direction() {
+        let (s0, s1, sv) = scale_endpoints(0.0, 1.0, 0.0);
+        assert!((s0 - SCALE_CLOSED).abs() < 1e-6);
+        assert!((s1 - 1.0).abs() < 1e-6);
+        assert_eq!(sv, 0.0);
+
+        assert_eq!(slide_anchor((-12.0, 0.0), (240.0, 180.0)), (0.0, 90.0));
+        assert_eq!(slide_anchor((20.0, 0.0), (240.0, 180.0)), (240.0, 90.0));
+        assert_eq!(slide_anchor((0.0, -20.0), (240.0, 180.0)), (120.0, 0.0));
+        assert_eq!(slide_anchor((0.0, 20.0), (240.0, 180.0)), (120.0, 180.0));
+
+        assert!((clamped_morph_scale(100.0, 400.0) - 0.82).abs() < 1e-6);
+        assert!((clamped_morph_scale(400.0, 100.0) - 1.14).abs() < 1e-6);
+        assert!((clamped_morph_scale(200.0, 200.0) - 1.0).abs() < 1e-6);
+    }
+}

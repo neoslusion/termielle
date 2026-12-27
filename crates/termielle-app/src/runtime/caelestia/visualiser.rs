@@ -216,6 +216,7 @@ impl Window {
             )
         }
         .ok()?;
+        crate::win_util::mark_shell_overlay(hwnd);
         Some(Self(hwnd))
     }
 

@@ -32,6 +32,49 @@ pub(crate) fn encode_wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Marks a shell overlay window so Windows neither treats it as a fullscreen
+/// app (suppressing Do Not Disturb) nor includes it in Alt+Tab / Win+Tab Peek.
+pub(crate) fn mark_shell_overlay(hwnd: HWND) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Graphics::Dwm::{DWMWA_EXCLUDED_FROM_PEEK, DwmSetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::SetPropW;
+    use windows::core::{BOOL, w};
+    unsafe {
+        let _ = SetPropW(
+            hwnd,
+            w!("NonRudeHWND"),
+            Some(HANDLE(std::ptr::dangling_mut())),
+        );
+        let on = BOOL(1);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_EXCLUDED_FROM_PEEK,
+            (&raw const on).cast(),
+            size_of::<BOOL>() as u32,
+        );
+    }
+}
+
+/// Releases freed heap pages retained by the CRT/OS allocator back to Windows.
+pub(crate) fn trim_process_heap() {
+    use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+    use windows::Win32::System::SystemServices::{
+        HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+    };
+    let info = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+        Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+        Flags: 0,
+    };
+    unsafe {
+        let _ = HeapSetInformation(
+            None,
+            HeapOptimizeResources,
+            Some((&raw const info).cast()),
+            size_of_val(&info),
+        );
+    }
+}
+
 /// Puts the thread in per-monitor DPI mode until dropped, so window and
 /// monitor rectangles are physical pixels on every monitor.
 pub(crate) struct PhysicalDpi(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);

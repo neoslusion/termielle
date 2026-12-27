@@ -20,7 +20,6 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
 };
 use windows::core::{PCWSTR, w};
-use windows_future::AsyncStatus;
 
 const REFRESH: Duration = Duration::from_secs(60 * 60);
 /// After a failure, wait this long before trying again.
@@ -254,26 +253,14 @@ fn windows_location() -> Result<(f64, f64), String> {
     let _com =
         crate::apartment::Apartment::new(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED).ok();
     let err = |e: windows::core::Error| format!("Windows location unavailable: {}", e.message());
-    let op = Geolocator::new()
+    let pos = Geolocator::new()
         .and_then(|g| g.GetGeopositionAsync())
+        .and_then(|op| op.join())
+        .and_then(|r| r.Coordinate())
+        .and_then(|c| c.Point())
+        .and_then(|p| p.Position())
         .map_err(err)?;
-    // There is no blocking get(); poll for up to 15 s on this worker thread.
-    for _ in 0..150 {
-        match op.Status().map_err(err)? {
-            AsyncStatus::Completed => {
-                let p = op
-                    .GetResults()
-                    .and_then(|r| r.Coordinate())
-                    .and_then(|c| c.Point())
-                    .and_then(|p| p.Position())
-                    .map_err(err)?;
-                return Ok((p.Latitude, p.Longitude));
-            }
-            AsyncStatus::Started => std::thread::sleep(Duration::from_millis(100)),
-            _ => return Err("Windows location is off or refused".to_owned()),
-        }
-    }
-    Err("Windows location timed out".to_owned())
+    Ok((pos.Latitude, pos.Longitude))
 }
 
 /// A WinHTTP handle, closed on drop.

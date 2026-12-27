@@ -1,17 +1,26 @@
-//! The layered window every slide-in panel is drawn on: its image, its place
-//! on screen and its open/close glide.
+//! The window every slide-in panel is drawn on: its image, its place on
+//! screen, and its open/close spring glide.
+//!
+//! When `Windows.UI.Composition` is available on the shell thread, panels use
+//! `WS_EX_NOREDIRECTIONBITMAP` with live GPU `HostBackdropBrush` blur and
+//! DWM-driven native-Hz spring animations. Otherwise (for example, in unit-test
+//! threads like `previews.rs`), they fall back to `WS_EX_LAYERED`.
 
 use windows::Win32::Foundation::{HINSTANCE, HWND};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_TOPMOST, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WNDCLASSW, WNDPROC,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use super::anim::{DrawerAnimator, slide_offset_px};
+#[cfg(test)]
 use super::backdrop::PanelBackdrop;
+use super::compose::{self, ComposedPanel};
+use super::ui;
 use crate::animation::FrameBuffer;
 use crate::runtime::layered::present_layered;
 
@@ -19,6 +28,8 @@ pub(super) struct Drawer {
     pub(super) hwnd: HWND,
     pub(super) anim: DrawerAnimator,
     pub(super) frame: FrameBuffer,
+    composed: Option<ComposedPanel>,
+    #[cfg(test)]
     pub(super) backdrop: PanelBackdrop,
     /// Top-left corner at rest, in device pixels.
     pub(super) origin: (i32, i32),
@@ -40,9 +51,11 @@ impl Drawer {
             lpszClassName: class,
             ..Default::default()
         };
-        let ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let hwnd = unsafe {
+        unsafe {
             let _ = RegisterClassW(&wc);
+        }
+        let base_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let create = |ex_style| unsafe {
             CreateWindowExW(
                 ex_style,
                 class,
@@ -56,17 +69,66 @@ impl Drawer {
                 None,
                 Some(instance),
                 None,
-            )?
+            )
+        };
+        let (hwnd, composed) = if compose::is_available() {
+            let h = create(base_style | WS_EX_NOREDIRECTIONBITMAP)?;
+            compose::configure_composed_window(h);
+            match ComposedPanel::new(h) {
+                Ok(panel) => (h, Some(panel)),
+                Err(_) => {
+                    let _ = unsafe { DestroyWindow(h) };
+                    (create(base_style | WS_EX_LAYERED)?, None)
+                }
+            }
+        } else {
+            (create(base_style | WS_EX_LAYERED)?, None)
         };
         Ok(Self {
             hwnd,
             anim: DrawerAnimator::default(),
             frame: FrameBuffer::default(),
+            composed,
+            #[cfg(test)]
             backdrop: PanelBackdrop::default(),
             origin: (0, 0),
             scale: 1.0,
             slide,
         })
+    }
+
+    pub(super) fn is_animating(&self) -> bool {
+        match self.composed.as_ref() {
+            Some(panel) => panel.needs_tick(&self.anim),
+            None => self.anim.is_animating(),
+        }
+    }
+
+    /// Sets an explicit physical-pixel pop-in/pop-out anchor for the panel.
+    pub(super) fn set_anchor(&mut self, anchor: Option<(f32, f32)>) {
+        if let Some(panel) = self.composed.as_mut() {
+            panel.set_anchor(anchor);
+        }
+    }
+
+    /// Triggers a subtle pop-in pulse when switching content inside an open panel.
+    pub(super) fn pop_pulse(&self, anchor: Option<(f32, f32)>) {
+        if let Some(panel) = self.composed.as_ref() {
+            panel.pop_pulse(anchor);
+        }
+    }
+
+    /// Fires a one-shot GPU radial light bloom inside `rect` (physical pixels).
+    pub(super) fn bloom(
+        &mut self,
+        rect: (f32, f32, f32, f32),
+        radius_px: f32,
+        click_at: (f32, f32),
+        color_bgra: [u8; 4],
+    ) {
+        if let Some(panel) = self.composed.as_mut() {
+            panel.bloom(rect, radius_px, click_at, color_bgra);
+        }
     }
 
     /// Clears the image to `w` x `h` dp for a redraw.
@@ -79,6 +141,17 @@ impl Drawer {
     /// Shows the redrawn image at `origin`, slid by the current glide.
     pub(super) fn present(&mut self, origin: (i32, i32)) -> bool {
         self.origin = origin;
+        if let Some(panel) = self.composed.as_mut() {
+            if !self.anim.is_active() {
+                self.hide();
+                return false;
+            }
+            let radius_px = ui::PANEL_RADIUS as f32 * self.scale;
+            let _ = panel.upload(self.hwnd, &self.frame, origin, radius_px, false);
+            panel.sync_animation(&self.anim, self.slide, self.scale);
+            return panel.needs_tick(&self.anim);
+        }
+        #[cfg(test)]
         if self.anim.is_active() {
             self.backdrop.put_under(&mut self.frame, origin);
         }
@@ -92,6 +165,13 @@ impl Drawer {
 
     /// One animation frame; returns whether more are needed.
     pub(super) fn step(&mut self) -> bool {
+        if let Some(panel) = self.composed.as_mut() {
+            if panel.check_close_done(&self.anim, self.slide, self.scale) {
+                self.hide();
+                return false;
+            }
+            return panel.needs_tick(&self.anim);
+        }
         self.anim.is_active() && !self.frame.pixels_pbgra.is_empty() && self.glide()
     }
 
@@ -112,7 +192,9 @@ impl Drawer {
     pub(super) fn hide(&mut self) {
         self.anim.snap_closed();
         self.frame = FrameBuffer::default();
-        self.backdrop.clear();
+        if let Some(panel) = self.composed.as_mut() {
+            panel.hide(&self.anim);
+        }
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
     }
 }

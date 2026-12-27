@@ -282,7 +282,7 @@ impl DashboardDrawer {
     }
 
     pub(crate) fn is_animating(&self) -> bool {
-        self.win.anim.is_animating()
+        self.win.is_animating()
     }
 
     pub(crate) fn toggle(&mut self) -> bool {

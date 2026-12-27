@@ -14,14 +14,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use termielle_wm::dotfiles::Transparency;
-use windows::Win32::Foundation::{POINT, RECT};
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, HALFTONE, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject, SetStretchBltMode, StretchBlt,
-};
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
-use windows::core::w;
+use windows::Win32::Foundation::RECT;
 
 use crate::animation::FrameBuffer;
 use crate::theme::wallpaper::{self, CaelestiaScheme};
@@ -41,6 +34,10 @@ thread_local! {
     static LOOK: Cell<Option<Transparency>> = const { Cell::new(None) };
     /// Opacity of panel backgrounds, as last given by [`styled`].
     static BASE: Cell<u8> = const { Cell::new(255) };
+    /// Whether the active scheme is dark, as last given by [`styled`].
+    static DARK: Cell<bool> = const { Cell::new(true) };
+    /// Solid opaque fallback panel background (BGRA), as last given by [`styled`].
+    static FALLBACK_BGRA: Cell<[u8; 4]> = const { Cell::new([30, 30, 36, 255]) };
     /// The wallpaper as blurred for each monitor drawn so far.
     static WALLPAPERS: RefCell<Vec<(RECT, Option<Rc<Backdrop>>)>> = const { RefCell::new(Vec::new()) };
     static WALLPAPER: RefCell<Option<Stamp>> = const { RefCell::new(None) };
@@ -65,10 +62,25 @@ pub(super) fn is_on() -> bool {
     LOOK.get().is_some()
 }
 
+pub(super) fn is_dark() -> bool {
+    DARK.get()
+}
+
+pub(super) fn solid_fallback_bgra() -> [u8; 4] {
+    FALLBACK_BGRA.get()
+}
+
 /// `scheme` with the see-through surfaces the look asks for.
 pub(super) fn styled(mut scheme: CaelestiaScheme) -> CaelestiaScheme {
+    let light = scheme.bar_tint[1] > 128;
+    DARK.set(!light);
+    FALLBACK_BGRA.set([
+        scheme.bar_tint[0],
+        scheme.bar_tint[1],
+        scheme.bar_tint[2],
+        255,
+    ]);
     if let Some(look) = LOOK.get() {
-        let light = scheme.bar_tint[1] > 128;
         let alpha = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         scheme.bar_tint[3] = alpha(look.base - if light { 0.1 } else { 0.0 });
         BASE.set(scheme.bar_tint[3]);
@@ -166,36 +178,23 @@ pub(super) fn under_island(frame: &mut FrameBuffer, origin: (i32, i32), monitor:
     }
 }
 
-/// What was on screen behind a slide-in panel when it opened.
+/// Test fixture holding synthetic blurred stripes behind a panel for previews.
+#[cfg(test)]
 #[derive(Default)]
 pub(super) struct PanelBackdrop(Option<Backdrop>);
 
+#[cfg(test)]
 impl PanelBackdrop {
-    /// Puts the blurred screen under `frame`. The first call after
-    /// [`clear`](Self::clear) copies the screen, so it must come before the
-    /// panel is shown.
     pub(super) fn put_under(&mut self, frame: &mut FrameBuffer, origin: (i32, i32)) {
         if !is_on() {
             return;
-        }
-        if self.0.is_none() {
-            let centre = POINT {
-                x: origin.0 + frame.width as i32 / 2,
-                y: origin.1 + frame.height as i32 / 2,
-            };
-            self.0 = Backdrop::from_screen(centre);
         }
         if let Some(backdrop) = &self.0 {
             backdrop.put_under(frame, origin, BASE.get());
         }
     }
 
-    pub(super) fn clear(&mut self) {
-        self.0 = None;
-    }
-
     /// Bright stripes instead of the screen, for the design previews.
-    #[cfg(test)]
     pub(super) fn sample(area: RECT) -> Self {
         let (w, h) = Backdrop::small_size(area);
         let pixels = (0..w * h)
@@ -238,64 +237,6 @@ impl Backdrop {
             ((area.right - area.left) / SHRINK).max(1),
             ((area.bottom - area.top) / SHRINK).max(1),
         )
-    }
-
-    /// The monitor at `point` as it looks now.
-    fn from_screen(point: POINT) -> Option<Self> {
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
-        unsafe { GetMonitorInfoW(monitor, &mut info) }.ok().ok()?;
-        let area = info.rcMonitor;
-        let (w, h) = Self::small_size(area);
-        let header = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        unsafe {
-            let screen = GetDC(None);
-            let dc = CreateCompatibleDC(Some(screen));
-            let mut bits = std::ptr::null_mut();
-            let bitmap =
-                CreateDIBSection(Some(dc), &header, DIB_RGB_COLORS, &mut bits, None, 0).ok();
-            let mut pixels = None;
-            if let Some(bitmap) = bitmap {
-                let previous = SelectObject(dc, bitmap.into());
-                SetStretchBltMode(dc, HALFTONE);
-                let copied = StretchBlt(
-                    dc,
-                    0,
-                    0,
-                    w,
-                    h,
-                    Some(screen),
-                    area.left,
-                    area.top,
-                    area.right - area.left,
-                    area.bottom - area.top,
-                    SRCCOPY,
-                );
-                if copied.as_bool() && !bits.is_null() {
-                    let len = (w * h * 4) as usize;
-                    pixels = Some(std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec());
-                }
-                SelectObject(dc, previous);
-                let _ = DeleteObject(bitmap.into());
-            }
-            let _ = DeleteDC(dc);
-            ReleaseDC(None, screen);
-            Some(Self::new(area, w as usize, h as usize, pixels?))
-        }
     }
 
     /// The wallpaper as Windows' "Fill" puts it on `area`. Other fits give
@@ -392,20 +333,7 @@ impl Backdrop {
 
 /// Whether Windows shows the wallpaper with its "Fill" fit.
 fn wallpaper_fills() -> bool {
-    let mut value = [0u16; 8];
-    let mut bytes = size_of_val(&value) as u32;
-    let read = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!(r"Control Panel\Desktop"),
-            w!("WallpaperStyle"),
-            RRF_RT_REG_SZ,
-            None,
-            Some(value.as_mut_ptr().cast()),
-            Some(&mut bytes),
-        )
-    };
-    read.is_ok() && String::from_utf16_lossy(&value).trim_end_matches('\0') == "10"
+    wallpaper::wallpaper_is_fill()
 }
 
 /// Box-blurs the rows of the `width` x `height` BGRA picture `src` into `dst`,

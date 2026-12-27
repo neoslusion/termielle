@@ -9,17 +9,19 @@ use crate::animation::notch::draw_rounded_rect;
 use crate::bar::volume::VolumeSnapshot;
 use crate::runtime::layered::present_layered;
 use crate::theme::wallpaper::CaelestiaScheme;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE,
-    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA,
+    MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
+    WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use super::anim::{DrawerAnimator, slide_offset_px};
+use super::compose::{self, ComposedPanel};
 use super::ui::{self, icon};
 
 const OSD_CLASS: PCWSTR = w!("TermielleCaelestiaOsd");
@@ -56,6 +58,7 @@ pub(crate) struct VolumeOsd {
     target_origin: (i32, i32),
     last_scale: f32,
     frame: FrameBuffer,
+    composed: Option<ComposedPanel>,
 }
 
 impl VolumeOsd {
@@ -70,9 +73,9 @@ impl VolumeOsd {
         unsafe {
             let _ = RegisterClassW(&wc);
         }
-        let ex_style =
+        let layered_style =
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let hwnd = unsafe {
+        let create = |ex_style| unsafe {
             CreateWindowExW(
                 ex_style,
                 OSD_CLASS,
@@ -86,7 +89,25 @@ impl VolumeOsd {
                 None,
                 Some(instance),
                 None,
-            )?
+            )
+        };
+        let (hwnd, composed) = if compose::is_available() {
+            let h = create(layered_style | WS_EX_NOREDIRECTIONBITMAP)?;
+            let _ = unsafe { SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA) };
+            compose::configure_composed_window(h);
+            match ComposedPanel::new(h) {
+                Ok(panel) => (h, Some(panel)),
+                Err(_) => {
+                    let _ = unsafe { DestroyWindow(h) };
+                    let fallback = create(layered_style)?;
+                    crate::win_util::mark_shell_overlay(fallback);
+                    (fallback, None)
+                }
+            }
+        } else {
+            let fallback = create(layered_style)?;
+            crate::win_util::mark_shell_overlay(fallback);
+            (fallback, None)
         };
         Ok(Self {
             hwnd,
@@ -95,12 +116,16 @@ impl VolumeOsd {
             target_origin: (0, 0),
             last_scale: 1.0,
             frame: FrameBuffer::default(),
+            composed,
         })
     }
 
     pub(crate) fn hide(&mut self) {
         self.anim.snap_closed();
         self.frame = FrameBuffer::default();
+        if let Some(panel) = self.composed.as_mut() {
+            panel.hide(&self.anim);
+        }
         if self.visible {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -110,7 +135,10 @@ impl VolumeOsd {
     }
 
     pub(crate) fn is_animating(&self) -> bool {
-        self.anim.is_animating()
+        match self.composed.as_ref() {
+            Some(panel) => panel.needs_tick(&self.anim),
+            None => self.anim.is_animating(),
+        }
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -118,6 +146,13 @@ impl VolumeOsd {
     }
 
     pub(crate) fn step_anim(&mut self) -> bool {
+        if let Some(panel) = self.composed.as_mut() {
+            if panel.check_close_done(&self.anim, (OSD_SLIDE_DP, 0.0), self.last_scale) {
+                self.hide();
+                return false;
+            }
+            return panel.needs_tick(&self.anim);
+        }
         if !self.anim.is_active() || self.frame.pixels_pbgra.is_empty() {
             return false;
         }
@@ -195,12 +230,11 @@ impl VolumeOsd {
         self.frame.pixels_pbgra.resize(total, 0);
         self.frame.pixels_pbgra.fill(0);
 
-        let [b, g, r, _] = scheme.bar_tint;
         ui::fill(
             &mut self.frame,
             (0, 0, w_dp, OSD_H_DP),
             OSD_W_DP / 2,
-            [b, g, r, 250],
+            ui::tint(scheme, 250),
         );
 
         let muted = vol.muted || vol.level == 0;
@@ -225,6 +259,20 @@ impl VolumeOsd {
             monitor.right - w_px as i32 - (right_offset_dp as f32 * scale).round() as i32 - 10;
         let origin_y = vertical_span(monitor, scale).0;
         self.target_origin = (origin_x, origin_y);
+        if let Some(panel) = self.composed.as_mut() {
+            let radius_px = (OSD_W_DP / 2) as f32 * scale;
+            let _ = panel.upload_with_backdrop(
+                self.hwnd,
+                &self.frame,
+                (origin_x, origin_y),
+                radius_px,
+                false,
+                true,
+            );
+            panel.sync_animation(&self.anim, (OSD_SLIDE_DP, 0.0), scale);
+            self.visible = true;
+            return;
+        }
         let s = self.anim.sample();
         let dx = slide_offset_px(s.progress, OSD_SLIDE_DP, scale);
         let _ = present_layered(self.hwnd, &self.frame, (origin_x + dx, origin_y), s.alpha);

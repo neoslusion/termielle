@@ -11,12 +11,16 @@ use windows::Win32::Graphics::Imaging::{
     WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+use windows::Win32::UI::Shell::{DWPOS_FILL, DesktopWallpaper, IDesktopWallpaper};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
-use windows::core::PCWSTR;
+use windows::core::{HSTRING, PCWSTR, w};
 
 /// Full Material You / Caelestia tonal scheme (BGRA `[b, g, r, a]`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -173,7 +177,43 @@ pub fn invalidate_cache() {
     }
 }
 
+struct ComInitGuard(bool);
+
+impl ComInitGuard {
+    fn enter() -> Self {
+        let ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        Self(ok)
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn desktop_wallpaper() -> Option<(ComInitGuard, IDesktopWallpaper)> {
+    let guard = ComInitGuard::enter();
+    let wall: IDesktopWallpaper =
+        unsafe { CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL) }.ok()?;
+    Some((guard, wall))
+}
+
 pub(crate) fn current_wallpaper_path() -> Option<PathBuf> {
+    if let Some((_guard, wall)) = desktop_wallpaper() {
+        if let Ok(raw) = unsafe { wall.GetWallpaper(PCWSTR::null()) } {
+            let text = unsafe { raw.to_string() }.unwrap_or_default();
+            unsafe { CoTaskMemFree(Some(raw.0.cast())) };
+            if !text.is_empty() {
+                let path = PathBuf::from(text);
+                if path.exists() {
+                    return Some(path);
+                }
+            }
+        }
+    }
     let mut buf = [0u16; 1024];
     let ok = unsafe {
         SystemParametersInfoW(
@@ -193,6 +233,51 @@ pub(crate) fn current_wallpaper_path() -> Option<PathBuf> {
     }
     let path = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
     path.exists().then_some(path)
+}
+
+/// Whether Windows shows the desktop wallpaper with its "Fill" fit, queried
+/// via `IDesktopWallpaper::GetPosition` with a registry fallback.
+pub(crate) fn wallpaper_is_fill() -> bool {
+    if let Some((_guard, wall)) = desktop_wallpaper() {
+        if let Ok(pos) = unsafe { wall.GetPosition() } {
+            return pos == DWPOS_FILL;
+        }
+    }
+    let mut value = [0u16; 8];
+    let mut bytes = size_of_val(&value) as u32;
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Control Panel\Desktop"),
+            w!("WallpaperStyle"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(value.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    read.is_ok() && String::from_utf16_lossy(&value).trim_end_matches('\0') == "10"
+}
+
+/// Sets the desktop wallpaper via `IDesktopWallpaper::SetWallpaper`, falling
+/// back to `SystemParametersInfoW(SPI_SETDESKWALLPAPER)` if COM is unavailable.
+pub(crate) fn set_desktop_wallpaper(image: &std::path::Path) -> windows::core::Result<()> {
+    if let Some((_guard, wall)) = desktop_wallpaper() {
+        let wide = HSTRING::from(image.as_os_str());
+        if unsafe { wall.SetWallpaper(PCWSTR::null(), &wide) }.is_ok() {
+            return Ok(());
+        }
+    }
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = image.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            Some(wide.as_mut_ptr().cast()),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+    }
 }
 
 /// Uses Windows Imaging Component (WIC) to decode any wallpaper format (JPEG/PNG/BMP/WebP)

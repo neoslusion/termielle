@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use super::backdrop;
 use super::character::Character;
+use super::compose::{self, ComposedPanel};
 use super::frame::{Corner, paint_concave_corner};
 use super::input::InputQueue;
 use super::ui::{self, icon};
@@ -32,7 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassW,
     SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -242,6 +244,10 @@ pub(crate) struct Island {
     scheme: CaelestiaScheme,
     frame: FrameBuffer,
     hits: Vec<(Hit, RECT)>,
+    composed: Option<ComposedPanel>,
+    /// Previous logical `(w, h, r)` saved when a composed view changes size,
+    /// consumed once by `show_frame` to kick off a GPU spring morph.
+    pending_morph: Option<(u32, u32, u32)>,
 }
 
 impl Island {
@@ -256,8 +262,8 @@ impl Island {
         unsafe {
             let _ = RegisterClassW(&wc);
         }
-        let ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let hwnd = unsafe {
+        let base_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let create = |ex_style| unsafe {
             CreateWindowExW(
                 ex_style,
                 ISLAND_CLASS,
@@ -271,7 +277,24 @@ impl Island {
                 None,
                 Some(instance),
                 None,
-            )?
+            )
+        };
+        let (hwnd, composed) = if compose::is_available() {
+            let h = create(base_style | WS_EX_NOREDIRECTIONBITMAP)?;
+            compose::configure_composed_window(h);
+            match ComposedPanel::new(h) {
+                Ok(panel) => (h, Some(panel)),
+                Err(_) => {
+                    let _ = unsafe { DestroyWindow(h) };
+                    let fallback = create(base_style | WS_EX_LAYERED)?;
+                    crate::win_util::mark_shell_overlay(fallback);
+                    (fallback, None)
+                }
+            }
+        } else {
+            let fallback = create(base_style | WS_EX_LAYERED)?;
+            crate::win_util::mark_shell_overlay(fallback);
+            (fallback, None)
         };
         let view = View::Clock(String::new());
         Ok(Self {
@@ -295,6 +318,8 @@ impl Island {
             scheme: CaelestiaScheme::default(),
             frame: FrameBuffer::default(),
             hits: Vec::new(),
+            composed,
+            pending_morph: None,
         })
     }
 
@@ -365,23 +390,29 @@ impl Island {
         }
         let target = view.size(with_character);
         if target != self.view.size(self.with_character) {
-            let expanding = target.0 * target.1 > self.size.0 * self.size.1;
-            let params = if expanding {
-                termielle_core::spring_params(350, 0.18)
+            if self.composed.is_some() {
+                self.pending_morph = self.shown.then_some(self.size);
+                self.size = target;
+                self.spring = None;
             } else {
-                termielle_core::spring_params(300, 0.0)
-            };
-            let (w, h, r) = self.size;
-            self.spring = Some(Spring2D::new(
-                w,
-                h,
-                r as f32,
-                target.0,
-                target.1,
-                target.2 as f32,
-                params,
-            ));
-            self.last_step = Instant::now();
+                let expanding = target.0 * target.1 > self.size.0 * self.size.1;
+                let params = if expanding {
+                    termielle_core::spring_params(350, 0.18)
+                } else {
+                    termielle_core::spring_params(300, 0.0)
+                };
+                let (w, h, r) = self.size;
+                self.spring = Some(Spring2D::new(
+                    w,
+                    h,
+                    r as f32,
+                    target.0,
+                    target.1,
+                    target.2 as f32,
+                    params,
+                ));
+                self.last_step = Instant::now();
+            }
         }
         if !self.shown && self.spring.is_none() {
             // Nothing to grow from: appear at the right size.
@@ -415,11 +446,25 @@ impl Island {
     }
 
     pub(crate) fn is_animating(&self) -> bool {
-        self.shown && self.spring.is_some()
+        self.shown
+            && (self.spring.is_some()
+                || self
+                    .composed
+                    .as_ref()
+                    .is_some_and(ComposedPanel::needs_morph_settle))
     }
 
     /// One animation frame. Returns whether it keeps animating.
     pub(crate) fn step_anim(&mut self) -> bool {
+        if self.spring.is_none()
+            && let Some(panel) = self.composed.as_mut()
+        {
+            if panel.check_morph_settled() {
+                self.show_frame();
+                return false;
+            }
+            return panel.needs_morph_settle();
+        }
         let Some(spring) = self.spring.as_mut() else {
             return false;
         };
@@ -439,10 +484,14 @@ impl Island {
 
     fn hide(&mut self) {
         self.spring = None;
+        self.pending_morph = None;
         self.size = self.view.size(self.with_character);
         self.frame = FrameBuffer::default();
         self.base = FrameBuffer::default();
         self.hits.clear();
+        if let Some(panel) = self.composed.as_mut() {
+            panel.hide_static();
+        }
         if self.shown {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -581,7 +630,9 @@ impl Island {
         }
 
         let origin = self.origin(placement);
-        backdrop::under_island(&mut self.frame, origin, placement.monitor);
+        if self.composed.is_none() || attached {
+            backdrop::under_island(&mut self.frame, origin, placement.monitor);
+        }
         if self.spring.is_none() && room > 0 {
             self.base.clone_from(&self.frame);
         }
@@ -620,7 +671,44 @@ impl Island {
                 );
             }
         }
-        let _ = present_layered(self.hwnd, &self.frame, self.origin(placement), 255);
+        let origin = self.origin(placement);
+        if let Some(panel) = self.composed.as_mut() {
+            let attached = placement.frame_dp.is_some();
+            let morph_from = self.pending_morph.take();
+            if attached {
+                let _ =
+                    panel.upload_with_backdrop(self.hwnd, &self.frame, origin, 0.0, false, false);
+                if let Some((ow, oh, _)) = morph_from {
+                    let old_px = (
+                        (ow + 2 * FILLET_DP) as f32 * placement.scale,
+                        oh as f32 * placement.scale,
+                    );
+                    let new_px = (self.frame.width as f32, self.frame.height as f32);
+                    panel.morph_attached(old_px, new_px);
+                }
+            } else {
+                let (_, h, r) = self.size;
+                let radius_px = (r.min(h / 2) as f32) * placement.scale;
+                let animate_from = morph_from.map(|(ow, oh, or)| {
+                    (
+                        ow as f32 * placement.scale,
+                        oh as f32 * placement.scale,
+                        or.min(oh / 2) as f32 * placement.scale,
+                    )
+                });
+                let _ = panel.upload_morphed_pill(
+                    self.hwnd,
+                    &self.frame,
+                    (placement.centre_x(), placement.top_y()),
+                    radius_px,
+                    true,
+                    animate_from,
+                );
+            }
+            self.shown = true;
+            return;
+        }
+        let _ = present_layered(self.hwnd, &self.frame, origin, 255);
         if !self.shown {
             unsafe {
                 let _ = SetWindowPos(
@@ -942,6 +1030,8 @@ mod tests {
             scheme: CaelestiaScheme::default(),
             frame: FrameBuffer::default(),
             hits: Vec::new(),
+            composed: None,
+            pending_morph: None,
         }
     }
 

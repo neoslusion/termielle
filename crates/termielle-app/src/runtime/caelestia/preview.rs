@@ -87,6 +87,7 @@ impl LivePreview {
                 None,
             )?
         };
+        crate::win_util::mark_shell_overlay(hwnd);
         let round = DWMWCP_ROUND;
         unsafe {
             let _ = DwmSetWindowAttribute(

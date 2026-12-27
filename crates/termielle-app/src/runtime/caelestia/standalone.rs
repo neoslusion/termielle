@@ -4,24 +4,34 @@
 //! - [`crate::runtime::ctl::CtlServer`] (`--ctl` IPC named pipe)
 //! - a message-only window with the tray icon
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use termielle_core::{AppConfig, load_config, save_config_atomic};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    POWERBROADCAST_SETTING, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
+};
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, KillTimer, LoadIconW,
-    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION,
+    KillTimer, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PBT_APMPOWERSTATUSCHANGE,
+    PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SPI_SETDESKWALLPAPER, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_ENDSESSION, WM_LBUTTONUP, WM_NULL,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{PCWSTR, w};
 
@@ -39,9 +49,13 @@ const MSG_TRAY_CALLBACK: u32 = WM_APP + 70;
 const MSG_RELOAD_CONFIG: u32 = WM_APP + 71;
 const MSG_POWER_OFF: u32 = WM_APP + 72;
 const MSG_TRAY_ACTION: u32 = WM_APP + 73;
+const MSG_TASKBAR_CREATED: u32 = WM_APP + 74;
+const MSG_CONFIG_DIR_CHANGED: u32 = WM_APP + 75;
 
 const TIMER_HOUSEKEEPING_ID: usize = 1;
-const HOUSEKEEPING_MS: u32 = 1_500;
+/// Slow fallback timer (15 s) for taskbar re-hide safety; config reloads and
+/// Explorer restarts are event-driven via `DirChangeWatcher` / `TaskbarCreated`.
+const HOUSEKEEPING_MS: u32 = 15_000;
 
 const CMD_LAUNCHER: u32 = 101;
 const CMD_DASHBOARD: u32 = 102;
@@ -54,6 +68,7 @@ const CMD_QUIT: u32 = 108;
 
 thread_local! {
     static PENDING_TRAY_CMD: RefCell<Option<u32>> = const { RefCell::new(None) };
+    static TASKBAR_CREATED_MSG: Cell<u32> = const { Cell::new(0) };
 }
 
 unsafe extern "system" fn host_wndproc(
@@ -62,6 +77,13 @@ unsafe extern "system" fn host_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let taskbar_created = TASKBAR_CREATED_MSG.get();
+    if taskbar_created != 0 && msg == taskbar_created {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), MSG_TASKBAR_CREATED, WPARAM(0), LPARAM(0));
+        }
+        return LRESULT(0);
+    }
     match msg {
         MSG_TRAY_CALLBACK => {
             let ev = (lparam.0 & 0xFFFF) as u32;
@@ -81,6 +103,44 @@ unsafe extern "system" fn host_wndproc(
             }
             LRESULT(0)
         }
+        WM_POWERBROADCAST => {
+            let kind = wparam.0 as u32;
+            if kind == PBT_POWERSETTINGCHANGE && lparam.0 != 0 {
+                // SAFETY: `lparam` points at a valid `POWERBROADCAST_SETTING` for this call.
+                let setting = unsafe { &*(lparam.0 as *const POWERBROADCAST_SETTING) };
+                if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
+                    super::set_session_visible(setting.Data[0] != 0);
+                }
+            } else if kind == PBT_APMPOWERSTATUSCHANGE {
+                super::poke_status();
+                super::notify_wm_or_theme_changed();
+            }
+            LRESULT(0)
+        }
+        WM_WTSSESSION_CHANGE => {
+            match wparam.0 as u32 {
+                WTS_SESSION_LOCK => super::set_session_visible(false),
+                WTS_SESSION_UNLOCK => super::set_session_visible(true),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if wparam.0 as u32 == SPI_SETDESKWALLPAPER.0
+                || lparam_matches_wide(lparam, "ImmersiveColorSet")
+            {
+                super::notify_wallpaper_changed();
+            }
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                crate::bar::appbar::restore_taskbar();
+                wm::recover_cloaked_windows();
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             unsafe {
                 PostQuitMessage(0);
@@ -88,6 +148,24 @@ unsafe extern "system" fn host_wndproc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn lparam_matches_wide(lparam: LPARAM, target: &str) -> bool {
+    if lparam.0 == 0 {
+        return false;
+    }
+    // SAFETY: For `WM_SETTINGCHANGE`, non-null `lparam` points to a NUL-terminated UTF-16 string.
+    let ptr = lparam.0 as *const u16;
+    let mut len = 0usize;
+    unsafe {
+        while len < 64 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        std::slice::from_raw_parts(ptr, len)
+            .iter()
+            .copied()
+            .eq(target.encode_utf16())
     }
 }
 
@@ -183,6 +261,7 @@ pub(crate) fn run_standalone_shell(
     mut config: AppConfig,
     config_path: Option<PathBuf>,
     paths: &RuntimePaths,
+    try_mode: bool,
     spawn_watchdog: impl Fn(),
 ) -> bool {
     // 1. Minimal hidden message host window for tray, timers, and reload signals.
@@ -190,6 +269,8 @@ pub(crate) fn run_standalone_shell(
         Ok(h) => h.into(),
         Err(_) => return false,
     };
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    TASKBAR_CREATED_MSG.set(taskbar_created);
     let wc = WNDCLASSW {
         lpfnWndProc: Some(host_wndproc),
         hInstance: instance,
@@ -218,6 +299,18 @@ pub(crate) fn run_standalone_shell(
         return false;
     };
 
+    // 1b. Display on/off and lock/unlock notifications to pause idle work.
+    let power_notify = unsafe {
+        RegisterPowerSettingNotification(
+            HANDLE(host_hwnd.0),
+            &GUID_CONSOLE_DISPLAY_STATE,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        )
+        .ok()
+    };
+    let wts_registered =
+        unsafe { WTSRegisterSessionNotification(host_hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
+
     let raw_host = host_hwnd.0 as usize;
     let post_reload = move || unsafe {
         let _ = PostMessageW(
@@ -245,6 +338,9 @@ pub(crate) fn run_standalone_shell(
 
     // 3. Taskbar replacement + safety watchdog (pure Win32 ShowWindow, zero DLLs).
     let apply_taskbar = |cfg: &AppConfig| {
+        if try_mode {
+            return;
+        }
         if cfg.island.bar.replace_taskbar {
             crate::bar::appbar::hide_taskbar();
             spawn_watchdog();
@@ -260,7 +356,9 @@ pub(crate) fn run_standalone_shell(
     let _tray_ok = install_tray_icon(host_hwnd);
 
     // 5. Recover any previously cloaked windows & start pure Hyprland + Caelestia stack.
-    wm::recover_cloaked_windows();
+    if !try_mode {
+        wm::recover_cloaked_windows();
+    }
     wm::set_launcher_toggle(|| {
         let _ = super::toggle_launcher();
     });
@@ -276,7 +374,7 @@ pub(crate) fn run_standalone_shell(
     }
     let island = super::with_game_mode(&config.island);
     tiling_manager.configure(&island);
-    caelestia_shell.configure(&island);
+    caelestia_shell.configure_with_mode(&island, !try_mode);
     drop(island);
     super::set_reapply_hook(post_reload);
     super::notify_wm_or_theme_changed();
@@ -285,6 +383,21 @@ pub(crate) fn run_standalone_shell(
     let _ctl_server = CtlServer::spawn_with_callback(post_reload);
 
     let mut last_cfg_stamp = config_stamp(config_path.as_deref());
+    let config_watcher = config_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .and_then(|dir| {
+            let raw_hwnd = host_hwnd.0 as isize;
+            super::watcher::DirChangeWatcher::start(vec![(dir, false)], move || unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw_hwnd as *mut _)),
+                    MSG_CONFIG_DIR_CHANGED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            })
+        });
     let mut restart = false;
 
     unsafe {
@@ -300,6 +413,14 @@ pub(crate) fn run_standalone_shell(
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.as_bool() {
         match msg.message {
+            MSG_TASKBAR_CREATED => {
+                if !try_mode
+                    && config.island.bar.replace_taskbar
+                    && crate::bar::appbar::hide_taskbar()
+                {
+                    let _ = wm::dispatch(WmCommand::Retile);
+                }
+            }
             MSG_POWER_OFF => {
                 break;
             }
@@ -310,8 +431,23 @@ pub(crate) fn run_standalone_shell(
                     &mut last_cfg_stamp,
                     &mut tiling_manager,
                     &mut caelestia_shell,
+                    try_mode,
                     &apply_taskbar,
                 );
+            }
+            MSG_CONFIG_DIR_CHANGED => {
+                let current_stamp = config_stamp(config_path.as_deref());
+                if current_stamp.is_some() && current_stamp != last_cfg_stamp {
+                    reload_config_live(
+                        &mut config,
+                        config_path.as_deref(),
+                        &mut last_cfg_stamp,
+                        &mut tiling_manager,
+                        &mut caelestia_shell,
+                        try_mode,
+                        &apply_taskbar,
+                    );
+                }
             }
             MSG_TRAY_ACTION => {
                 let cmd = PENDING_TRAY_CMD.with(|c| c.borrow_mut().take());
@@ -342,6 +478,7 @@ pub(crate) fn run_standalone_shell(
                                         &mut last_cfg_stamp,
                                         &mut tiling_manager,
                                         &mut caelestia_shell,
+                                        try_mode,
                                         &apply_taskbar,
                                     );
                                 }
@@ -360,21 +497,27 @@ pub(crate) fn run_standalone_shell(
             }
             WM_TIMER if msg.wParam.0 == TIMER_HOUSEKEEPING_ID => {
                 // Re-assert taskbar hiding if Explorer restarted.
-                if config.island.bar.replace_taskbar && crate::bar::appbar::hide_taskbar() {
+                if !try_mode
+                    && config.island.bar.replace_taskbar
+                    && crate::bar::appbar::hide_taskbar()
+                {
                     // The hidden taskbar's strip was handed back.
                     let _ = wm::dispatch(WmCommand::Retile);
                 }
-                // Detect external edits to `config.json` (e.g. `--ctl scheme`, `--ctl import-dotfiles`).
-                let current_stamp = config_stamp(config_path.as_deref());
-                if current_stamp.is_some() && current_stamp != last_cfg_stamp {
-                    reload_config_live(
-                        &mut config,
-                        config_path.as_deref(),
-                        &mut last_cfg_stamp,
-                        &mut tiling_manager,
-                        &mut caelestia_shell,
-                        &apply_taskbar,
-                    );
+                // Fallback when kernel directory watching is unavailable.
+                if config_watcher.is_none() {
+                    let current_stamp = config_stamp(config_path.as_deref());
+                    if current_stamp.is_some() && current_stamp != last_cfg_stamp {
+                        reload_config_live(
+                            &mut config,
+                            config_path.as_deref(),
+                            &mut last_cfg_stamp,
+                            &mut tiling_manager,
+                            &mut caelestia_shell,
+                            try_mode,
+                            &apply_taskbar,
+                        );
+                    }
                 }
             }
             _ => unsafe {
@@ -387,7 +530,14 @@ pub(crate) fn run_standalone_shell(
     // 8. Clean shutdown: restore DWM borders, uncloak workspaces, unregister AppBar, restore taskbar.
     unsafe {
         let _ = KillTimer(Some(host_hwnd), TIMER_HOUSEKEEPING_ID);
+        if let Some(handle) = power_notify {
+            let _ = UnregisterPowerSettingNotification(handle);
+        }
+        if wts_registered {
+            let _ = WTSUnRegisterSessionNotification(host_hwnd);
+        }
     }
+    drop(config_watcher);
     drop(_ctl_server);
     drop(caelestia_shell);
     drop(tiling_manager);
@@ -405,6 +555,7 @@ fn reload_config_live(
     last_stamp: &mut Option<(SystemTime, u64)>,
     tiling_manager: &mut wm::TilingManager,
     caelestia_shell: &mut CaelestiaShell,
+    try_mode: bool,
     apply_taskbar: &impl Fn(&AppConfig),
 ) {
     let Some(path) = config_path else {
@@ -413,13 +564,16 @@ fn reload_config_live(
     let Ok(mut fresh) = load_config(path) else {
         return;
     };
+    if try_mode {
+        crate::runtime::apply_try_mode(&mut fresh);
+    }
     fresh.island.clamp();
     *last_stamp = config_stamp(Some(path));
     let _ = wallpaper::set_named_scheme(fresh.island.wm.scheme.as_deref());
     apply_taskbar(&fresh);
     let island = super::with_game_mode(&fresh.island);
     tiling_manager.configure(&island);
-    caelestia_shell.configure(&island);
+    caelestia_shell.configure_with_mode(&island, !try_mode);
     drop(island);
     let _ = wm::dispatch(WmCommand::RefreshTheme);
     super::notify_wm_or_theme_changed();
