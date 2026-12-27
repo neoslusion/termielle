@@ -32,3 +32,14 @@ so all five states share one cadence. The listed SHA256 digests are of the
 
 The crop box is the union of the opaque pixels across all five source
 animations plus a 4-pixel margin: 329x294 within each 360x360 source.
+
+## Smooth
+
+Termielle adopts crash-watchdog hardening, analytical damped harmonic oscillator
+springs, and `Windows.UI.Composition` live host-backdrop / native-Hz panel
+animation patterns from Smooth:
+https://github.com/fursonek/smooth
+
+Smooth's shell and platform crates are licensed under GPL-3.0-only. Its
+`crates/motion` and `crates/compose` crates are dual-licensed under
+MIT OR Apache-2.0.
