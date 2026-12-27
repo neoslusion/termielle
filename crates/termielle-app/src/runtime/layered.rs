@@ -11,11 +11,13 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::AttachThreadInput;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    GetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    SetFocus, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, SW_SHOWNOACTIVATE,
-    SetForegroundWindow, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
+    BringWindowToTop, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindow, SwitchToThisWindow, ULW_ALPHA,
+    UpdateLayeredWindow,
 };
 
 /// Unassigned virtual key tapped after swallowing a Win/Alt shortcut or when
@@ -72,25 +74,55 @@ pub(super) fn tap_dummy_key() -> bool {
 }
 
 pub(super) fn force_foreground(hwnd: HWND) -> bool {
-    if unsafe { SetForegroundWindow(hwnd) }.as_bool() {
+    let has_foreground = || unsafe { GetForegroundWindow() == hwnd };
+    let finish = || unsafe {
+        let _ = BringWindowToTop(hwnd);
+        if GetFocus() != hwnd {
+            let _ = SetFocus(Some(hwnd));
+        }
+    };
+    let _ = unsafe { SetForegroundWindow(hwnd) };
+    if has_foreground() {
+        finish();
         return true;
+    }
+    // Zero-delta mouse input grants foreground permission to our process
+    // without touching keyboard or IME state (technique from Smooth).
+    let nothing = [INPUT {
+        r#type: INPUT_MOUSE,
+        ..Default::default()
+    }];
+    if unsafe { SendInput(&nothing, size_of::<INPUT>() as i32) } == 1 {
+        let _ = unsafe { SetForegroundWindow(hwnd) };
+        if has_foreground() {
+            finish();
+            return true;
+        }
     }
     let foreground = unsafe { GetForegroundWindow() };
     let from = unsafe { GetWindowThreadProcessId(foreground, None) };
     let to = unsafe { GetWindowThreadProcessId(hwnd, None) };
     if from != 0 && to != 0 && from != to {
         let attached = unsafe { AttachThreadInput(from, to, true) }.as_bool();
-        let ok = unsafe { SetForegroundWindow(hwnd) }.as_bool();
+        let _ = unsafe { SetForegroundWindow(hwnd) };
         if attached {
             let _ = unsafe { AttachThreadInput(from, to, false) };
         }
-        if ok {
+        if has_foreground() {
+            finish();
             return true;
         }
     }
-    // Windows lets a process that just had input take the foreground.
-    tap_dummy_key();
-    unsafe { SetForegroundWindow(hwnd) }.as_bool()
+    // Alt+Tab switch path succeeds even when an elevated window holds focus
+    // or when `SendInput` is blocked.
+    unsafe {
+        SwitchToThisWindow(hwnd, true);
+    }
+    if has_foreground() {
+        finish();
+        return true;
+    }
+    false
 }
 
 /// Puts premultiplied BGRA `pixels` of `size` on the layered window `hwnd`

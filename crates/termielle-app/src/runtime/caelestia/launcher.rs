@@ -47,7 +47,7 @@ use windows::Win32::UI::Input::Ime::{
     NI_COMPOSITIONSTR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_DOWN, VK_ESCAPE, VK_PROCESSKEY, VK_RETURN, VK_TAB, VK_UP,
+    GetFocus, SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_PROCESSKEY, VK_RETURN, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, FOLDERID_AppsFolder, GIL_FORSHELL, GIL_NOTFILENAME,
@@ -666,10 +666,11 @@ impl CaelestiaLauncher {
     }
 
     pub(crate) fn is_animating(&self) -> bool {
-        match self.composed.as_ref() {
-            Some(panel) => panel.needs_tick(&self.anim),
-            None => self.anim.is_animating(),
-        }
+        self.focus_tries > 0
+            || match self.composed.as_ref() {
+                Some(panel) => panel.needs_tick(&self.anim),
+                None => self.anim.is_animating(),
+            }
     }
 
     pub(crate) fn step_anim(&mut self) -> bool {
@@ -685,7 +686,7 @@ impl CaelestiaLauncher {
                 }
                 return false;
             }
-            return panel.needs_tick(&self.anim);
+            return self.focus_tries > 0 || panel.needs_tick(&self.anim);
         }
         if !self.anim.is_active() || self.frame.pixels_pbgra.is_empty() {
             return false;
@@ -707,7 +708,7 @@ impl CaelestiaLauncher {
             (self.target_origin.0, self.target_origin.1 + dy),
             s.alpha,
         );
-        s.animating
+        self.focus_tries > 0 || s.animating
     }
 
     pub(crate) fn toggle(&mut self) -> bool {
@@ -760,6 +761,9 @@ impl CaelestiaLauncher {
             return;
         }
         if unsafe { GetForegroundWindow() } == self.hwnd {
+            if unsafe { GetFocus() } != self.hwnd {
+                let _ = unsafe { SetFocus(Some(self.hwnd)) };
+            }
             self.focus_tries = 0;
         } else if self.focus_tries >= MAX_TRIES {
             crate::runtime::log_window_error(
@@ -2277,6 +2281,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn launcher_retries_focus_while_opening() {
+        let mut l = launcher_with(&["Notepad"], "", &[]);
+        l.focus_tries = 1;
+        assert!(
+            l.is_animating(),
+            "pending focus retries must keep anim_timer armed"
+        );
+        l.focus_tries = 0;
+        assert!(!l.is_animating());
+    }
 
     #[test]
     fn launcher_paints_bottom_search_bar_unclipped_at_hidpi() {
