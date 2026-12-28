@@ -19,27 +19,44 @@ pub(super) struct TextKey {
     pub label: bool,
 }
 
-pub(super) type Coverage = Vec<(u32, u32, u8)>;
+pub(super) type Coverage = Vec<(u16, u16, u8)>;
 type Entries = VecDeque<(TextKey, Rc<Coverage>)>;
 
 /// Explicit glyph-coverage memoization cache.
 ///
 /// Pure memoization (no observable state): the same key always yields
-/// the same mask. Bounded to 128 entries. The process keeps one
-/// render-thread instance below; tests and future owners construct
-/// their own via `TextCache::default()`.
+/// the same mask. Bounded to 128 entries with LRU promotion on hit.
 #[derive(Default)]
 pub(super) struct TextCache {
     entries: RefCell<Entries>,
 }
 
 impl TextCache {
-    pub fn get(&self, key: &TextKey) -> Option<Rc<Coverage>> {
-        let cache = self.entries.borrow();
-        cache
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, mask)| mask.clone())
+    #[allow(clippy::too_many_arguments)]
+    pub fn get(
+        &self,
+        text: &str,
+        width: u32,
+        height: u32,
+        font_size: i32,
+        bold: bool,
+        align: Align,
+        label: bool,
+    ) -> Option<Rc<Coverage>> {
+        let mut cache = self.entries.borrow_mut();
+        let pos = cache.iter().position(|(k, _)| {
+            k.width == width
+                && k.height == height
+                && k.font_size == font_size
+                && k.bold == bold
+                && k.align == align
+                && k.label == label
+                && k.text == text
+        })?;
+        let entry = cache.remove(pos)?;
+        let mask = entry.1.clone();
+        cache.push_front(entry);
+        Some(mask)
     }
 
     pub fn insert(&self, key: TextKey, mask: Coverage) -> Rc<Coverage> {
@@ -57,8 +74,17 @@ thread_local! {
     static THREAD_CACHE: TextCache = const { TextCache { entries: RefCell::new(VecDeque::new()) } };
 }
 
-pub(super) fn get(key: &TextKey) -> Option<Rc<Coverage>> {
-    THREAD_CACHE.with(|cache| cache.get(key))
+#[allow(clippy::too_many_arguments)]
+pub(super) fn get(
+    text: &str,
+    width: u32,
+    height: u32,
+    font_size: i32,
+    bold: bool,
+    align: Align,
+    label: bool,
+) -> Option<Rc<Coverage>> {
+    THREAD_CACHE.with(|cache| cache.get(text, width, height, font_size, bold, align, label))
 }
 
 pub(super) fn insert(key: TextKey, mask: Coverage) -> Rc<Coverage> {

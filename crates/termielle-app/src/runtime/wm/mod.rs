@@ -34,7 +34,7 @@ use termielle_wm::snapshot::{
     ClientInfo, LayoutMode, MonitorId, MonitorSnapshot, WindowId, WmSnapshot,
 };
 use termielle_wm::{MonitorWorkArea, WindowManager};
-use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -43,10 +43,7 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
@@ -66,7 +63,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WNDCLASSW,
     WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
 };
-use windows::core::{BOOL, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, PCWSTR, w};
 
 use super::layered::force_foreground;
 use super::worker::{MessageThread, Worker};
@@ -1327,7 +1324,7 @@ fn inspect_window(hwnd: HWND) -> WindowDescriptor {
     unsafe {
         GetWindowThreadProcessId(app_window, Some(&mut pid));
     }
-    let process_name = process_basename(pid).unwrap_or_default();
+    let process_name = termielle_platform::win_util::process_basename(pid).unwrap_or_default();
 
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
     let resizable = (style & WS_THICKFRAME.0) != 0 || (style & WS_MAXIMIZEBOX.0) != 0;
@@ -1340,31 +1337,6 @@ fn inspect_window(hwnd: HWND) -> WindowDescriptor {
         resizable,
         is_dialog,
     }
-}
-
-fn process_basename(pid: u32) -> Option<String> {
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
-    let mut buf = [0u16; 512];
-    let mut len = buf.len() as u32;
-    let ok = unsafe {
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .is_ok()
-    };
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    if !ok || len == 0 {
-        return None;
-    }
-    let full = String::from_utf16_lossy(&buf[..len as usize]);
-    std::path::Path::new(&full)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
 }
 
 fn journal_path() -> Option<PathBuf> {

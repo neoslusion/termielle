@@ -283,6 +283,8 @@ pub(crate) struct Island {
     placement: Option<Placement>,
     scheme: CaelestiaScheme,
     frame: FrameBuffer,
+    content_scratch: FrameBuffer,
+    corner_scratch: FrameBuffer,
     hits: Vec<(Hit, RECT)>,
     composed: Option<ComposedPanel>,
     /// Previous logical `(w, h, r)` saved when a composed view changes size,
@@ -367,6 +369,8 @@ impl Island {
             placement: None,
             scheme: CaelestiaScheme::default(),
             frame: FrameBuffer::default(),
+            content_scratch: FrameBuffer::default(),
+            corner_scratch: FrameBuffer::default(),
             hits: Vec::new(),
             composed,
             pending_morph: None,
@@ -620,6 +624,8 @@ impl Island {
         self.marquee = None;
         self.size = self.view.size(self.with_character);
         self.frame = FrameBuffer::default();
+        self.content_scratch = FrameBuffer::default();
+        self.corner_scratch = FrameBuffer::default();
         self.base = FrameBuffer::default();
         self.hits.clear();
         if let Some(panel) = self.composed.as_mut() {
@@ -730,13 +736,12 @@ impl Island {
                 ui::CLEAR,
             );
             let size = (fillet as f32 * scale).round() as u32;
-            let mut corner = FrameBuffer::default();
             for (side, x) in [
                 (Corner::TopRight, 0),
                 (Corner::TopLeft, (fillet + w) as i32),
             ] {
-                paint_concave_corner(&mut corner, size, size, scale, side, bg);
-                blend_frame_over(&mut self.frame, &corner, x, 0, 255);
+                paint_concave_corner(&mut self.corner_scratch, size, size, scale, side, bg);
+                blend_frame_over(&mut self.frame, &self.corner_scratch, x, 0, 255);
             }
         } else {
             draw_rounded_rect(&mut self.frame, 0, 0, w, h, r, bg, ui::CLEAR);
@@ -751,8 +756,7 @@ impl Island {
         } else {
             0
         };
-        let mut content = FrameBuffer::default();
-        content.resize_cleared(
+        self.content_scratch.resize_cleared(
             ((tw - room) as f32 * scale).round() as u32,
             (th as f32 * scale).round() as u32,
             scale,
@@ -761,7 +765,7 @@ impl Island {
         let mut marquee_out = None;
         let use_marquee = self.composed.is_some();
         draw_view(
-            &mut content,
+            &mut self.content_scratch,
             &self.view,
             (tw - room, th),
             self.scheme,
@@ -775,7 +779,7 @@ impl Island {
             let dot_y = (th as i32 - 6) / 2;
             if self.privacy_dots.1 {
                 draw_rounded_rect(
-                    &mut content,
+                    &mut self.content_scratch,
                     dot_x,
                     dot_y,
                     6,
@@ -788,7 +792,7 @@ impl Island {
             }
             if self.privacy_dots.0 {
                 draw_rounded_rect(
-                    &mut content,
+                    &mut self.content_scratch,
                     dot_x,
                     dot_y,
                     6,
@@ -805,7 +809,7 @@ impl Island {
             (h as i32 - th as i32) / 2,
         );
         self.marquee = marquee_out.map(|m| (dx, dy, m));
-        blend_frame_over(&mut self.frame, &content, dx, dy, alpha);
+        blend_frame_over(&mut self.frame, &self.content_scratch, dx, dy, alpha);
         for (_, rect) in &mut self.hits {
             let (ox, oy) = (
                 (dx as f32 * scale).round() as i32,
@@ -1449,6 +1453,8 @@ mod tests {
             placement: None,
             scheme: CaelestiaScheme::default(),
             frame: FrameBuffer::default(),
+            content_scratch: FrameBuffer::default(),
+            corner_scratch: FrameBuffer::default(),
             hits: Vec::new(),
             composed: None,
             pending_morph: None,

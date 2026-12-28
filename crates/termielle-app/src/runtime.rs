@@ -245,18 +245,15 @@ pub fn run() -> i32 {
     } else {
         acquire_single_instance(&endpoint)
     };
-    let instance = match claim {
-        Ok(guard) => guard,
-        Err(_) => {
-            unsafe {
-                unsafe extern "system" {
-                    fn AttachConsole(dw_process_id: u32) -> windows::core::BOOL;
-                }
-                let _ = AttachConsole(u32::MAX);
+    let Ok(instance) = claim else {
+        unsafe {
+            unsafe extern "system" {
+                fn AttachConsole(dw_process_id: u32) -> windows::core::BOOL;
             }
-            eprintln!("Another Termielle instance is already running.");
-            return 0;
+            let _ = AttachConsole(u32::MAX);
         }
+        eprintln!("Another Termielle instance is already running.");
+        return 0;
     };
 
     let log = Arc::new(Mutex::new(match paths.log_path() {
@@ -293,13 +290,10 @@ pub fn run() -> i32 {
         )
     }));
     drop(instance);
-    let restart = match result {
-        Ok(restart) => restart,
-        Err(_) => {
-            crate::bar::appbar::restore_taskbar();
-            wm::recover_cloaked_windows();
-            return PANIC_EXIT_CODE;
-        }
+    let Ok(restart) = result else {
+        crate::bar::appbar::restore_taskbar();
+        wm::recover_cloaked_windows();
+        return PANIC_EXIT_CODE;
     };
     if restart {
         if let Ok(exe) = std::env::current_exe() {
@@ -685,9 +679,8 @@ fn acquire_lock_file(label: &str, paths: &RuntimePaths) -> Result<Option<PathBuf
 /// keep a stale lock alive forever. A snapshot that cannot be taken reports
 /// the process as alive, so a stale lock is never stolen speculatively.
 fn process_alive(pid: u32) -> bool {
-    let snapshot = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
-        Ok(snapshot) => snapshot,
-        Err(_) => return true,
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return true;
     };
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,

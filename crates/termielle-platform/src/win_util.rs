@@ -114,6 +114,41 @@ pub fn apps_use_light_theme() -> bool {
     ok && val != 0
 }
 
+/// Returns the full executable path for `pid` when queryable with limited info.
+pub fn process_path(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::core::PWSTR;
+    if pid == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    (ok && len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// Returns just the executable file name (e.g. `"explorer.exe"`) for `pid`.
+pub fn process_basename(pid: u32) -> Option<String> {
+    let full = process_path(pid)?;
+    full.rsplit(['\\', '/']).next().map(str::to_owned)
+}
+
 /// Puts the thread in per-monitor DPI mode until dropped, so window and
 /// monitor rectangles are physical pixels on every monitor.
 pub struct PhysicalDpi(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);

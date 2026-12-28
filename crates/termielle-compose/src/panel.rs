@@ -475,6 +475,9 @@ pub struct ComposedPanel {
     root: ContainerVisual,
     ambient_glow: SpriteVisual,
     ambient_glow_color: Option<[u8; 4]>,
+    ambient_glow_visible: bool,
+    ambient_glow_size: Option<(f32, f32)>,
+    ambient_glow_opacity: f32,
     shadow: SpriteVisual,
     body: ContainerVisual,
     clip_geo: CompositionRoundedRectangleGeometry,
@@ -568,6 +571,9 @@ impl ComposedPanel {
             root,
             ambient_glow,
             ambient_glow_color: None,
+            ambient_glow_visible: false,
+            ambient_glow_size: None,
+            ambient_glow_opacity: 0.0,
             shadow,
             body,
             clip_geo,
@@ -1964,8 +1970,12 @@ impl ComposedPanel {
     pub fn set_ambient_glow(&mut self, color_bgra: Option<[u8; 4]>, intensity: f32) {
         let clamped = intensity.clamp(0.0, 0.55);
         let Some(color) = color_bgra.filter(|_| clamped > 0.01) else {
-            let _ = self.ambient_glow.SetOpacity(0.0);
-            let _ = self.ambient_glow.SetIsVisible(false);
+            if self.ambient_glow_visible {
+                let _ = self.ambient_glow.SetOpacity(0.0);
+                let _ = self.ambient_glow.SetIsVisible(false);
+                self.ambient_glow_visible = false;
+                self.ambient_glow_opacity = 0.0;
+            }
             return;
         };
         let c = &self.gfx.compositor;
@@ -1986,11 +1996,21 @@ impl ComposedPanel {
             }
         }
         if let Ok(size) = self.root.Size() {
-            let _ = self.ambient_glow.SetSize(size);
-            let _ = self.ambient_glow.SetOffset(Vector3::default());
+            let key = (size.X, size.Y);
+            if self.ambient_glow_size != Some(key) {
+                self.ambient_glow_size = Some(key);
+                let _ = self.ambient_glow.SetSize(size);
+                let _ = self.ambient_glow.SetOffset(Vector3::default());
+            }
         }
-        let _ = self.ambient_glow.SetIsVisible(true);
-        let _ = self.ambient_glow.SetOpacity(clamped);
+        if !self.ambient_glow_visible {
+            let _ = self.ambient_glow.SetIsVisible(true);
+            self.ambient_glow_visible = true;
+        }
+        if (self.ambient_glow_opacity - clamped).abs() >= 0.008 {
+            self.ambient_glow_opacity = clamped;
+            let _ = self.ambient_glow.SetOpacity(clamped);
+        }
     }
 
     /// Starts any unsynced close transition and reports `true` once the closing
@@ -2044,6 +2064,9 @@ impl ComposedPanel {
         }
         let _ = self.ambient_glow.SetIsVisible(false);
         let _ = self.ambient_glow.SetOpacity(0.0);
+        self.ambient_glow_visible = false;
+        self.ambient_glow_size = None;
+        self.ambient_glow_opacity = 0.0;
         self.pressed = false;
         if let Some(m) = self.pill_morph.as_mut() {
             m.settle_deadline = None;

@@ -633,11 +633,6 @@ pub(crate) struct CaelestiaShell {
 }
 
 impl CaelestiaShell {
-    #[allow(dead_code)]
-    pub(crate) fn configure(&mut self, config: &IslandConfig) {
-        self.configure_with_mode(config, true);
-    }
-
     pub(crate) fn configure_with_mode(&mut self, config: &IslandConfig, claim_tray: bool) {
         let mut params = ShellParams::from_config(config);
         params.claim_tray = claim_tray;
@@ -786,6 +781,9 @@ struct Shell {
     color_picker: Option<ColorPicker>,
     swatch_clear_at: Option<Instant>,
     last_light_theme: bool,
+    /// Cached peak meter for ambient island glow; declared before `_compose`
+    /// so it drops before COM uninitializes.
+    peak_meter: crate::bar::volume::PeakMeter,
     /// Click-through GPU focus ring gliding between focused windows.
     focus_glide: Option<compose::FocusGlide>,
     /// Click-through radial glow pulsed when the pointer touches a hover edge.
@@ -911,6 +909,7 @@ impl Shell {
             color_picker: None,
             swatch_clear_at: None,
             last_light_theme,
+            peak_meter: crate::bar::volume::PeakMeter::new(),
             focus_glide,
             edge_touch,
             _compose: compose,
@@ -2158,6 +2157,7 @@ impl Shell {
     fn on_volume_changed(&mut self) {
         // Follows a new default device; a no-op otherwise.
         if let Ok(Some(name)) = watch_volume(&mut self.volume_watcher, self.volume_notify.clone()) {
+            self.peak_meter.reset();
             if self.params.status_toasts.audio_output {
                 notifications::push_status_toast("Audio output changed", name);
             }
@@ -2565,12 +2565,13 @@ impl Shell {
                 }
                 self.glow_timer = 0;
             }
+            self.peak_meter.reset();
             if let Some(i) = self.island.as_mut() {
                 i.set_audio_energy(0.0);
             }
             return;
         }
-        let peak = crate::bar::volume::output_peak_level().unwrap_or(0.0);
+        let peak = self.peak_meter.peak().unwrap_or(0.0);
         if let Some(i) = self.island.as_mut() {
             i.set_audio_energy(peak);
         }
@@ -2886,6 +2887,7 @@ impl Shell {
         if let Ok(mut guard) = handle_slot().lock() {
             *guard = None;
         }
+        self.peak_meter.reset();
         self.volume_watcher = None;
         self.mic_watcher = None;
     }

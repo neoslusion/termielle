@@ -7,17 +7,14 @@ use crate::animation::notch::draw_rounded_rect;
 use crate::runtime::wm::{self, WmCommand};
 use crate::theme::wallpaper::CaelestiaScheme;
 use termielle_wm::snapshot::{WindowId, WmSnapshot};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetWindowRect, GetWindowThreadProcessId, IDC_HAND, LoadCursorW, MA_NOACTIVATE,
     PostMessageW, SetCursor, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR,
 };
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{PCWSTR, w};
 
 use super::drawer::Drawer;
 use super::input::InputQueue;
@@ -138,25 +135,7 @@ impl App {
     fn read(hwnd: isize) -> Self {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(HWND(hwnd as _), Some(&raw mut pid)) };
-        let mut name = String::new();
-        if let Ok(process) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-            let mut buf = [0u16; 512];
-            let mut len = buf.len() as u32;
-            if unsafe {
-                QueryFullProcessImageNameW(
-                    process,
-                    PROCESS_NAME_WIN32,
-                    PWSTR(buf.as_mut_ptr()),
-                    &raw mut len,
-                )
-            }
-            .is_ok()
-            {
-                let path = String::from_utf16_lossy(&buf[..len as usize]);
-                name = path.rsplit('\\').next().unwrap_or_default().to_owned();
-            }
-            let _ = unsafe { CloseHandle(process) };
-        }
+        let name = termielle_platform::win_util::process_basename(pid).unwrap_or_default();
         Self { hwnd, pid, name }
     }
 }

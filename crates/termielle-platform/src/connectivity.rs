@@ -166,6 +166,6 @@ pub fn toggle_radio(kind: RadioKind) -> Result<(), String> {
     radio
         .SetStateAsync(target)
         .and_then(|op| op.join())
-        .map_err(|error| error.message().to_string())?;
+        .map_err(|error| error.message())?;
     Ok(())
 }

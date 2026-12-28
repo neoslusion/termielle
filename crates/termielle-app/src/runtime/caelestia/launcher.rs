@@ -32,13 +32,7 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, 
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{
-    GLOBAL_ALLOC_FLAGS, GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
-};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::Ime::{
     CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR, GCS_RESULTSTR,
@@ -2371,24 +2365,7 @@ fn launch_app_idlist(idlist: &[u8]) -> windows::core::Result<()> {
 }
 
 fn copy_text_to_clipboard(text: &str) {
-    let utf16: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let bytes = utf16.len() * size_of::<u16>();
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return;
-        }
-        let _ = EmptyClipboard();
-        if let Ok(hmem) = GlobalAlloc(GLOBAL_ALLOC_FLAGS(GMEM_MOVEABLE.0), bytes) {
-            let ptr = GlobalLock(hmem);
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr.cast::<u16>(), utf16.len());
-                let _ = GlobalUnlock(hmem);
-                // CF_UNICODETEXT = 13
-                let _ = SetClipboardData(13, Some(windows::Win32::Foundation::HANDLE(hmem.0)));
-            }
-        }
-        let _ = CloseClipboard();
-    }
+    let _ = termielle_platform::clipboard::ClipboardHistory::write_text(text);
 }
 
 /// A launcher image with made-up results, for the design previews.

@@ -22,10 +22,7 @@ use windows::Win32::System::Registry::{
     RegNotifyChangeKeyValue, RegOpenKeyExW,
 };
 use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
-use windows::Win32::System::Threading::{
-    CreateEventW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects,
-};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 use windows::core::{BOOL, ComObject, GUID, HSTRING, Interface, PCWSTR, PWSTR, Ref};
 
 const STORE: &str =
@@ -456,7 +453,7 @@ impl CaptureWatcher {
                         && c2.IsSystemSoundsSession().0 != 0
                         && let Ok(pid) = c2.GetProcessId()
                         && pid != 0
-                        && let Some(path) = process_path(pid)
+                        && let Some(path) = crate::win_util::process_path(pid)
                     {
                         out.push(path);
                     }
@@ -485,25 +482,6 @@ impl Drop for CaptureWatcher {
             );
         }
     }
-}
-
-fn process_path(pid: u32) -> Option<String> {
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
-    let mut buf = [0u16; 512];
-    let mut len = buf.len() as u32;
-    let ok = unsafe {
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .is_ok()
-    };
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    (ok && len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
 }
 
 #[cfg(test)]

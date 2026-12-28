@@ -303,10 +303,9 @@ pub fn run(args: Vec<OsString>, stdin: &mut impl Read, stdout: &mut impl Write) 
         return 0;
     }
 
-    let parsed = match parse_args(args) {
-        Ok(parsed) => parsed,
+    let Ok(parsed) = parse_args(args) else {
         // A misinstalled hook is the one failure the agent should hear about.
-        Err(_) => return 2,
+        return 2;
     };
 
     let document: &[u8];
@@ -329,13 +328,11 @@ pub fn run(args: Vec<OsString>, stdin: &mut impl Read, stdout: &mut impl Write) 
         },
     }
 
-    let event = match normalize_hook_event(parsed.source, parsed.event, document, now_ms()) {
-        Ok(event) => event,
-        Err(_) => return 0,
+    let Ok(event) = normalize_hook_event(parsed.source, parsed.event, document, now_ms()) else {
+        return 0;
     };
-    let line = match encode_event_line(&event) {
-        Ok(line) => line,
-        Err(_) => return 0,
+    let Ok(line) = encode_event_line(&event) else {
+        return 0;
     };
 
     let pipe = parsed.pipe.as_deref().unwrap_or(DEFAULT_PIPE_NAME);

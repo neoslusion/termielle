@@ -271,6 +271,10 @@ fn draw_aligned(
     );
     let h = su(frame, height);
     let w = max_w;
+    if let Some(mask) = super::text_cache::get(text, w, h, font_size, bold, align, label) {
+        paint_text_mask(frame, &mask, x, y, color);
+        return;
+    }
     let key = super::text_cache::TextKey {
         text: text.to_owned(),
         width: w,
@@ -280,10 +284,6 @@ fn draw_aligned(
         align,
         label,
     };
-    if let Some(mask) = super::text_cache::get(&key) {
-        paint_text_mask(frame, &mask, x, y, color);
-        return;
-    }
     // Supersampled scratch dimensions. The 2x2 box average in the blend loop
     // below is what turns the extra raster into extra edge information.
     let (sw, sh) = (w * 2, h * 2);
@@ -431,7 +431,9 @@ fn draw_aligned(
             if val == 0 {
                 continue;
             }
-            mask.push((col as u32, row as u32, val));
+            if let (Ok(cx), Ok(cy)) = (u16::try_from(col), u16::try_from(row)) {
+                mask.push((cx, cy, val));
+            }
         }
     }
 
@@ -548,21 +550,17 @@ pub fn draw_rounded_rect(
         if solid_start < solid_end {
             fill_span(frame, py as u32, solid_start as u32..solid_end as u32, bg);
         }
-        for tx in 0..sw_val as i32 {
+        let paint_edge_x = |tx: i32, frame: &mut FrameBuffer| {
             let px = sx_val + tx;
-            if px < 0 || px >= frame.width as i32 || (solid_start..solid_end).contains(&px) {
-                continue;
+            if px < 0 || px >= frame.width as i32 {
+                return;
             }
             let fx = tx as f32 + 0.5;
             let sd = signed_distance_rounded_rect(fx, fy, sw_val as f32, sh_val as f32, r, false);
             let cov = ((0.5 - sd).clamp(0.0, 1.0) * 255.0) as u32;
             if cov == 0 {
-                continue;
+                return;
             }
-            // Paint colors are straight alpha; the PBGRA buffer needs them
-            // premultiplied. Skipping that turns every low-alpha bright fill
-            // (e.g. `[255,255,255,20]` module pills) opaque white: src-over
-            // adds the unscaled 255s straight into the frame.
             let paint = |c: [u8; 4]| {
                 let a = c[3] as u32;
                 [
@@ -577,11 +575,30 @@ pub fn draw_rounded_rect(
             } else if bg[3] > 0 {
                 paint(bg)
             } else {
-                continue;
+                return;
             };
             blend_pixel(frame, px as u32, py as u32, color);
+        };
+        if solid_start < solid_end {
+            let left_end = (solid_start - sx_val).clamp(0, sw_val as i32);
+            let right_start = (solid_end - sx_val).clamp(left_end, sw_val as i32);
+            for tx in 0..left_end {
+                paint_edge_x(tx, frame);
+            }
+            for tx in right_start..sw_val as i32 {
+                paint_edge_x(tx, frame);
+            }
+        } else {
+            for tx in 0..sw_val as i32 {
+                paint_edge_x(tx, frame);
+            }
         }
     }
+}
+
+#[inline]
+fn div255(v: u32) -> u32 {
+    (v + (v >> 8) + 1) >> 8
 }
 
 /// Blends the straight-alpha `color` over one row's `xs`, which must lie
@@ -591,12 +608,20 @@ fn fill_span(frame: &mut FrameBuffer, y: u32, xs: std::ops::Range<u32>, color: [
     if a == 0 {
         return;
     }
-    let src = [color[0], color[1], color[2], 255].map(|c| u32::from(c) * a / 255);
     let at = |x: u32| ((y * frame.width + x) * 4) as usize;
     let (start, end) = (at(xs.start), at(xs.end));
+    if a == 255 {
+        let opaque = [color[0], color[1], color[2], 255];
+        for px in frame.pixels_pbgra[start..end].chunks_exact_mut(4) {
+            px.copy_from_slice(&opaque);
+        }
+        return;
+    }
+    let inv = 255 - a;
+    let src = [color[0], color[1], color[2], 255].map(|c| div255(u32::from(c) * a));
     for px in frame.pixels_pbgra[start..end].chunks_exact_mut(4) {
-        for (dst, src) in px.iter_mut().zip(src) {
-            *dst = (src + u32::from(*dst) * (255 - a) / 255).min(255) as u8;
+        for (dst, s) in px.iter_mut().zip(src) {
+            *dst = (s + div255(u32::from(*dst) * inv)).min(255) as u8;
         }
     }
 }

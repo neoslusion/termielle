@@ -13,13 +13,10 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect,
     MonitorFromWindow, PtInRect,
-};
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Shell::{
     ABE_LEFT, ABM_GETSTATE, ABM_NEW, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE, ABS_ALWAYSONTOP,
@@ -31,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_SETWORKAREA, SW_HIDE, SW_SHOWNA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
     ShowWindowAsync, SystemParametersInfoW, WM_COMMAND,
 };
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{PCWSTR, w};
 
 const STATE_FILE: &str = "taskbar-state.json";
 /// Undocumented Explorer `Shell_TrayWnd` `WM_COMMAND` identifiers (same as Smooth).
@@ -170,30 +167,55 @@ fn process_is_explorer(pid: u32) -> bool {
     if pid == 0 || pid == std::process::id() {
         return false;
     }
-    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
-        return false;
-    };
-    let mut buf = [0u16; 512];
-    let mut len = buf.len() as u32;
-    let ok = unsafe {
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .is_ok()
-    };
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    ok && len > 0
-        && String::from_utf16_lossy(&buf[..len as usize])
-            .to_ascii_lowercase()
-            .ends_with("\\explorer.exe")
+    crate::win_util::process_basename(pid)
+        .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
 }
 
-/// Fast check used by `EVENT_OBJECT_SHOW` to catch Explorer revealing a taskbar.
+const SHELL_TRAY_WND_UTF16: &[u16] = &[
+    b'S' as u16,
+    b'h' as u16,
+    b'e' as u16,
+    b'l' as u16,
+    b'l' as u16,
+    b'_' as u16,
+    b'T' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'y' as u16,
+    b'W' as u16,
+    b'n' as u16,
+    b'd' as u16,
+];
+const SHELL_SECONDARY_TRAY_WND_UTF16: &[u16] = &[
+    b'S' as u16,
+    b'h' as u16,
+    b'e' as u16,
+    b'l' as u16,
+    b'l' as u16,
+    b'_' as u16,
+    b'S' as u16,
+    b'e' as u16,
+    b'c' as u16,
+    b'o' as u16,
+    b'n' as u16,
+    b'd' as u16,
+    b'a' as u16,
+    b'r' as u16,
+    b'y' as u16,
+    b'T' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'y' as u16,
+    b'W' as u16,
+    b'n' as u16,
+    b'd' as u16,
+];
+
+fn is_taskbar_class_utf16(cls: &[u16]) -> bool {
+    cls == SHELL_TRAY_WND_UTF16 || cls == SHELL_SECONDARY_TRAY_WND_UTF16
+}
+
+/// Fast zero-allocation check used by `EVENT_OBJECT_SHOW` to catch Explorer revealing a taskbar.
 pub fn is_explorer_taskbar_window(hwnd: HWND) -> bool {
     if hwnd.is_invalid() {
         return false;
@@ -203,13 +225,9 @@ pub fn is_explorer_taskbar_window(hwnd: HWND) -> bool {
     if pid == 0 || pid == std::process::id() {
         return false;
     }
-    let mut cls = [0u16; 48];
+    let mut cls = [0u16; 32];
     let len = unsafe { GetClassNameW(hwnd, &mut cls) }.max(0) as usize;
-    if len == 0 {
-        return false;
-    }
-    let name = String::from_utf16_lossy(&cls[..len]);
-    name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
+    len > 0 && is_taskbar_class_utf16(&cls[..len])
 }
 
 /// Enumerates all Explorer-owned taskbar windows (`Shell_TrayWnd` and every
@@ -775,5 +793,16 @@ mod taskbar_space_tests {
             inferred_restored_work(r(0, 0, 1920, 1032), monitor, r(0, 1032, 1920, 1080)),
             None
         );
+    }
+
+    #[test]
+    fn taskbar_class_utf16_match_avoids_allocation_and_is_exact() {
+        let main: Vec<u16> = "Shell_TrayWnd".encode_utf16().collect();
+        let secondary: Vec<u16> = "Shell_SecondaryTrayWnd".encode_utf16().collect();
+        let other: Vec<u16> = "Shell_TrayWnd2".encode_utf16().collect();
+        assert!(is_taskbar_class_utf16(&main));
+        assert!(is_taskbar_class_utf16(&secondary));
+        assert!(!is_taskbar_class_utf16(&other));
+        assert!(!is_taskbar_class_utf16(&[]));
     }
 }

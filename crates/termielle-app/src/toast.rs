@@ -227,9 +227,8 @@ pub fn spawn_toast_watcher(
             eprintln!("toast watcher: Windows Runtime initialization failed");
             return;
         };
-        let listener = match UserNotificationListener::Current() {
-            Ok(l) => l,
-            Err(_) => return,
+        let Ok(listener) = UserNotificationListener::Current() else {
+            return;
         };
         let access = listener
             .RequestAccessAsync()

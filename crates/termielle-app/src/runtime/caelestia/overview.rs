@@ -203,7 +203,7 @@ pub(crate) struct WorkspaceOverview {
     selected: usize,
     cards: Vec<CardHit>,
     ws_headers: Vec<WsHeaderHit>,
-    previews: Vec<LivePreview>,
+    previews: Vec<(LivePreview, Option<(isize, RECT)>)>,
 }
 
 impl WorkspaceOverview {
@@ -350,8 +350,9 @@ impl WorkspaceOverview {
     }
 
     fn release_previews(&mut self) {
-        for p in &mut self.previews {
+        for (p, state) in &mut self.previews {
             p.release();
+            *state = None;
         }
     }
 
@@ -794,27 +795,41 @@ impl WorkspaceOverview {
             }
         }
 
-        // Attach live DWM thumbnails for visible active-workspace windows.
-        self.release_previews();
+        // Reconcile live DWM thumbnails in place so arrow/hover navigation never flickers.
         while self.previews.len() < preview_slots.len() {
             match LivePreview::new() {
-                Ok(p) => self.previews.push(p),
+                Ok(p) => self.previews.push((p, None)),
                 Err(_) => break,
             }
         }
-        for (preview, (src_hwnd, slot_dp)) in self.previews.iter_mut().zip(preview_slots) {
+        let used = preview_slots.len().min(self.previews.len());
+        for ((preview, cached), (src_hwnd, slot_dp)) in
+            self.previews[..used].iter_mut().zip(preview_slots)
+        {
+            let left = origin_x + (slot_dp.0 as f32 * scale).round() as i32;
+            let top = origin_y + (slot_dp.1 as f32 * scale).round() as i32;
+            let dest = RECT {
+                left,
+                top,
+                right: left + (slot_dp.2 as f32 * scale).round() as i32,
+                bottom: top + (slot_dp.3 as f32 * scale).round() as i32,
+            };
+            let key = (src_hwnd, dest);
+            if *cached == Some(key) {
+                continue;
+            }
             if let Some(src_size) = preview.attach(src_hwnd) {
-                let left = origin_x + (slot_dp.0 as f32 * scale).round() as i32;
-                let top = origin_y + (slot_dp.1 as f32 * scale).round() as i32;
-                preview.show(
-                    RECT {
-                        left,
-                        top,
-                        right: left + (slot_dp.2 as f32 * scale).round() as i32,
-                        bottom: top + (slot_dp.3 as f32 * scale).round() as i32,
-                    },
-                    src_size,
-                );
+                preview.show(dest, src_size);
+                *cached = Some(key);
+            } else {
+                preview.release();
+                *cached = None;
+            }
+        }
+        for (preview, cached) in &mut self.previews[used..] {
+            if cached.is_some() {
+                preview.release();
+                *cached = None;
             }
         }
     }

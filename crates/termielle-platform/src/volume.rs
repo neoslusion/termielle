@@ -17,10 +17,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
-use windows::core::{Interface, PCWSTR, PWSTR};
+use windows::core::{Interface, PCWSTR};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VolumeSnapshot {
@@ -373,29 +370,6 @@ pub fn set_default_output_device(id: &str) -> Result<(), String> {
         .map_err(|e| format!("failed to switch audio device: {e}"))
 }
 
-fn process_basename(pid: u32) -> Option<String> {
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
-    let mut buf = [0u16; 512];
-    let mut len = buf.len() as u32;
-    let ok = unsafe {
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .is_ok()
-    };
-    unsafe {
-        let _ = windows::Win32::Foundation::CloseHandle(handle);
-    }
-    if !ok || len == 0 {
-        return None;
-    }
-    let full = String::from_utf16_lossy(&buf[..len as usize]);
-    full.rsplit(['\\', '/']).next().map(str::to_owned)
-}
-
 fn session_label(exe: &str) -> String {
     let stem = exe
         .strip_suffix(".exe")
@@ -433,7 +407,7 @@ fn session_controls(
             if pid == 0 {
                 continue;
             }
-            let Some(exe) = process_basename(pid) else {
+            let Some(exe) = crate::win_util::process_basename(pid) else {
                 continue;
             };
             let Ok(vol) = c2.cast::<ISimpleAudioVolume>() else {
@@ -534,4 +508,38 @@ pub fn output_peak_level() -> Option<f32> {
         Ok(peak.clamp(0.0, 1.0))
     })
     .ok()
+}
+
+/// Cached `IAudioMeterInformation` handle for repeated peak sampling on a
+/// single COM-initialized thread without recreating `IMMDeviceEnumerator`.
+#[derive(Default)]
+pub struct PeakMeter {
+    meter: Option<IAudioMeterInformation>,
+}
+
+impl PeakMeter {
+    pub fn new() -> Self {
+        Self { meter: None }
+    }
+
+    pub fn peak(&mut self) -> Option<f32> {
+        if let Some(meter) = self.meter.as_ref() {
+            if let Ok(peak) = unsafe { meter.GetPeakValue() } {
+                return Some(peak.clamp(0.0, 1.0));
+            }
+            self.meter = None;
+        }
+        let meter: IAudioMeterInformation = with_enumerator(|enumerator| unsafe {
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+            device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None)
+        })
+        .ok()?;
+        let peak = unsafe { meter.GetPeakValue() }.ok()?;
+        self.meter = Some(meter);
+        Some(peak.clamp(0.0, 1.0))
+    }
+
+    pub fn reset(&mut self) {
+        self.meter = None;
+    }
 }

@@ -514,7 +514,7 @@ fn write_refined(
 
     // One dedicated transparent index, appended after the opaque colors. A
     // file whose art never uses transparency simply omits the index.
-    let mut palette = opaque.clone();
+    let mut palette = opaque;
     let transparent = has_transparency.then(|| {
         palette.push([0, 0, 0]);
         (palette.len() - 1) as u8
