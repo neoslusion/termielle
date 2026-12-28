@@ -233,19 +233,19 @@ fn render_all(dir: &Path, light: bool) {
         network: true,
         battery: true,
     };
-    while bar.render(
-        false,
-        false,
-        MONITOR,
-        SCALE,
-        48,
-        &snap,
+    while bar.render(&super::bar::BarInput {
+        fullscreen_suppressed: false,
+        reserve_appbar: false,
+        monitor: MONITOR,
+        scale: SCALE,
+        width_dp: 48,
+        wm_snap: &snap,
         scheme,
         clock,
         system,
-        "termielle - Editor",
+        title: "termielle - Editor",
         icons,
-    ) {}
+    }) {}
     save(dir, "bar", &bar.frame);
 
     save(

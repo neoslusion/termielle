@@ -197,6 +197,32 @@ impl StatusIcons {
     }
 }
 
+/// What the bar shows, and where.
+#[derive(Clone, Copy)]
+pub(super) struct BarInput<'a> {
+    pub(super) fullscreen_suppressed: bool,
+    pub(super) reserve_appbar: bool,
+    pub(super) monitor: RECT,
+    pub(super) scale: f32,
+    pub(super) width_dp: u32,
+    pub(super) wm_snap: &'a WmSnapshot,
+    pub(super) scheme: CaelestiaScheme,
+    pub(super) clock: Clock,
+    pub(super) system: SystemStats,
+    pub(super) title: &'a str,
+    pub(super) icons: StatusIcons,
+}
+
+impl BarInput<'_> {
+    fn battery(&self) -> Option<u8> {
+        if self.icons.battery {
+            self.system.battery
+        } else {
+            None
+        }
+    }
+}
+
 /// Everything the bar draws. A render whose key matches the last one, with no
 /// pill animation running, leaves the window as it is.
 #[derive(Clone, PartialEq)]
@@ -244,9 +270,37 @@ pub(crate) struct VerticalBar {
     composed: Option<ComposedPanel>,
 }
 
+/// Horizontal inset of the bar's pills, in logical dp.
+const PAD_X: i32 = 6;
+
 /// Size of a window icon in a workspace pill, and the space each takes.
 const WS_ICON_DP: u32 = 14;
 const WS_ICON_STEP_DP: f32 = 17.0;
+
+/// Icons of the windows on each workspace, by workspace id.
+type WorkspaceIcons = HashMap<u8, Vec<std::sync::Arc<crate::animation::FrameBuffer>>>;
+
+/// The active pill's device-pixel x, y, w, h, and radius.
+type ActivePill = (f32, f32, f32, f32, f32);
+
+/// The `(id, active, occupied)` slots on the workspace rail, falling back to
+/// five placeholders when the WM reports no workspaces.
+fn workspace_slots(wm_snap: &WmSnapshot) -> Vec<(u8, bool, bool)> {
+    let count = if wm_snap.workspaces.is_empty() {
+        5
+    } else {
+        wm_snap.workspaces.len()
+    };
+    (0..count)
+        .map(|i| {
+            if let Some(info) = wm_snap.workspaces.get(i) {
+                (info.id, info.active, info.occupied)
+            } else {
+                ((i + 1) as u8, i == 0, false)
+            }
+        })
+        .collect()
+}
 
 /// A workspace pill's height without window icons.
 fn ws_base_height(active: bool, occupied: bool) -> f32 {
@@ -295,7 +349,7 @@ fn wheel_action(
 impl VerticalBar {
     /// App icons per workspace, tiled windows first as the WM lists them, up
     /// to `maxWindowIcons`; empty when `showWindows` is off.
-    fn workspace_icons(&self) -> HashMap<u8, Vec<std::sync::Arc<crate::animation::FrameBuffer>>> {
+    fn workspace_icons(&self) -> WorkspaceIcons {
         let mut out = HashMap::new();
         if !self.ws_windows.show || self.ws_windows.max == 0 {
             return out;
@@ -549,55 +603,83 @@ impl VerticalBar {
 
     /// Renders and presents the vertical bar; returns `true` while morphing animations
     /// are still settling so the caller knows whether to keep ticking at 60Hz.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn render(
-        &mut self,
-        fullscreen_suppressed: bool,
-        reserve_appbar: bool,
-        monitor: RECT,
-        scale: f32,
-        width_dp: u32,
-        wm_snap: &WmSnapshot,
-        scheme: CaelestiaScheme,
-        clock: Clock,
-        system: SystemStats,
-        title: &str,
-        icons: StatusIcons,
-    ) -> bool {
-        if fullscreen_suppressed {
+    pub(super) fn render(&mut self, input: &BarInput) -> bool {
+        if input.fullscreen_suppressed {
             // Giving the strip back would re-tile every window as a
             // fullscreen app starts and again as it ends.
             self.hide_window();
             return false;
         }
-        self.last_scale = scale;
-        self.last_top = monitor.top;
-        let width_px = (width_dp as f32 * scale).round().max(32.0) as u32;
-        let height_px = (monitor.bottom - monitor.top).max(1) as u32;
-        let height_dp = (height_px as f32 / scale).round().max(120.0) as u32;
+        self.last_scale = input.scale;
+        self.last_top = input.monitor.top;
+        let width_px = (input.width_dp as f32 * input.scale).round().max(32.0) as u32;
+        let height_px = (input.monitor.bottom - input.monitor.top).max(1) as u32;
+        let height_dp = (height_px as f32 / input.scale).round().max(120.0) as u32;
 
-        if reserve_appbar {
-            self.ensure_appbar(monitor, width_px);
+        if input.reserve_appbar {
+            self.ensure_appbar(input.monitor, width_px);
         } else {
             self.unregister_appbar();
         }
 
-        // Advance workspace pill heights: when composed, jump straight to the
-        // target height so the GPU gliding highlight animates at native Hz with
-        // zero 60 Hz full-bar CPU repaints.
-        let mut animating = false;
-        let ws_count = if wm_snap.workspaces.is_empty() {
-            5
-        } else {
-            wm_snap.workspaces.len()
-        };
         let ws_icons = self.workspace_icons();
-        for i in 0..ws_count {
-            let (id, active, occupied) = if let Some(info) = wm_snap.workspaces.get(i) {
-                (info.id, info.active, info.occupied)
-            } else {
-                ((i + 1) as u8, i == 0, false)
-            };
+        let animating = self.settle_workspace_heights(input, &ws_icons);
+
+        let (mem_pct, charging) = (input.system.mem_pct, input.system.charging);
+        let (hh, mm) = (input.clock.hour, input.clock.minute);
+        let key = BarKey {
+            monitor: (
+                input.monitor.left,
+                input.monitor.top,
+                input.monitor.right,
+                input.monitor.bottom,
+            ),
+            scale_bits: input.scale.to_bits(),
+            width_px,
+            snap: input.wm_snap.clone(),
+            scheme: input.scheme,
+            hovered: self.hovered,
+            clock: (hh, mm),
+            telemetry: (mem_pct, input.battery(), charging),
+            title: input.title.to_owned(),
+            tray: super::tray::generation(),
+            icons: input.icons,
+            locks: self.locks,
+            privacy: self.privacy.clone(),
+            window_icons: super::window_icons::generation(),
+            backdrop: backdrop::generation(),
+        };
+        if !animating && self.visible && self.last_key.as_ref() == Some(&key) {
+            return false;
+        }
+        self.last_key = Some(key);
+
+        self.clear_frame(input, width_px);
+        self.hits.clear();
+        let pill_w = input.width_dp.saturating_sub(12).max(24);
+        let cur_y = self.draw_logo(input, pill_w, 12);
+        let (cur_y, active_pill) = self.draw_workspaces(input, pill_w, cur_y, &ws_icons);
+        let cur_y = self.draw_layout_badge(input, pill_w, cur_y);
+
+        // ---- Bottom Cluster (anchored up from bottom edge) -----------------
+        let bot_y = height_dp as i32 - 12;
+        let bot_y = self.draw_power(input, pill_w, bot_y);
+        let bot_y = self.draw_status_icons(input, pill_w, bot_y);
+        let bot_y = self.draw_tray(input, pill_w, bot_y);
+        let bot_y = self.draw_telemetry(input, pill_w, bot_y);
+        let bot_y = self.draw_clock(input, pill_w, bot_y);
+
+        self.draw_title(input, pill_w, cur_y, bot_y);
+        self.present(input, active_pill);
+        animating
+    }
+
+    /// Advance workspace pill heights: when composed, jump straight to the
+    /// target height so the GPU gliding highlight animates at native Hz with
+    /// zero 60 Hz full-bar CPU repaints.
+    fn settle_workspace_heights(&mut self, input: &BarInput, ws_icons: &WorkspaceIcons) -> bool {
+        let mut animating = false;
+        for (id, active, occupied) in workspace_slots(input.wm_snap) {
             let icon_count = ws_icons.get(&id).map_or(0, Vec::len);
             let target_h = ws_base_height(active, occupied) + (icon_count as f32 * WS_ICON_STEP_DP);
             let entry = self.ws_heights.entry(id).or_insert(target_h);
@@ -613,40 +695,19 @@ impl VerticalBar {
                 }
             }
         }
+        animating
+    }
 
-        let bat_pct = if icons.battery { system.battery } else { None };
-        let (mem_pct, charging) = (system.mem_pct, system.charging);
-        let (hh, mm) = (clock.hour, clock.minute);
-        let key = BarKey {
-            monitor: (monitor.left, monitor.top, monitor.right, monitor.bottom),
-            scale_bits: scale.to_bits(),
-            width_px,
-            snap: wm_snap.clone(),
-            scheme,
-            hovered: self.hovered,
-            clock: (hh, mm),
-            telemetry: (mem_pct, bat_pct, charging),
-            title: title.to_owned(),
-            tray: super::tray::generation(),
-            icons,
-            locks: self.locks,
-            privacy: self.privacy.clone(),
-            window_icons: super::window_icons::generation(),
-            backdrop: backdrop::generation(),
-        };
-        if !animating && self.visible && self.last_key.as_ref() == Some(&key) {
-            return false;
-        }
-        self.last_key = Some(key);
-
-        // Prepare pixel buffer with Caelestia's opaque/translucent bar tint.
+    /// Prepare pixel buffer with Caelestia's opaque/translucent bar tint.
+    fn clear_frame(&mut self, input: &BarInput, width_px: u32) {
+        let height_px = (input.monitor.bottom - input.monitor.top).max(1) as u32;
         let total = (width_px as usize).saturating_mul(height_px as usize) * 4;
         self.frame.width = width_px;
         self.frame.height = height_px;
-        self.frame.scale = scale;
+        self.frame.scale = input.scale;
         self.frame.pixels_pbgra.resize(total, 0);
 
-        let bg = ui::tint(scheme, 236);
+        let bg = ui::tint(input.scheme, 236);
         let a_f = f32::from(bg[3]) / 255.0;
         let premul_bg = [
             (f32::from(bg[0]) * a_f).round() as u8,
@@ -657,308 +718,310 @@ impl VerticalBar {
         for px in self.frame.pixels_pbgra.chunks_exact_mut(4) {
             px.copy_from_slice(&premul_bg);
         }
+    }
 
-        self.hits.clear();
-        let pad_x = 6i32;
-        let pill_w = width_dp.saturating_sub(12).max(24);
-        let mut cur_y = 12i32;
+    /// Caelestia Logo / Launcher button
+    fn draw_logo(&mut self, input: &BarInput, pill_w: u32, mut cur_y: i32) -> i32 {
+        let h = 34u32;
+        let hovered = self.hovered == Some(HitTarget::Launcher);
+        let fill = if hovered {
+            input.scheme.selection
+        } else {
+            input.scheme.surface
+        };
+        let border = ui::CLEAR;
+        draw_rounded_rect(&mut self.frame, PAD_X, cur_y, pill_w, h, 12, fill, border);
+        ui::centred(
+            &mut self.frame,
+            "✦",
+            (PAD_X, cur_y, pill_w, h),
+            ui::ICON_ROW,
+            true,
+            input.scheme.accent,
+        );
+        self.hits.push(HitZone {
+            target: HitTarget::Launcher,
+            x: PAD_X,
+            y: cur_y,
+            w: pill_w,
+            h,
+        });
+        cur_y += h as i32 + 12;
+        cur_y
+    }
 
-        // 1. Caelestia Logo / Launcher button
-        {
-            let h = 34u32;
-            let hovered = self.hovered == Some(HitTarget::Launcher);
-            let fill = if hovered {
-                scheme.selection
-            } else {
-                scheme.surface
-            };
-            let border = ui::CLEAR;
-            draw_rounded_rect(&mut self.frame, pad_x, cur_y, pill_w, h, 12, fill, border);
-            ui::centred(
-                &mut self.frame,
-                "✦",
-                (pad_x, cur_y, pill_w, h),
-                ui::ICON_ROW,
-                true,
-                scheme.accent,
-            );
-            self.hits.push(HitZone {
-                target: HitTarget::Launcher,
-                x: pad_x,
-                y: cur_y,
-                w: pill_w,
-                h,
-            });
-            cur_y += h as i32 + 12;
+    /// Morphing Vertical Workspace Rail
+    fn draw_workspaces(
+        &mut self,
+        input: &BarInput,
+        pill_w: u32,
+        mut cur_y: i32,
+        ws_icons: &WorkspaceIcons,
+    ) -> (i32, Option<ActivePill>) {
+        let mut active_pill: Option<ActivePill> = None;
+        let slots = workspace_slots(input.wm_snap);
+        let inner_pad = 4i32;
+        let gap = 5i32;
+        let mut slot_specs: Vec<(u8, i32, u32, bool, bool)> = Vec::with_capacity(slots.len());
+        let mut y = cur_y + inner_pad;
+        for (id, active, occupied) in &slots {
+            let h = self.ws_heights.get(id).copied().unwrap_or(18.0).round() as u32;
+            slot_specs.push((*id, y, h, *active, *occupied));
+            y += h as i32 + gap;
         }
-
-        // 2. Morphing Vertical Workspace Rail
-        let mut active_pill: Option<(f32, f32, f32, f32, f32)> = None;
-        {
-            let inner_pad = 4i32;
-            let gap = 5i32;
-            let mut slot_specs: Vec<(u8, i32, u32, bool, bool)> = Vec::with_capacity(ws_count);
-            let mut y = cur_y + inner_pad;
-            for i in 0..ws_count {
-                let (id, active, occupied) = if let Some(info) = wm_snap.workspaces.get(i) {
-                    (info.id, info.active, info.occupied)
-                } else {
-                    ((i + 1) as u8, i == 0, false)
-                };
-                let h = self.ws_heights.get(&id).copied().unwrap_or(18.0).round() as u32;
-                slot_specs.push((id, y, h, active, occupied));
-                y += h as i32 + gap;
+        let rail_h = (y - gap + inner_pad - cur_y).max(24) as u32;
+        draw_rounded_rect(
+            &mut self.frame,
+            PAD_X,
+            cur_y,
+            pill_w,
+            rail_h,
+            pill_w / 2,
+            input.scheme.surface,
+            ui::CLEAR,
+        );
+        let inner_w = pill_w.saturating_sub(8).max(16);
+        let inner_x = PAD_X + ((pill_w - inner_w) / 2) as i32;
+        // A shown special workspace swaps the numbers for the list of
+        // special workspaces, as Caelestia's rail does.
+        let specials = if input.wm_snap.active_special_workspace.is_some() {
+            special_list(input.wm_snap)
+        } else {
+            Vec::new()
+        };
+        let slot_specs = if specials.is_empty() {
+            slot_specs
+        } else {
+            Vec::new()
+        };
+        for (i, name) in specials.iter().enumerate().take(usize::from(u8::MAX)) {
+            let target = HitTarget::Special(i as u8);
+            let sy = cur_y + inner_pad + i as i32 * 28;
+            if sy + 24 > cur_y + rail_h as i32 {
+                break;
             }
-            let rail_h = (y - gap + inner_pad - cur_y).max(24) as u32;
+            let shown = input.wm_snap.active_special_workspace.as_ref() == Some(name);
+            if shown {
+                active_pill = Some((
+                    inner_x as f32 * input.scale,
+                    sy as f32 * input.scale,
+                    inner_w as f32 * input.scale,
+                    24.0 * input.scale,
+                    (inner_w / 2).min(12) as f32 * input.scale,
+                ));
+            }
+            let fill = if shown {
+                input.scheme.accent
+            } else if self.hovered == Some(target) {
+                input.scheme.selection
+            } else {
+                input.scheme.raised
+            };
             draw_rounded_rect(
                 &mut self.frame,
-                pad_x,
-                cur_y,
-                pill_w,
-                rail_h,
-                pill_w / 2,
-                scheme.surface,
-                ui::CLEAR,
+                inner_x,
+                sy,
+                inner_w,
+                24,
+                (inner_w / 2).min(12),
+                fill,
+                [0; 4],
             );
-            let inner_w = pill_w.saturating_sub(8).max(16);
-            let inner_x = pad_x + ((pill_w - inner_w) / 2) as i32;
-            // A shown special workspace swaps the numbers for the list of
-            // special workspaces, as Caelestia's rail does.
-            let specials = if wm_snap.active_special_workspace.is_some() {
-                special_list(wm_snap)
+            let letter: String = name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().collect())
+                .unwrap_or_default();
+            let color = if shown {
+                input.scheme.on_accent
             } else {
-                Vec::new()
+                input.scheme.primary
             };
-            let slot_specs = if specials.is_empty() {
-                slot_specs
-            } else {
-                Vec::new()
-            };
-            for (i, name) in specials.iter().enumerate().take(usize::from(u8::MAX)) {
-                let target = HitTarget::Special(i as u8);
-                let sy = cur_y + inner_pad + i as i32 * 28;
-                if sy + 24 > cur_y + rail_h as i32 {
-                    break;
-                }
-                let shown = wm_snap.active_special_workspace.as_ref() == Some(name);
-                if shown {
-                    active_pill = Some((
-                        inner_x as f32 * scale,
-                        sy as f32 * scale,
-                        inner_w as f32 * scale,
-                        24.0 * scale,
-                        (inner_w / 2).min(12) as f32 * scale,
-                    ));
-                }
-                let fill = if shown {
-                    scheme.accent
-                } else if self.hovered == Some(target) {
-                    scheme.selection
+            ui::centred(
+                &mut self.frame,
+                &letter,
+                (inner_x, sy, inner_w, 24),
+                ui::CAPTION,
+                true,
+                color,
+            );
+            self.hits.push(HitZone {
+                target,
+                x: PAD_X,
+                y: sy,
+                w: pill_w,
+                h: 24,
+            });
+        }
+        for (id, sy, sh, active, occupied) in slot_specs {
+            if active {
+                active_pill = Some((
+                    inner_x as f32 * input.scale,
+                    sy as f32 * input.scale,
+                    inner_w as f32 * input.scale,
+                    sh as f32 * input.scale,
+                    (inner_w / 2).min(sh / 2) as f32 * input.scale,
+                ));
+            }
+            let hovered = self.hovered == Some(HitTarget::Workspace(id));
+            let fill = if active {
+                input.scheme.accent
+            } else if occupied {
+                if hovered {
+                    input.scheme.selection
                 } else {
-                    scheme.raised
-                };
+                    input.scheme.raised
+                }
+            } else if hovered {
+                input.scheme.raised
+            } else {
+                [0; 4]
+            };
+            let text_col = if active {
+                input.scheme.on_accent
+            } else if occupied {
+                input.scheme.primary
+            } else {
+                input.scheme.secondary
+            };
+            if fill[3] > 0 {
                 draw_rounded_rect(
                     &mut self.frame,
                     inner_x,
                     sy,
                     inner_w,
-                    24,
-                    (inner_w / 2).min(12),
+                    sh,
+                    (inner_w / 2).min(sh / 2),
                     fill,
                     [0; 4],
                 );
-                let letter: String = name
-                    .chars()
-                    .next()
-                    .map(|c| c.to_uppercase().collect())
-                    .unwrap_or_default();
-                let color = if shown {
-                    scheme.on_accent
-                } else {
-                    scheme.primary
-                };
-                ui::centred(
-                    &mut self.frame,
-                    &letter,
-                    (inner_x, sy, inner_w, 24),
-                    ui::CAPTION,
-                    true,
-                    color,
-                );
-                self.hits.push(HitZone {
-                    target,
-                    x: pad_x,
-                    y: sy,
-                    w: pill_w,
-                    h: 24,
-                });
             }
-            for (id, sy, sh, active, occupied) in slot_specs {
-                if active {
-                    active_pill = Some((
-                        inner_x as f32 * scale,
-                        sy as f32 * scale,
-                        inner_w as f32 * scale,
-                        sh as f32 * scale,
-                        (inner_w / 2).min(sh / 2) as f32 * scale,
-                    ));
+            let number_h = (ws_base_height(active, occupied) as u32).min(sh);
+            ui::centred(
+                &mut self.frame,
+                &id.to_string(),
+                (inner_x, sy, inner_w, number_h),
+                ui::CAPTION,
+                active || occupied,
+                text_col,
+            );
+            // App icons below the number, those that fit while the pill grows.
+            let icon_x = inner_x + (inner_w as i32 - WS_ICON_DP as i32) / 2;
+            let mut iy = sy + number_h as i32;
+            for icon in ws_icons.get(&id).into_iter().flatten() {
+                if iy + WS_ICON_DP as i32 > sy + sh as i32 {
+                    break;
                 }
-                let hovered = self.hovered == Some(HitTarget::Workspace(id));
-                let fill = if active {
-                    scheme.accent
-                } else if occupied {
-                    if hovered {
-                        scheme.selection
-                    } else {
-                        scheme.raised
-                    }
-                } else if hovered {
-                    scheme.raised
-                } else {
-                    [0; 4]
-                };
-                let text_col = if active {
-                    scheme.on_accent
-                } else if occupied {
-                    scheme.primary
-                } else {
-                    scheme.secondary
-                };
-                if fill[3] > 0 {
-                    draw_rounded_rect(
-                        &mut self.frame,
-                        inner_x,
-                        sy,
-                        inner_w,
-                        sh,
-                        (inner_w / 2).min(sh / 2),
-                        fill,
-                        [0; 4],
-                    );
-                }
-                let number_h = (ws_base_height(active, occupied) as u32).min(sh);
-                ui::centred(
+                crate::animation::notch::blit_scaled(
                     &mut self.frame,
-                    &id.to_string(),
-                    (inner_x, sy, inner_w, number_h),
-                    ui::CAPTION,
-                    active || occupied,
-                    text_col,
+                    icon,
+                    icon_x,
+                    iy,
+                    WS_ICON_DP,
+                    WS_ICON_DP,
                 );
-                // App icons below the number, those that fit while the pill grows.
-                let icon_x = inner_x + (inner_w as i32 - WS_ICON_DP as i32) / 2;
-                let mut iy = sy + number_h as i32;
-                for icon in ws_icons.get(&id).into_iter().flatten() {
-                    if iy + WS_ICON_DP as i32 > sy + sh as i32 {
-                        break;
-                    }
-                    crate::animation::notch::blit_scaled(
-                        &mut self.frame,
-                        icon,
-                        icon_x,
-                        iy,
-                        WS_ICON_DP,
-                        WS_ICON_DP,
-                    );
-                    iy += WS_ICON_STEP_DP as i32;
-                }
-                self.hits.push(HitZone {
-                    target: HitTarget::Workspace(id),
-                    x: pad_x,
-                    y: sy,
-                    w: pill_w,
-                    h: sh,
-                });
+                iy += WS_ICON_STEP_DP as i32;
             }
-            cur_y += rail_h as i32 + 10;
+            self.hits.push(HitZone {
+                target: HitTarget::Workspace(id),
+                x: PAD_X,
+                y: sy,
+                w: pill_w,
+                h: sh,
+            });
         }
+        cur_y += rail_h as i32 + 10;
+        (cur_y, active_pill)
+    }
 
-        // 3. Hyprland Layout Mode Badge
-        if wm_snap.enabled {
+    /// Hyprland Layout Mode Badge
+    fn draw_layout_badge(&mut self, input: &BarInput, pill_w: u32, mut cur_y: i32) -> i32 {
+        if input.wm_snap.enabled {
             let h = 26u32;
-            let badge = if wm_snap.focused_floating {
+            let badge = if input.wm_snap.focused_floating {
                 "FLT"
             } else {
-                wm_snap.active_layout.badge()
+                input.wm_snap.active_layout.badge()
             };
             let hovered = self.hovered == Some(HitTarget::Layout);
             draw_rounded_rect(
                 &mut self.frame,
-                pad_x,
+                PAD_X,
                 cur_y,
                 pill_w,
                 h,
                 10,
                 if hovered {
-                    scheme.accent
+                    input.scheme.accent
                 } else {
-                    scheme.selection
+                    input.scheme.selection
                 },
                 ui::CLEAR,
             );
             ui::centred(
                 &mut self.frame,
                 badge,
-                (pad_x, cur_y, pill_w, h),
+                (PAD_X, cur_y, pill_w, h),
                 ui::CAPTION,
                 true,
                 if hovered {
-                    scheme.on_accent
+                    input.scheme.on_accent
                 } else {
-                    scheme.accent
+                    input.scheme.accent
                 },
             );
             self.hits.push(HitZone {
                 target: HitTarget::Layout,
-                x: pad_x,
+                x: PAD_X,
                 y: cur_y,
                 w: pill_w,
                 h,
             });
             cur_y += h as i32 + 10;
         }
+        cur_y
+    }
 
-        // ---- Bottom Cluster (anchored up from bottom edge) -----------------
-        let mut bot_y = height_dp as i32 - 12;
+    /// Power / Lock button
+    fn draw_power(&mut self, input: &BarInput, pill_w: u32, mut bot_y: i32) -> i32 {
+        let h = 32u32;
+        bot_y -= h as i32;
+        let hovered = self.hovered == Some(HitTarget::Power);
+        draw_rounded_rect(
+            &mut self.frame,
+            PAD_X,
+            bot_y,
+            pill_w,
+            h,
+            12,
+            if hovered {
+                input.scheme.selection
+            } else {
+                input.scheme.surface
+            },
+            ui::CLEAR,
+        );
+        ui::centred(
+            &mut self.frame,
+            icon::POWER,
+            (PAD_X, bot_y, pill_w, h),
+            ui::ICON,
+            false,
+            ui::danger(input.scheme),
+        );
+        self.hits.push(HitZone {
+            target: HitTarget::Power,
+            x: PAD_X,
+            y: bot_y,
+            w: pill_w,
+            h,
+        });
+        bot_y -= 10;
+        bot_y
+    }
 
-        // 4. Power / Lock button
-        {
-            let h = 32u32;
-            bot_y -= h as i32;
-            let hovered = self.hovered == Some(HitTarget::Power);
-            draw_rounded_rect(
-                &mut self.frame,
-                pad_x,
-                bot_y,
-                pill_w,
-                h,
-                12,
-                if hovered {
-                    scheme.selection
-                } else {
-                    scheme.surface
-                },
-                ui::CLEAR,
-            );
-            ui::centred(
-                &mut self.frame,
-                icon::POWER,
-                (pad_x, bot_y, pill_w, h),
-                ui::ICON,
-                false,
-                ui::danger(scheme),
-            );
-            self.hits.push(HitZone {
-                target: HitTarget::Power,
-                x: pad_x,
-                y: bot_y,
-                w: pill_w,
-                h,
-            });
-            bot_y -= 10;
-        }
-
-        // 4b. Status icons (privacy dot, lock keys, sound, network)
+    /// Status icons (privacy dot, lock keys, sound, network)
+    fn draw_status_icons(&mut self, input: &BarInput, pill_w: u32, mut bot_y: i32) -> i32 {
         let (caps, num) = self.locks;
         let has_mic = !self.privacy.microphone.is_empty();
         let has_cam = !self.privacy.camera.is_empty();
@@ -973,19 +1036,29 @@ impl VerticalBar {
                     [95, 210, 65, 255]
                 },
             ),
-            (icons.lock_status && caps, None, "\u{21EA}", scheme.primary),
-            (icons.lock_status && num, None, "\u{2460}", scheme.primary),
             (
-                icons.audio,
-                Some(HitTarget::Sound),
-                icon::VOLUME,
-                scheme.primary,
+                input.icons.lock_status && caps,
+                None,
+                "\u{21EA}",
+                input.scheme.primary,
             ),
             (
-                icons.network,
+                input.icons.lock_status && num,
+                None,
+                "\u{2460}",
+                input.scheme.primary,
+            ),
+            (
+                input.icons.audio,
+                Some(HitTarget::Sound),
+                icon::VOLUME,
+                input.scheme.primary,
+            ),
+            (
+                input.icons.network,
                 Some(HitTarget::Network),
                 icon::WIFI,
-                scheme.primary,
+                input.scheme.primary,
             ),
         ]
         .into_iter()
@@ -997,12 +1070,12 @@ impl VerticalBar {
             bot_y -= h as i32;
             draw_rounded_rect(
                 &mut self.frame,
-                pad_x,
+                PAD_X,
                 bot_y,
                 pill_w,
                 h,
                 12,
-                scheme.surface,
+                input.scheme.surface,
                 ui::CLEAR,
             );
             for (i, (target, glyph, ink)) in rows.into_iter().enumerate() {
@@ -1010,19 +1083,19 @@ impl VerticalBar {
                 if target.is_some() && self.hovered == target {
                     draw_rounded_rect(
                         &mut self.frame,
-                        pad_x + 3,
+                        PAD_X + 3,
                         y,
                         pill_w - 6,
                         row_h as u32,
                         9,
-                        scheme.selection,
+                        input.scheme.selection,
                         ui::CLEAR,
                     );
                 }
                 ui::centred(
                     &mut self.frame,
                     glyph,
-                    (pad_x, y, pill_w, row_h as u32),
+                    (PAD_X, y, pill_w, row_h as u32),
                     ui::ICON,
                     false,
                     ink,
@@ -1030,7 +1103,7 @@ impl VerticalBar {
                 if let Some(target) = target {
                     self.hits.push(HitZone {
                         target,
-                        x: pad_x,
+                        x: PAD_X,
                         y,
                         w: pill_w,
                         h: row_h as u32,
@@ -1039,224 +1112,242 @@ impl VerticalBar {
             }
             bot_y -= 10;
         }
+        bot_y
+    }
 
-        // 4c. System tray, one icon per row, as in Caelestia's bar.
-        {
-            let row_h = 24i32;
-            let icon_dp = 18u32;
-            let mut shown: Vec<(usize, i32)> = Vec::new();
-            let mut count = 0usize;
-            super::tray::for_each_visible(|_, _, _| count += 1);
-            let rows = count.min(MAX_TRAY_ROWS);
-            if rows > 0 {
-                let h = (rows as i32 * row_h + 8) as u32;
-                bot_y -= h as i32;
-                draw_rounded_rect(
-                    &mut self.frame,
-                    pad_x,
-                    bot_y,
-                    pill_w,
-                    h,
-                    12,
-                    scheme.surface,
-                    ui::CLEAR,
-                );
-                let frame = &mut self.frame;
-                let hovered = self.hovered;
-                let icon_x = pad_x + (pill_w as i32 - icon_dp as i32) / 2;
-                super::tray::for_each_visible(|index, image, _tip| {
-                    if shown.len() >= rows {
-                        return;
-                    }
-                    let y = bot_y + 4 + shown.len() as i32 * row_h;
-                    if hovered == Some(HitTarget::Tray(index as u16)) {
-                        draw_rounded_rect(
-                            frame,
-                            pad_x + 3,
-                            y,
-                            pill_w - 6,
-                            row_h as u32,
-                            9,
-                            scheme.selection,
-                            ui::CLEAR,
-                        );
-                    }
-                    let top = y + (row_h - icon_dp as i32) / 2;
-                    crate::animation::notch::blit_scaled(
-                        frame, image, icon_x, top, icon_dp, icon_dp,
-                    );
-                    shown.push((index, y));
-                });
-                for (index, y) in shown {
-                    self.hits.push(HitZone {
-                        target: HitTarget::Tray(index as u16),
-                        x: pad_x,
-                        y,
-                        w: pill_w,
-                        h: row_h as u32,
-                    });
+    /// System tray, one icon per row, as in Caelestia's bar.
+    fn draw_tray(&mut self, input: &BarInput, pill_w: u32, mut bot_y: i32) -> i32 {
+        let row_h = 24i32;
+        let icon_dp = 18u32;
+        let mut shown: Vec<(usize, i32)> = Vec::new();
+        let mut count = 0usize;
+        super::tray::for_each_visible(|_, _, _| count += 1);
+        let rows = count.min(MAX_TRAY_ROWS);
+        if rows > 0 {
+            let h = (rows as i32 * row_h + 8) as u32;
+            bot_y -= h as i32;
+            draw_rounded_rect(
+                &mut self.frame,
+                PAD_X,
+                bot_y,
+                pill_w,
+                h,
+                12,
+                input.scheme.surface,
+                ui::CLEAR,
+            );
+            let frame = &mut self.frame;
+            let hovered = self.hovered;
+            let icon_x = PAD_X + (pill_w as i32 - icon_dp as i32) / 2;
+            super::tray::for_each_visible(|index, image, _tip| {
+                if shown.len() >= rows {
+                    return;
                 }
-                bot_y -= 10;
-            }
-        }
-
-        // 5. Compact System Telemetry Pill (RAM + Battery)
-        {
-            let h = if bat_pct.is_some() { 80u32 } else { 42u32 };
-            bot_y -= h as i32;
-            let hovered = self.hovered == Some(HitTarget::System);
-            draw_rounded_rect(
-                &mut self.frame,
-                pad_x,
-                bot_y,
-                pill_w,
-                h,
-                12,
-                if hovered {
-                    scheme.raised
-                } else {
-                    scheme.surface
-                },
-                ui::CLEAR,
-            );
-            ui::centred(
-                &mut self.frame,
-                &format!("{mem_pct}%"),
-                (pad_x, bot_y + 21, pill_w, 16),
-                ui::CAPTION,
-                false,
-                scheme.primary,
-            );
-            ui::centred(
-                &mut self.frame,
-                icon::MEMORY,
-                (pad_x, bot_y + 6, pill_w, 16),
-                ui::ICON,
-                false,
-                scheme.accent_secondary,
-            );
-            if let Some(pct) = bat_pct {
-                let bat_col = if pct <= 15 && !charging {
-                    ui::danger(scheme)
-                } else if charging {
-                    scheme.accent
-                } else {
-                    scheme.primary
-                };
-                ui::centred(
-                    &mut self.frame,
-                    &format!("{pct}%"),
-                    (pad_x, bot_y + 58, pill_w, 16),
-                    ui::CAPTION,
-                    false,
-                    bat_col,
-                );
-                ui::centred(
-                    &mut self.frame,
-                    icon::BATTERY,
-                    (pad_x, bot_y + 43, pill_w, 16),
-                    ui::ICON,
-                    false,
-                    bat_col,
-                );
-            }
-            self.hits.push(HitZone {
-                target: HitTarget::System,
-                x: pad_x,
-                y: bot_y,
-                w: pill_w,
-                h,
-            });
-            bot_y -= 10;
-        }
-
-        // 6. Iconic Stacked Vertical Clock (`HH` / `MM`)
-        {
-            let h = 46u32;
-            bot_y -= h as i32;
-            let hovered = self.hovered == Some(HitTarget::Clock);
-            draw_rounded_rect(
-                &mut self.frame,
-                pad_x,
-                bot_y,
-                pill_w,
-                h,
-                12,
-                if hovered {
-                    scheme.raised
-                } else {
-                    scheme.surface
-                },
-                ui::CLEAR,
-            );
-            ui::centred(
-                &mut self.frame,
-                &format!("{hh:02}"),
-                (pad_x, bot_y + 3, pill_w, 20),
-                ui::TITLE,
-                true,
-                scheme.primary,
-            );
-            ui::centred(
-                &mut self.frame,
-                &format!("{mm:02}"),
-                (pad_x, bot_y + 22, pill_w, 20),
-                ui::TITLE,
-                true,
-                scheme.accent,
-            );
-            self.hits.push(HitZone {
-                target: HitTarget::Clock,
-                x: pad_x,
-                y: bot_y,
-                w: pill_w,
-                h,
-            });
-        }
-
-        // 7. Active window title, read top to bottom in the space between the
-        // top and bottom clusters, as in Caelestia's bar.
-        {
-            let icon_h = 22i32;
-            let len_dp = bot_y - 10 - (cur_y + icon_h + 4);
-            if len_dp >= 40 {
-                if self.hovered == Some(HitTarget::Title) {
-                    let h = (icon_h + 4 + len_dp) as u32;
+                let y = bot_y + 4 + shown.len() as i32 * row_h;
+                if hovered == Some(HitTarget::Tray(index as u16)) {
                     draw_rounded_rect(
-                        &mut self.frame,
-                        pad_x,
-                        cur_y,
-                        pill_w,
-                        h,
-                        12,
-                        scheme.raised,
+                        frame,
+                        PAD_X + 3,
+                        y,
+                        pill_w - 6,
+                        row_h as u32,
+                        9,
+                        input.scheme.selection,
                         ui::CLEAR,
                     );
                 }
-                ui::centred(
-                    &mut self.frame,
-                    icon::WINDOW,
-                    (pad_x, cur_y, pill_w, icon_h as u32),
-                    ui::ICON,
-                    false,
-                    scheme.primary,
-                );
-                let text = if title.is_empty() { "Desktop" } else { title };
-                let x = pad_x + (pill_w as i32 - TITLE_LINE_DP as i32) / 2;
-                let y = cur_y + icon_h + 4;
-                draw_vertical_title(&mut self.frame, text, (x, y), len_dp as u32, scheme.primary);
+                let top = y + (row_h - icon_dp as i32) / 2;
+                crate::animation::notch::blit_scaled(frame, image, icon_x, top, icon_dp, icon_dp);
+                shown.push((index, y));
+            });
+            for (index, y) in shown {
                 self.hits.push(HitZone {
-                    target: HitTarget::Title,
-                    x: pad_x,
-                    y: cur_y,
+                    target: HitTarget::Tray(index as u16),
+                    x: PAD_X,
+                    y,
                     w: pill_w,
-                    h: (icon_h + 4 + len_dp) as u32,
+                    h: row_h as u32,
                 });
             }
+            bot_y -= 10;
         }
+        bot_y
+    }
 
-        let origin = (monitor.left, monitor.top);
-        backdrop::under_wallpaper(&mut self.frame, origin, monitor);
+    /// Compact System Telemetry Pill (RAM + Battery)
+    fn draw_telemetry(&mut self, input: &BarInput, pill_w: u32, mut bot_y: i32) -> i32 {
+        let bat_pct = input.battery();
+        let mem_pct = input.system.mem_pct;
+        let charging = input.system.charging;
+        let h = if bat_pct.is_some() { 80u32 } else { 42u32 };
+        bot_y -= h as i32;
+        let hovered = self.hovered == Some(HitTarget::System);
+        draw_rounded_rect(
+            &mut self.frame,
+            PAD_X,
+            bot_y,
+            pill_w,
+            h,
+            12,
+            if hovered {
+                input.scheme.raised
+            } else {
+                input.scheme.surface
+            },
+            ui::CLEAR,
+        );
+        ui::centred(
+            &mut self.frame,
+            &format!("{mem_pct}%"),
+            (PAD_X, bot_y + 21, pill_w, 16),
+            ui::CAPTION,
+            false,
+            input.scheme.primary,
+        );
+        ui::centred(
+            &mut self.frame,
+            icon::MEMORY,
+            (PAD_X, bot_y + 6, pill_w, 16),
+            ui::ICON,
+            false,
+            input.scheme.accent_secondary,
+        );
+        if let Some(pct) = bat_pct {
+            let bat_col = if pct <= 15 && !charging {
+                ui::danger(input.scheme)
+            } else if charging {
+                input.scheme.accent
+            } else {
+                input.scheme.primary
+            };
+            ui::centred(
+                &mut self.frame,
+                &format!("{pct}%"),
+                (PAD_X, bot_y + 58, pill_w, 16),
+                ui::CAPTION,
+                false,
+                bat_col,
+            );
+            ui::centred(
+                &mut self.frame,
+                icon::BATTERY,
+                (PAD_X, bot_y + 43, pill_w, 16),
+                ui::ICON,
+                false,
+                bat_col,
+            );
+        }
+        self.hits.push(HitZone {
+            target: HitTarget::System,
+            x: PAD_X,
+            y: bot_y,
+            w: pill_w,
+            h,
+        });
+        bot_y -= 10;
+        bot_y
+    }
+
+    /// Iconic Stacked Vertical Clock (`HH` / `MM`)
+    fn draw_clock(&mut self, input: &BarInput, pill_w: u32, mut bot_y: i32) -> i32 {
+        let (hh, mm) = (input.clock.hour, input.clock.minute);
+        let h = 46u32;
+        bot_y -= h as i32;
+        let hovered = self.hovered == Some(HitTarget::Clock);
+        draw_rounded_rect(
+            &mut self.frame,
+            PAD_X,
+            bot_y,
+            pill_w,
+            h,
+            12,
+            if hovered {
+                input.scheme.raised
+            } else {
+                input.scheme.surface
+            },
+            ui::CLEAR,
+        );
+        ui::centred(
+            &mut self.frame,
+            &format!("{hh:02}"),
+            (PAD_X, bot_y + 3, pill_w, 20),
+            ui::TITLE,
+            true,
+            input.scheme.primary,
+        );
+        ui::centred(
+            &mut self.frame,
+            &format!("{mm:02}"),
+            (PAD_X, bot_y + 22, pill_w, 20),
+            ui::TITLE,
+            true,
+            input.scheme.accent,
+        );
+        self.hits.push(HitZone {
+            target: HitTarget::Clock,
+            x: PAD_X,
+            y: bot_y,
+            w: pill_w,
+            h,
+        });
+        bot_y
+    }
+
+    /// Active window title, read top to bottom in the space between the
+    /// top and bottom clusters, as in Caelestia's bar.
+    fn draw_title(&mut self, input: &BarInput, pill_w: u32, cur_y: i32, bot_y: i32) {
+        let icon_h = 22i32;
+        let len_dp = bot_y - 10 - (cur_y + icon_h + 4);
+        if len_dp >= 40 {
+            if self.hovered == Some(HitTarget::Title) {
+                let h = (icon_h + 4 + len_dp) as u32;
+                draw_rounded_rect(
+                    &mut self.frame,
+                    PAD_X,
+                    cur_y,
+                    pill_w,
+                    h,
+                    12,
+                    input.scheme.raised,
+                    ui::CLEAR,
+                );
+            }
+            ui::centred(
+                &mut self.frame,
+                icon::WINDOW,
+                (PAD_X, cur_y, pill_w, icon_h as u32),
+                ui::ICON,
+                false,
+                input.scheme.primary,
+            );
+            let text = if input.title.is_empty() {
+                "Desktop"
+            } else {
+                input.title
+            };
+            let x = PAD_X + (pill_w as i32 - TITLE_LINE_DP as i32) / 2;
+            let y = cur_y + icon_h + 4;
+            draw_vertical_title(
+                &mut self.frame,
+                text,
+                (x, y),
+                len_dp as u32,
+                input.scheme.primary,
+            );
+            self.hits.push(HitZone {
+                target: HitTarget::Title,
+                x: PAD_X,
+                y: cur_y,
+                w: pill_w,
+                h: (icon_h + 4 + len_dp) as u32,
+            });
+        }
+    }
+
+    fn present(&mut self, input: &BarInput, active_pill: Option<ActivePill>) {
+        let origin = (input.monitor.left, input.monitor.top);
+        backdrop::under_wallpaper(&mut self.frame, origin, input.monitor);
         if let Some(panel) = self.composed.as_mut() {
             crate::runtime::log_draw_result(panel.upload_with_backdrop(
                 self.hwnd,
@@ -1266,7 +1357,7 @@ impl VerticalBar {
                 false,
                 false,
             ));
-            let [b, g, r, _] = scheme.accent;
+            let [b, g, r, _] = input.scheme.accent;
             let (rect, radius) = match active_pill {
                 Some((x, y, w, h, rad)) => (Some((x, y, w, h)), rad),
                 None => (None, 0.0),
@@ -1276,10 +1367,10 @@ impl VerticalBar {
                 radius,
                 [b, g, r, 40],
                 [b, g, r, 210],
-                (1.5 * scale).max(1.0),
+                (1.5 * input.scale).max(1.0),
             );
             self.visible = true;
-            return animating;
+            return;
         }
         let _ = present_layered(self.hwnd, &self.frame, origin, 255);
         if !self.visible {
@@ -1297,7 +1388,6 @@ impl VerticalBar {
             }
             self.visible = true;
         }
-        animating
     }
 }
 

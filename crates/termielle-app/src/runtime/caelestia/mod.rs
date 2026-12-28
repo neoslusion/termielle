@@ -988,19 +988,19 @@ impl Shell {
             );
             c.bar.set_scroll(p.bar_scroll);
             c.bar.set_workspace_windows(p.workspace_windows);
-            anim |= c.bar.render(
-                suppressed,
-                p.reserve_space,
-                m.rect,
-                m.scale,
-                p.bar_width,
-                &monitor_view(&s.wm, shown.iter().find(|x| x.id == c.id)),
-                s.scheme,
-                s.clock,
-                s.system,
-                &s.active.title,
-                p.status_icons,
-            );
+            anim |= c.bar.render(&bar::BarInput {
+                fullscreen_suppressed: suppressed,
+                reserve_appbar: p.reserve_space,
+                monitor: m.rect,
+                scale: m.scale,
+                width_dp: p.bar_width,
+                wm_snap: &monitor_view(&s.wm, shown.iter().find(|x| x.id == c.id)),
+                scheme: s.scheme,
+                clock: s.clock,
+                system: s.system,
+                title: &s.active.title,
+                icons: p.status_icons,
+            });
         }
         anim
     }
@@ -1420,19 +1420,19 @@ impl Shell {
                 bar.set_workspace_windows(p.workspace_windows);
                 bar.set_monitor(primary.map(|m| m.id));
                 notifications::set_dnd_toast(p.status_toasts.dnd);
-                bar.render(
-                    suppressed,
-                    p.reserve_space,
-                    s.monitor,
-                    s.scale,
-                    p.bar_width,
-                    &monitor_view(&s.wm, primary),
-                    s.scheme,
-                    s.clock,
-                    s.system,
-                    &s.active.title,
-                    p.status_icons,
-                )
+                bar.render(&bar::BarInput {
+                    fullscreen_suppressed: suppressed,
+                    reserve_appbar: p.reserve_space,
+                    monitor: s.monitor,
+                    scale: s.scale,
+                    width_dp: p.bar_width,
+                    wm_snap: &monitor_view(&s.wm, primary),
+                    scheme: s.scheme,
+                    clock: s.clock,
+                    system: s.system,
+                    title: &s.active.title,
+                    icons: p.status_icons,
+                })
             });
         let drawer = Changes::SCREEN | Changes::FULLSCREEN | Changes::SCHEME;
         if let Some(d) = self.dash.as_mut() {
@@ -2729,19 +2729,19 @@ impl Shell {
         let p = &self.params;
         let s = &self.services;
         if let Some(bar) = self.vbar.as_mut() {
-            any_anim |= bar.render(
-                suppressed,
-                p.reserve_space,
-                s.monitor,
-                s.scale,
-                p.bar_width,
-                &monitor_view(&s.wm, shown.iter().find(|m| m.primary)),
-                s.scheme,
-                s.clock,
-                s.system,
-                &s.active.title,
-                p.status_icons,
-            );
+            any_anim |= bar.render(&bar::BarInput {
+                fullscreen_suppressed: suppressed,
+                reserve_appbar: p.reserve_space,
+                monitor: s.monitor,
+                scale: s.scale,
+                width_dp: p.bar_width,
+                wm_snap: &monitor_view(&s.wm, shown.iter().find(|m| m.primary)),
+                scheme: s.scheme,
+                clock: s.clock,
+                system: s.system,
+                title: &s.active.title,
+                icons: p.status_icons,
+            });
         }
         if !any_anim && self.anim_timer != 0 {
             unsafe {
