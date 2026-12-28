@@ -9,7 +9,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, SetCursor, WHEEL_DELTA, WM_APP,
-    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_SETCURSOR,
 };
 use windows::core::{PCWSTR, w};
 
@@ -55,14 +56,6 @@ fn push_event(ev: SidebarEvent) {
     INPUT.with(|q| q.push(ev));
 }
 
-fn point(lparam: LPARAM) -> (i32, i32) {
-    let v = lparam.0 as usize;
-    (
-        i32::from(v as u16 as i16),
-        i32::from((v >> 16) as u16 as i16),
-    )
-}
-
 unsafe extern "system" fn sidebar_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -70,6 +63,12 @@ unsafe extern "system" fn sidebar_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_NCHITTEST => {
+            if let Some(hit) = super::compose::hit_test_shadow(hwnd, lparam) {
+                return hit;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_SETCURSOR => {
             if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
@@ -85,7 +84,7 @@ unsafe extern "system" fn sidebar_wndproc(
         }
         WM_MOUSEMOVE => {
             INPUT.with(|q| q.track_leave(hwnd));
-            let (x, y) = point(lparam);
+            let (x, y) = super::compose::content_xy(hwnd, lparam);
             push_event(SidebarEvent::Hover(x, y));
             LRESULT(0)
         }
@@ -94,7 +93,7 @@ unsafe extern "system" fn sidebar_wndproc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let (x, y) = point(lparam);
+            let (x, y) = super::compose::content_xy(hwnd, lparam);
             push_event(SidebarEvent::Click(x, y));
             LRESULT(0)
         }
@@ -111,6 +110,7 @@ unsafe extern "system" fn sidebar_wndproc(
 enum Target {
     Dnd,
     ClearAll,
+    Open(u64),
     Close(u64),
 }
 
@@ -244,6 +244,10 @@ impl SidebarDrawer {
                     super::clear_notifications();
                     true
                 }
+                Some(Target::Open(id)) => {
+                    notifications::open_notification(id);
+                    true
+                }
                 Some(Target::Close(id)) => {
                     notifications::dismiss_notification(id);
                     true
@@ -256,6 +260,7 @@ impl SidebarDrawer {
     fn hit_at(&self, x: i32, y: i32) -> Option<Target> {
         self.hits
             .iter()
+            .rev()
             .find(|h| x >= h.x && y >= h.y && x < h.x + h.w && y < h.y + h.h)
             .map(|h| h.target)
     }
@@ -425,7 +430,28 @@ impl SidebarDrawer {
             (PAD, y, inner_w, CARD_H as u32),
             scheme,
         );
-        let text_x = PAD + 12;
+        self.hits.push(Hit {
+            target: Target::Open(item.id),
+            x: PAD,
+            y,
+            w: inner_w as i32,
+            h: CARD_H,
+        });
+        let mut text_x = PAD + 12;
+        if let Some(avatar) = item.avatar.as_ref() {
+            crate::animation::notch::blit_rounded_pixels(
+                &mut self.win.frame,
+                &avatar.pixels_pbgra,
+                avatar.width,
+                avatar.height,
+                PAD + 10,
+                y + 12,
+                34,
+                34,
+                8,
+            );
+            text_x += 40;
+        }
         let close_x = PAD + inner_w as i32 - 8 - CLOSE_DP;
         let time_w = 40;
         let title_w = (close_x - 6 - time_w - text_x).max(0) as u32;

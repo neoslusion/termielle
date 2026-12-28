@@ -403,34 +403,82 @@ pub fn scheme_from_hue(hue_deg: f32, light: bool) -> CaelestiaScheme {
     let h = hue_deg.rem_euclid(360.0);
     let h_secondary = (h + 34.0).rem_euclid(360.0);
     if light {
+        let bar_tint = oklch_to_bgra(0.95, 0.015, h, 228);
         CaelestiaScheme {
-            bar_tint: oklch_to_bgra(0.95, 0.015, h, 228),
+            bar_tint,
             surface: oklch_to_bgra(0.91, 0.022, h, 236),
             raised: oklch_to_bgra(0.86, 0.032, h, 248),
             border: oklch_to_bgra(0.45, 0.070, h, 56),
             hover_border: oklch_to_bgra(0.45, 0.100, h, 118),
             primary: oklch_to_bgra(0.20, 0.020, h, 255),
             secondary: oklch_to_bgra(0.44, 0.035, h, 255),
-            accent: oklch_to_bgra(0.52, 0.155, h, 255),
-            accent_secondary: oklch_to_bgra(0.56, 0.145, h_secondary, 255),
+            accent: ensure_contrast(
+                oklch_to_bgra(0.52, 0.155, h, 255),
+                bar_tint,
+                4.5,
+                [0, 0, 0, 255],
+            ),
+            accent_secondary: ensure_contrast(
+                oklch_to_bgra(0.56, 0.145, h_secondary, 255),
+                bar_tint,
+                4.5,
+                [0, 0, 0, 255],
+            ),
             selection: oklch_to_bgra(0.84, 0.075, h, 240),
             on_accent: oklch_to_bgra(0.98, 0.010, h, 255),
         }
     } else {
+        let bar_tint = oklch_to_bgra(0.16, 0.024, h, 218);
         CaelestiaScheme {
-            bar_tint: oklch_to_bgra(0.16, 0.024, h, 218),
+            bar_tint,
             surface: oklch_to_bgra(0.22, 0.030, h, 232),
             raised: oklch_to_bgra(0.29, 0.044, h, 246),
             border: oklch_to_bgra(0.75, 0.095, h, 56),
             hover_border: oklch_to_bgra(0.80, 0.125, h, 128),
             primary: oklch_to_bgra(0.94, 0.014, h, 255),
             secondary: oklch_to_bgra(0.76, 0.036, h, 255),
-            accent: oklch_to_bgra(0.79, 0.145, h, 255),
-            accent_secondary: oklch_to_bgra(0.76, 0.135, h_secondary, 255),
+            accent: ensure_contrast(
+                oklch_to_bgra(0.79, 0.145, h, 255),
+                bar_tint,
+                5.0,
+                [255, 255, 255, 255],
+            ),
+            accent_secondary: ensure_contrast(
+                oklch_to_bgra(0.76, 0.135, h_secondary, 255),
+                bar_tint,
+                5.0,
+                [255, 255, 255, 255],
+            ),
             selection: oklch_to_bgra(0.35, 0.088, h, 240),
             on_accent: oklch_to_bgra(0.18, 0.035, h, 255),
         }
     }
+}
+
+fn relative_luminance([b, g, r, _]: [u8; 4]) -> f32 {
+    let ch = |v: u8| srgb_to_linear(f32::from(v) / 255.0);
+    0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+}
+
+fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Nudges `color` toward `toward` until it reaches `min_ratio` WCAG contrast
+/// against `bg` (adapted from Smooth's `color::readable`).
+fn ensure_contrast(mut color: [u8; 4], bg: [u8; 4], min_ratio: f32, toward: [u8; 4]) -> [u8; 4] {
+    for _ in 0..8 {
+        if contrast_ratio(color, bg) >= min_ratio {
+            break;
+        }
+        for i in 0..3 {
+            let v = f32::from(color[i]) + (f32::from(toward[i]) - f32::from(color[i])) * 0.08;
+            color[i] = v.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    color
 }
 
 // ---- OKLCH / sRGB math (Bjorn Ottosson's OKLab) ---------------------------
@@ -563,5 +611,29 @@ mod tests {
             gray.extend_from_slice(&[120, 120, 120, 255]);
         }
         assert!(extract_dominant_hue(&gray).is_none());
+    }
+
+    #[test]
+    fn scheme_accents_meet_wcag_contrast_targets() {
+        for hue in [240.0, 265.0, 290.0, 30.0] {
+            let dark = scheme_from_hue(hue, false);
+            assert!(
+                contrast_ratio(dark.accent, dark.bar_tint) >= 5.0,
+                "dark accent contrast too low for hue {hue}"
+            );
+            assert!(
+                contrast_ratio(dark.accent_secondary, dark.bar_tint) >= 5.0,
+                "dark secondary accent contrast too low for hue {hue}"
+            );
+            let light = scheme_from_hue(hue, true);
+            assert!(
+                contrast_ratio(light.accent, light.bar_tint) >= 4.5,
+                "light accent contrast too low for hue {hue}"
+            );
+            assert!(
+                contrast_ratio(light.accent_secondary, light.bar_tint) >= 4.5,
+                "light secondary accent contrast too low for hue {hue}"
+            );
+        }
     }
 }

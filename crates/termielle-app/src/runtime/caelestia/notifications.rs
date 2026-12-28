@@ -5,11 +5,11 @@
 //! click-to-dismiss, "Clear All" pill, Do Not Disturb support, and auto-expiry.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::animation::FrameBuffer;
-use crate::animation::notch::draw_rounded_rect;
+use crate::animation::notch::{blit_rounded_pixels, draw_rounded_rect};
 use crate::runtime::layered::present_layered;
 use crate::theme::wallpaper::CaelestiaScheme;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -46,20 +46,40 @@ const HISTORY_LEN: usize = 50;
 #[derive(Clone, Debug)]
 pub(crate) struct ToastItem {
     pub(crate) id: u64,
+    pub(crate) system_id: Option<u32>,
     pub(crate) title: String,
     pub(crate) body: String,
+    pub(crate) link: Option<String>,
+    pub(crate) avatar: Option<Arc<FrameBuffer>>,
     pub(crate) expires_at: Instant,
 }
 
 /// One notification in the sidebar's history.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct HistoryItem {
     pub(crate) id: u64,
+    pub(crate) system_id: Option<u32>,
     pub(crate) title: String,
     pub(crate) body: String,
+    pub(crate) link: Option<String>,
+    pub(crate) avatar: Option<Arc<FrameBuffer>>,
     /// Local arrival time, hour and minute.
     pub(crate) time: (u16, u16),
 }
+
+impl PartialEq for HistoryItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.system_id == other.system_id
+            && self.title == other.title
+            && self.body == other.body
+            && self.link == other.link
+            && self.time == other.time
+            && self.avatar.is_some() == other.avatar.is_some()
+    }
+}
+
+impl Eq for HistoryItem {}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum NotifEvent {
@@ -112,11 +132,25 @@ impl ToastQueue {
 
     /// Records a notification; `toast` also shows it in the popup stack.
     fn push(&mut self, title: String, body: String, now: Instant, toast: bool) {
+        self.push_rich(None, title, body, None, None, now, toast);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_rich(
+        &mut self,
+        system_id: Option<u32>,
+        title: String,
+        body: String,
+        link: Option<String>,
+        avatar: Option<Arc<FrameBuffer>>,
+        now: Instant,
+        toast: bool,
+    ) {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.record(id, &title, &body);
+        self.record(id, system_id, &title, &body, link.clone(), avatar.clone());
         if toast {
-            self.show(id, title, body, now);
+            self.show(id, system_id, title, body, link, avatar, now);
         }
     }
 
@@ -125,17 +159,28 @@ impl ToastQueue {
     fn push_toast_only(&mut self, title: String, body: String, now: Instant) {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.show(id, title, body, now);
+        self.show(id, None, title, body, None, None, now);
     }
 
-    fn record(&mut self, id: u64, title: &str, body: &str) {
+    fn record(
+        &mut self,
+        id: u64,
+        system_id: Option<u32>,
+        title: &str,
+        body: &str,
+        link: Option<String>,
+        avatar: Option<Arc<FrameBuffer>>,
+    ) {
         let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         self.history.insert(
             0,
             HistoryItem {
                 id,
+                system_id,
                 title: title.to_owned(),
                 body: body.to_owned(),
+                link,
+                avatar,
                 time: (st.wHour, st.wMinute),
             },
         );
@@ -143,13 +188,26 @@ impl ToastQueue {
         self.history_rev += 1;
     }
 
-    fn show(&mut self, id: u64, title: String, body: String, now: Instant) {
+    #[allow(clippy::too_many_arguments)]
+    fn show(
+        &mut self,
+        id: u64,
+        system_id: Option<u32>,
+        title: String,
+        body: String,
+        link: Option<String>,
+        avatar: Option<Arc<FrameBuffer>>,
+        now: Instant,
+    ) {
         self.items.insert(
             0,
             ToastItem {
                 id,
+                system_id,
                 title,
                 body,
+                link,
+                avatar,
                 expires_at: now + DEFAULT_TTL,
             },
         );
@@ -157,8 +215,33 @@ impl ToastQueue {
         self.dirty = true;
     }
 
-    /// Closes one notification: its toast and its history entry.
-    fn dismiss(&mut self, id: u64) -> bool {
+    fn link_for(&self, id: u64) -> Option<String> {
+        self.items
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.link.clone())
+            .or_else(|| {
+                self.history
+                    .iter()
+                    .find(|h| h.id == id)
+                    .and_then(|h| h.link.clone())
+            })
+    }
+
+    /// Closes one notification: its toast and its history entry. Returns the
+    /// associated Windows system notification ID (if any) for two-way dismissal.
+    fn dismiss(&mut self, id: u64) -> (bool, Option<u32>) {
+        let sys_id = self
+            .items
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.system_id)
+            .or_else(|| {
+                self.history
+                    .iter()
+                    .find(|h| h.id == id)
+                    .and_then(|h| h.system_id)
+            });
         let before_history = self.history.len();
         self.history.retain(|h| h.id != id);
         let in_history = self.history.len() != before_history;
@@ -171,7 +254,7 @@ impl ToastQueue {
         if toast {
             self.dirty = true;
         }
-        in_history || toast
+        (in_history || toast, sys_id)
     }
 
     /// Closes every notification, toasts and history alike.
@@ -274,6 +357,28 @@ pub(crate) fn push_notification(title: impl Into<String>, body: impl Into<String
     super::notify_wm_or_theme_changed();
 }
 
+/// Records a Windows toast notification including its avatar, safe protocol
+/// link, and Action Center ID for two-way dismissal.
+pub(crate) fn push_system_notification(ev: crate::toast::ToastEvent) {
+    let title = ev.display_title().to_owned();
+    let body = ev.display_subtitle();
+    if title.trim().is_empty() && body.trim().is_empty() {
+        return;
+    }
+    if let Ok(mut q) = queue().lock() {
+        q.push_rich(
+            Some(ev.id),
+            title,
+            body,
+            ev.link,
+            ev.avatar,
+            Instant::now(),
+            !is_dnd(),
+        );
+    }
+    super::notify_wm_or_theme_changed();
+}
+
 /// The sidebar's history, newest first, with its revision number.
 pub(crate) fn history() -> (u64, Vec<HistoryItem>) {
     queue()
@@ -287,15 +392,44 @@ pub(crate) fn history_rev() -> u64 {
     queue().lock().map(|q| q.history_rev).unwrap_or_default()
 }
 
-/// Closes one notification by id.
+/// Opens a notification's safe protocol link (if any) and dismisses it.
+pub(crate) fn open_notification(id: u64) {
+    let (link, changed, sys_id) = match queue().lock() {
+        Ok(mut q) => {
+            let link = q.link_for(id);
+            let (changed, sys_id) = q.dismiss(id);
+            (link, changed, sys_id)
+        }
+        Err(_) => return,
+    };
+    if let Some(url) = link {
+        termielle_platform::shell::open_url(&url);
+    }
+    if let Some(sys_id) = sys_id {
+        crate::toast::dismiss_system_toast(sys_id);
+    }
+    if changed {
+        super::notify_wm_or_theme_changed();
+    }
+}
+
+/// Closes one notification by id (and forwards removal to Windows Action Center).
 pub(crate) fn dismiss_notification(id: u64) {
-    if queue().lock().is_ok_and(|mut q| q.dismiss(id)) {
+    let (changed, sys_id) = match queue().lock() {
+        Ok(mut q) => q.dismiss(id),
+        Err(_) => return,
+    };
+    if let Some(sys_id) = sys_id {
+        crate::toast::dismiss_system_toast(sys_id);
+    }
+    if changed {
         super::notify_wm_or_theme_changed();
     }
 }
 
 /// Closes all notifications, toasts and history (bound to `caelestia:clearNotifs` / `--ctl clear-notifs`).
 pub(crate) fn clear_notifications() {
+    crate::toast::clear_system_toasts();
     let changed = queue().lock().is_ok_and(|mut q| q.clear());
     if changed {
         super::notify_wm_or_theme_changed();
@@ -517,7 +651,7 @@ impl NotificationStack {
                     .map(|h| h.target);
                 match target {
                     Some(NotifTarget::Dismiss(id)) => {
-                        let _ = queue().lock().map(|mut q| q.dismiss(id));
+                        open_notification(id);
                         true
                     }
                     Some(NotifTarget::ClearAll) => {
@@ -604,10 +738,27 @@ impl NotificationStack {
                 if hovered { scheme.raised } else { bg },
                 ui::CLEAR,
             );
+            let mut text_x = 16i32;
+            if let Some(avatar) = item.avatar.as_ref() {
+                blit_rounded_pixels(
+                    &mut self.frame,
+                    &avatar.pixels_pbgra,
+                    avatar.width,
+                    avatar.height,
+                    12,
+                    y + 15,
+                    36,
+                    36,
+                    8,
+                );
+                text_x += 42;
+            }
+            let title_w = (TOAST_W_DP as i32 - text_x - 36).max(40) as u32;
+            let body_w = (TOAST_W_DP as i32 - text_x - 16).max(40) as u32;
             ui::text(
                 &mut self.frame,
                 &truncate_chars(&item.title, 30),
-                (16, y + 11, TOAST_W_DP - 52, 24),
+                (text_x, y + 11, title_w, 24),
                 ui::BODY,
                 true,
                 scheme.primary,
@@ -615,7 +766,7 @@ impl NotificationStack {
             ui::text(
                 &mut self.frame,
                 &truncate_chars(&item.body, 38),
-                (16, y + 32, TOAST_W_DP - 32, 24),
+                (text_x, y + 32, body_w, 24),
                 ui::CAPTION,
                 false,
                 scheme.secondary,
@@ -721,7 +872,7 @@ mod tests {
         assert_eq!(q.items[0].title, "Title 5");
 
         let dismissed_id = q.items[0].id;
-        assert!(q.dismiss(dismissed_id));
+        assert!(q.dismiss(dismissed_id).0);
         assert_eq!(q.items.len(), MAX_VISIBLE_TOASTS - 1);
 
         assert!(!q.expire(t0 + Duration::from_secs(2)));
@@ -747,7 +898,7 @@ mod tests {
         // Dismissing one closes it everywhere; clear empties the rest.
         let rev = q.history_rev;
         let id = q.history[1].id;
-        assert!(q.dismiss(id));
+        assert!(q.dismiss(id).0);
         assert_eq!(q.history.len(), 1);
         assert!(q.history_rev > rev);
         q.clear();

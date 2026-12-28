@@ -40,6 +40,8 @@ thread_local! {
     static FALLBACK_BGRA: Cell<[u8; 4]> = const { Cell::new([30, 30, 36, 255]) };
     /// The wallpaper as blurred for each monitor drawn so far.
     static WALLPAPERS: RefCell<Vec<(RECT, Option<Rc<Backdrop>>)>> = const { RefCell::new(Vec::new()) };
+    /// Monitors whose blurred wallpaper has already been uploaded to `termielle-compose`.
+    static UPLOADED_MONITORS: RefCell<Vec<RECT>> = const { RefCell::new(Vec::new()) };
     static WALLPAPER: RefCell<Option<Stamp>> = const { RefCell::new(None) };
     /// A picture of the moving wallpaper, while that is in use.
     static LIVE: RefCell<Option<LivePicture>> = const { RefCell::new(None) };
@@ -57,12 +59,18 @@ fn sync_compose_backdrop() {
     });
 }
 
+fn clear_wallpapers() {
+    WALLPAPERS.with_borrow_mut(Vec::clear);
+    UPLOADED_MONITORS.with_borrow_mut(Vec::clear);
+    termielle_compose::clear_wallpaper_backdrops();
+}
+
 /// Sets the look of everything this thread draws.
 pub(super) fn set_look(transparency: Transparency) {
     let look = transparency.enabled.then(|| transparency.clamped());
     LOOK.set(look);
     if look.is_none() {
-        WALLPAPERS.with_borrow_mut(Vec::clear);
+        clear_wallpapers();
     }
     sync_compose_backdrop();
 }
@@ -125,7 +133,7 @@ pub(super) fn set_live(picture: Option<LivePicture>, behind: bool) {
         return;
     }
     LIVE.set(picture);
-    WALLPAPERS.with_borrow_mut(Vec::clear);
+    clear_wallpapers();
     ISLAND_GENERATION.set(ISLAND_GENERATION.get() + 1);
     if moved || !behind {
         GENERATION.set(GENERATION.get() + 1);
@@ -144,7 +152,7 @@ pub(super) fn refresh_wallpaper() -> bool {
         changed
     });
     if changed {
-        WALLPAPERS.with_borrow_mut(Vec::clear);
+        clear_wallpapers();
         GENERATION.set(GENERATION.get() + 1);
         ISLAND_GENERATION.set(ISLAND_GENERATION.get() + 1);
     }
@@ -167,6 +175,35 @@ fn wallpaper_stamp() -> Option<Stamp> {
 pub(super) fn under_wallpaper(frame: &mut FrameBuffer, origin: (i32, i32), monitor: RECT) {
     if !LIVE_BEHIND.get() {
         under_island(frame, origin, monitor);
+    }
+}
+
+/// Uploads the monitor's blurred wallpaper once to `termielle-compose` for
+/// frosted-glass fallback when Windows Transparency Effects is disabled.
+pub(super) fn ensure_compose_wallpaper(monitor: RECT) {
+    if !is_on() {
+        return;
+    }
+    if UPLOADED_MONITORS.with_borrow(|list| list.contains(&monitor)) {
+        return;
+    }
+    let backdrop = WALLPAPERS.with_borrow_mut(|all| {
+        if let Some((_, found)) = all.iter().find(|(m, _)| *m == monitor) {
+            return found.clone();
+        }
+        let made = Backdrop::from_wallpaper(monitor).map(Rc::new);
+        all.push((monitor, made.clone()));
+        made
+    });
+    UPLOADED_MONITORS.with_borrow_mut(|list| list.push(monitor));
+    if let Some(b) = backdrop {
+        let frame = FrameBuffer {
+            width: b.width as u32,
+            height: b.height as u32,
+            pixels_pbgra: b.pixels.clone(),
+            scale: 1.0,
+        };
+        termielle_compose::set_wallpaper_backdrop(monitor, &frame);
     }
 }
 

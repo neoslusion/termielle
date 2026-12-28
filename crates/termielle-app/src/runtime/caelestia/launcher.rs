@@ -61,7 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor,
     SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR,
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -285,24 +285,15 @@ unsafe extern "system" fn outside_click_proc(code: i32, wparam: WPARAM, lparam: 
         let pt = unsafe { (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt };
         let hwnd = LAUNCHER_HWND.with(|c| *c.borrow());
         let mut rect = RECT::default();
+        let pad = compose::shadow_inset(hwnd);
         let inside = unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
-            && (rect.left..rect.right).contains(&pt.x)
-            && (rect.top..rect.bottom).contains(&pt.y);
+            && (rect.left + pad..rect.right - pad).contains(&pt.x)
+            && (rect.top + pad..rect.bottom - pad).contains(&pt.y);
         if !inside {
             push_launcher_event(LauncherEvent::Dismiss);
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
-}
-
-#[inline]
-fn signed_lo(v: usize) -> i32 {
-    (v as u16) as i16 as i32
-}
-
-#[inline]
-fn signed_hi(v: usize) -> i32 {
-    ((v >> 16) as u16) as i16 as i32
 }
 
 unsafe extern "system" fn launcher_wndproc(
@@ -312,6 +303,12 @@ unsafe extern "system" fn launcher_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_NCHITTEST => {
+            if let Some(hit) = compose::hit_test_shadow(hwnd, lparam) {
+                return hit;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_SETCURSOR => {
             if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
                 unsafe {
@@ -406,10 +403,8 @@ unsafe extern "system" fn launcher_wndproc(
         }
         WM_MOUSEMOVE => {
             INPUT.with(|q| q.track_leave(hwnd));
-            push_launcher_event(LauncherEvent::Hover(
-                signed_lo(lparam.0 as usize),
-                signed_hi(lparam.0 as usize),
-            ));
+            let (x, y) = compose::content_xy(hwnd, lparam);
+            push_launcher_event(LauncherEvent::Hover(x, y));
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
@@ -417,17 +412,13 @@ unsafe extern "system" fn launcher_wndproc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            push_launcher_event(LauncherEvent::Press(
-                signed_lo(lparam.0 as usize),
-                signed_hi(lparam.0 as usize),
-            ));
+            let (x, y) = compose::content_xy(hwnd, lparam);
+            push_launcher_event(LauncherEvent::Press(x, y));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            push_launcher_event(LauncherEvent::Click(
-                signed_lo(lparam.0 as usize),
-                signed_hi(lparam.0 as usize),
-            ));
+            let (x, y) = compose::content_xy(hwnd, lparam);
+            push_launcher_event(LauncherEvent::Click(x, y));
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -563,7 +554,10 @@ impl CaelestiaLauncher {
             let h = create(base_style | WS_EX_NOREDIRECTIONBITMAP)?;
             compose::configure_composed_window(h);
             match ComposedPanel::new(h) {
-                Ok(panel) => (h, Some(panel)),
+                Ok(mut panel) => {
+                    panel.set_shadow(true);
+                    (h, Some(panel))
+                }
                 Err(_) => {
                     let _ = unsafe { DestroyWindow(h) };
                     (create(base_style | WS_EX_LAYERED)?, None)

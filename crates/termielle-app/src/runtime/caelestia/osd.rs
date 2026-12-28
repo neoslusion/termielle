@@ -96,7 +96,10 @@ impl VolumeOsd {
             let _ = unsafe { SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA) };
             compose::configure_composed_window(h);
             match ComposedPanel::new(h) {
-                Ok(panel) => (h, Some(panel)),
+                Ok(mut panel) => {
+                    panel.set_shadow(true);
+                    (h, Some(panel))
+                }
                 Err(_) => {
                     let _ = unsafe { DestroyWindow(h) };
                     let fallback = create(layered_style)?;

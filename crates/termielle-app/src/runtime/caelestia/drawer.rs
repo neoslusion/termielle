@@ -75,7 +75,10 @@ impl Drawer {
             let h = create(base_style | WS_EX_NOREDIRECTIONBITMAP)?;
             compose::configure_composed_window(h);
             match ComposedPanel::new(h) {
-                Ok(panel) => (h, Some(panel)),
+                Ok(mut panel) => {
+                    panel.set_shadow(true);
+                    (h, Some(panel))
+                }
                 Err(_) => {
                     let _ = unsafe { DestroyWindow(h) };
                     (create(base_style | WS_EX_LAYERED)?, None)

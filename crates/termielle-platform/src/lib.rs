@@ -9,6 +9,8 @@ pub mod desktop;
 pub mod paths;
 pub mod power;
 pub mod shell;
+pub mod sqlite;
+pub mod toast_xml;
 pub mod volume;
 pub mod vpn;
 pub mod wifi;

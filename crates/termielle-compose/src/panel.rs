@@ -18,13 +18,16 @@ use windows::System::DispatcherQueueController;
 use windows::UI::Color as UiColor;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    AnimationDelayBehavior, AnimationIterationBehavior, CompositionDrawingSurface,
-    CompositionEffectSourceParameter, CompositionGeometricClip, CompositionPropertySet,
-    CompositionRoundedRectangleGeometry, CompositionSpriteShape, CompositionStretch,
-    CompositionSurfaceBrush, Compositor, ContainerVisual, CubicBezierEasingFunction,
-    ExpressionAnimation, ShapeVisual, SpriteVisual, Visual,
+    AnimationDelayBehavior, AnimationIterationBehavior, CompositionBitmapInterpolationMode,
+    CompositionDrawingSurface, CompositionEffectSourceParameter, CompositionGeometricClip,
+    CompositionNineGridBrush, CompositionPropertySet, CompositionRoundedRectangleGeometry,
+    CompositionSpriteShape, CompositionStretch, CompositionSurfaceBrush, Compositor,
+    ContainerVisual, CubicBezierEasingFunction, ExpressionAnimation, ShapeVisual, SpriteVisual,
+    Visual,
 };
-use windows::Win32::Foundation::{E_INVALIDARG, HINSTANCE, HMODULE, HWND, POINT, RECT, SIZE};
+use windows::Win32::Foundation::{
+    E_INVALIDARG, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
+};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
@@ -55,9 +58,10 @@ use windows::Win32::System::WinRT::{
     RO_INIT_SINGLETHREADED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetWindowPos, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetPropW, GetWindowRect, HTTRANSPARENT,
+    RegisterClassW, RemovePropW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetPropW, SetWindowPos, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, GUID, HSTRING, Interface, PCWSTR, Result, h, w};
 use windows_numerics::{Vector2, Vector3};
@@ -94,6 +98,86 @@ const SCALE_CLOSED: f32 = 0.94;
 /// Tactile scale target when pressed down (Smooth's `Glass::press`).
 const SCALE_PRESSED: f32 = 0.955;
 const EDGE_GLOW_CLASS: PCWSTR = w!("TermielleEdgeTouchGlow");
+const SHADOW_PAD_PROP: PCWSTR = w!("TermielleShadowPad");
+
+/// Returns the transparent outer drop-shadow margin (physical px) around `hwnd`.
+pub fn shadow_inset(hwnd: HWND) -> i32 {
+    if hwnd.0.is_null() {
+        return 0;
+    }
+    unsafe { GetPropW(hwnd, SHADOW_PAD_PROP).0 as isize as i32 }.max(0)
+}
+
+/// Returns `Some(HTTRANSPARENT)` when screen-space `lparam` lies inside the
+/// transparent outer shadow margin rather than the panel's content rect.
+pub fn hit_test_shadow(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
+    let pad = shadow_inset(hwnd);
+    if pad <= 0 {
+        return None;
+    }
+    let sx = i32::from(lparam.0 as u16 as i16);
+    let sy = i32::from((lparam.0 >> 16) as u16 as i16);
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &raw mut r) }.is_err() {
+        return None;
+    }
+    let inside =
+        sx >= r.left + pad && sx < r.right - pad && sy >= r.top + pad && sy < r.bottom - pad;
+    (!inside).then_some(LRESULT(HTTRANSPARENT as isize))
+}
+
+/// Extracts client-relative `(x, y)` coordinates from a mouse `lparam`,
+/// shifted into content space (subtracting the outer shadow margin).
+pub fn content_xy(hwnd: HWND, lparam: LPARAM) -> (i32, i32) {
+    let pad = shadow_inset(hwnd);
+    let x = i32::from(lparam.0 as u16 as i16) - pad;
+    let y = i32::from((lparam.0 >> 16) as u16 as i16) - pad;
+    (x, y)
+}
+
+/// Uploads a blurred monitor wallpaper for frosted-glass fallback when Windows
+/// Transparency Effects (`EnableTransparency`) is disabled.
+pub fn set_wallpaper_backdrop(monitor: RECT, frame: &FrameBuffer) {
+    let Some(gfx) = current_gfx() else {
+        return;
+    };
+    let w = frame.width as i32;
+    let h = frame.height as i32;
+    if w <= 0 || h <= 0 || frame.pixels_pbgra.len() != (w as usize * h as usize * 4) {
+        return;
+    }
+    let Ok(surface) = gfx.surfaces.CreateDrawingSurface(
+        Size {
+            Width: w as f32,
+            Height: h as f32,
+        },
+        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+        DirectXAlphaMode::Premultiplied,
+    ) else {
+        return;
+    };
+    if upload_surface_pixels(&surface, w, h, &frame.pixels_pbgra).is_err() {
+        return;
+    }
+    WALLPAPER_BACKDROPS.with(|slot| {
+        let mut list = slot.borrow_mut();
+        list.retain(|(m, ..)| *m != monitor);
+        list.push((monitor, w, h, surface));
+    });
+    WALLPAPER_GEN.with(|g| g.set(g.get().wrapping_add(1)));
+}
+
+/// Clears cached GPU wallpaper backdrops (for example on theme/wallpaper change).
+pub fn clear_wallpaper_backdrops() {
+    WALLPAPER_BACKDROPS.with(|slot| slot.borrow_mut().clear());
+    WALLPAPER_GEN.with(|g| g.set(g.get().wrapping_add(1)));
+}
+
+type ShadowBrushEntry = (
+    (u32, bool),
+    CompositionNineGridBrush,
+    CompositionDrawingSurface,
+);
 
 thread_local! {
     static COMPOSE_GFX: RefCell<Option<Rc<ComposeGfx>>> = const { RefCell::new(None) };
@@ -102,6 +186,10 @@ thread_local! {
         dark: true,
         solid_fallback_bgra: [30, 30, 36, 255],
     }) };
+    static WALLPAPER_BACKDROPS: RefCell<Vec<(RECT, i32, i32, CompositionDrawingSurface)>> =
+        const { RefCell::new(Vec::new()) };
+    static WALLPAPER_GEN: Cell<u64> = const { Cell::new(0) };
+    static SHADOW_BRUSHES: RefCell<Vec<ShadowBrushEntry>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Keeps the WinRT STA apartment, `DispatcherQueueController`, and shared
@@ -170,6 +258,8 @@ impl ComposeThreadGuard {
 
 impl Drop for ComposeThreadGuard {
     fn drop(&mut self) {
+        SHADOW_BRUSHES.with(|slot| slot.borrow_mut().clear());
+        WALLPAPER_BACKDROPS.with(|slot| slot.borrow_mut().clear());
         COMPOSE_GFX.with(|slot| *slot.borrow_mut() = None);
     }
 }
@@ -382,17 +472,23 @@ pub struct ComposedPanel {
     gfx: Rc<ComposeGfx>,
     _target: DesktopWindowTarget,
     root: ContainerVisual,
+    shadow: SpriteVisual,
     body: ContainerVisual,
     clip_geo: CompositionRoundedRectangleGeometry,
     backdrop: SpriteVisual,
+    tint: SpriteVisual,
     content: SpriteVisual,
     brush: CompositionSurfaceBrush,
     surface: Option<CompositionDrawingSurface>,
     surface_size: (i32, i32),
-    backdrop_key: Option<(bool, bool, [u8; 4])>,
+    backdrop_key: Option<(bool, bool, [u8; 4], u64, i32, i32)>,
+    wallpaper_mode: bool,
     synced_gen: u64,
     close_deadline: Option<Instant>,
     last_window_rect: Option<RECT>,
+    shadow_enabled: bool,
+    shadow_pad: i32,
+    shadow_cache_key: Option<(u32, bool)>,
     /// Optional explicit scale/pop-in anchor (in physical pixels relative to top-left).
     anchor_override: Option<(f32, f32)>,
     /// Specular 1 px top-lit glass hairline rim (visible on rounded floating panels).
@@ -424,6 +520,10 @@ impl ComposedPanel {
         root.SetIsVisible(false)?;
         target.SetRoot(&root)?;
 
+        let shadow = c.CreateSpriteVisual()?;
+        shadow.SetIsVisible(false)?;
+        root.Children()?.InsertAtTop(&shadow)?;
+
         let body = c.CreateContainerVisual()?;
         let clip_geo = c.CreateRoundedRectangleGeometry()?;
         let clip: CompositionGeometricClip = c.CreateGeometricClipWithGeometry(&clip_geo)?;
@@ -433,6 +533,10 @@ impl ComposedPanel {
         let backdrop = c.CreateSpriteVisual()?;
         backdrop.SetIsVisible(false)?;
         body.Children()?.InsertAtTop(&backdrop)?;
+
+        let tint = c.CreateSpriteVisual()?;
+        tint.SetIsVisible(false)?;
+        body.Children()?.InsertAtTop(&tint)?;
 
         let content = c.CreateSpriteVisual()?;
         let brush = c.CreateSurfaceBrush()?;
@@ -454,17 +558,23 @@ impl ComposedPanel {
             gfx,
             _target: target,
             root,
+            shadow,
             body,
             clip_geo,
             backdrop,
+            tint,
             content,
             brush,
             surface: None,
             surface_size: (0, 0),
             backdrop_key: None,
+            wallpaper_mode: false,
             synced_gen: u64::MAX,
             close_deadline: None,
             last_window_rect: None,
+            shadow_enabled: false,
+            shadow_pad: 0,
+            shadow_cache_key: None,
             anchor_override: None,
             rim,
             rim_geo,
@@ -477,6 +587,16 @@ impl ComposedPanel {
             pressed: false,
             pill_morph: None,
         })
+    }
+
+    /// Enables or disables the 9-grid SDF contact+soft drop shadow around this
+    /// floating panel (Smooth's `GlassStyle::new`).
+    pub fn set_shadow(&mut self, enabled: bool) {
+        self.shadow_enabled = enabled;
+        if !enabled {
+            self.shadow_pad = 0;
+            let _ = self.shadow.SetIsVisible(false);
+        }
     }
 
     /// Sets an explicit physical-pixel anchor for pop-in/pop-out scale (for
@@ -493,13 +613,14 @@ impl ComposedPanel {
         if motion.reduced {
             return;
         }
+        let pad = self.shadow_pad as f32;
         let (ax, ay) = anchor.unwrap_or((
             self.surface_size.0 as f32 * 0.5,
             self.surface_size.1 as f32 * 0.5,
         ));
         let _ = self.root.SetCenterPoint(Vector3 {
-            X: ax,
-            Y: ay,
+            X: ax + pad,
+            Y: ay + pad,
             Z: 0.0,
         });
         let c = &self.gfx.compositor;
@@ -516,13 +637,14 @@ impl ComposedPanel {
             return;
         }
         self.pressed = down;
+        let pad = self.shadow_pad as f32;
         let (ax, ay) = anchor.unwrap_or((
             self.surface_size.0 as f32 * 0.5,
             self.surface_size.1 as f32 * 0.5,
         ));
         let _ = self.root.SetCenterPoint(Vector3 {
-            X: ax,
-            Y: ay,
+            X: ax + pad,
+            Y: ay + pad,
             Z: 0.0,
         });
         let target = if down { SCALE_PRESSED } else { 1.0 };
@@ -591,9 +713,10 @@ impl ComposedPanel {
         if time.is_zero() || up_px <= 0.0 {
             return;
         }
+        let pad = self.shadow_pad as f32;
         let _ = self.root.SetCenterPoint(Vector3 {
-            X: self.surface_size.0 as f32 * 0.5,
-            Y: self.surface_size.1 as f32,
+            X: self.surface_size.0 as f32 * 0.5 + pad,
+            Y: self.surface_size.1 as f32 + pad,
             Z: 0.0,
         });
         let c = &self.gfx.compositor;
@@ -1111,19 +1234,67 @@ impl ComposedPanel {
             let _ = self.backdrop.StopAnimation(h!("Offset"));
             let _ = self.backdrop.StopAnimation(h!("Size"));
             let _ = self.backdrop.SetOffset(Vector3::default());
+            let _ = self.tint.StopAnimation(h!("Offset"));
+            let _ = self.tint.StopAnimation(h!("Size"));
+            let _ = self.tint.SetOffset(Vector3::default());
+            let _ = self.shadow.StopAnimation(h!("Offset"));
+            let _ = self.shadow.StopAnimation(h!("Size"));
             let _ = self.content.SetOffset(Vector3::default());
         }
-        self.root.SetSize(size)?;
+        let use_shadow = self.shadow_enabled && r > 0.5;
+        let pad = if use_shadow {
+            (28.0 * frame.scale.max(0.5)).round() as i32
+        } else {
+            0
+        };
+        let pad_f = pad as f32;
+        if self.shadow_pad != pad {
+            self.shadow_pad = pad;
+            unsafe {
+                if pad > 0 {
+                    let _ = SetPropW(hwnd, SHADOW_PAD_PROP, Some(HANDLE(pad as isize as _)));
+                } else {
+                    let _ = RemovePropW(hwnd, SHADOW_PAD_PROP);
+                }
+            }
+        }
+        let root_size = Vector2 {
+            X: (w + pad * 2) as f32,
+            Y: (h + pad * 2) as f32,
+        };
+        self.root.SetSize(root_size)?;
+        self.body.SetOffset(Vector3 {
+            X: pad_f,
+            Y: pad_f,
+            Z: 0.0,
+        })?;
         self.body.SetSize(size)?;
-        self.backdrop.SetSize(size)?;
+        self.tint.SetSize(size)?;
         self.content.SetSize(size)?;
         if let Some(hl) = self.highlight.as_ref() {
             let _ = hl.visual.SetSize(size);
+        }
+        if use_shadow {
+            self.sync_shadow_brush(frame.scale, BACKDROP_LOOK.get().dark)?;
+            self.shadow.SetOffset(Vector3 {
+                X: 0.0,
+                Y: (pad_f * 0.18).round(),
+                Z: 0.0,
+            })?;
+            self.shadow.SetSize(root_size)?;
+            self.shadow.SetIsVisible(true)?;
+        } else {
+            self.shadow.SetIsVisible(false)?;
         }
         self.clip_geo.SetSize(size)?;
         self.clip_geo.SetCornerRadius(Vector2 { X: r, Y: r })?;
         if r > 0.5 {
             self.sync_rim_brush()?;
+            self.rim.SetOffset(Vector3 {
+                X: pad_f,
+                Y: pad_f,
+                Z: 0.0,
+            })?;
             self.rim.SetSize(size)?;
             self.rim_geo.SetOffset(Vector2 { X: 0.5, Y: 0.5 })?;
             self.rim_geo.SetSize(Vector2 {
@@ -1137,7 +1308,7 @@ impl ComposedPanel {
             self.rim.SetIsVisible(false)?;
         }
 
-        self.sync_backdrop(allow_live_backdrop)?;
+        self.sync_backdrop(allow_live_backdrop, origin, size)?;
         if let Err(err) = self.draw_pixels(w, h, &frame.pixels_pbgra) {
             if self.gfx.recover() {
                 self.surface = None;
@@ -1149,10 +1320,10 @@ impl ComposedPanel {
         }
 
         let rect = RECT {
-            left: origin.0,
-            top: origin.1,
-            right: origin.0 + w,
-            bottom: origin.1 + h,
+            left: origin.0 - pad,
+            top: origin.1 - pad,
+            right: origin.0 + w + pad,
+            bottom: origin.1 + h + pad,
         };
         if self.last_window_rect != Some(rect) {
             let mut flags = SWP_SHOWWINDOW;
@@ -1163,10 +1334,10 @@ impl ComposedPanel {
                 let _ = SetWindowPos(
                     hwnd,
                     Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
-                    origin.0,
-                    origin.1,
-                    w,
-                    h,
+                    rect.left,
+                    rect.top,
+                    w + pad * 2,
+                    h + pad * 2,
                     flags,
                 );
             }
@@ -1176,40 +1347,201 @@ impl ComposedPanel {
         Ok(())
     }
 
-    fn sync_backdrop(&mut self, allow_live: bool) -> Result<()> {
+    fn sync_shadow_brush(&mut self, scale: f32, dark: bool) -> Result<()> {
+        let scale_q = (scale.max(0.5) * 100.0).round() as u32;
+        let key = (scale_q, dark);
+        if self.shadow_cache_key == Some(key) {
+            return Ok(());
+        }
+        self.shadow_cache_key = Some(key);
+        let existing = SHADOW_BRUSHES.with(|slot| {
+            slot.borrow()
+                .iter()
+                .find(|(k, ..)| *k == key)
+                .map(|(_, b, _)| b.clone())
+        });
+        if let Some(brush) = existing {
+            self.shadow.SetBrush(&brush)?;
+            return Ok(());
+        }
+        let s = scale_q as f32 / 100.0;
+        let reach = (28.0 * s).round().max(8.0);
+        let corner = (18.0 * s).round().max(6.0);
+        let strength = if dark { 0.58 } else { 0.34 };
+        let inset = reach + corner;
+        let n = (inset * 2.0) as u32 + 2;
+        let px = shadow_pixels(n, reach, corner, strength);
+        let surface = self.gfx.surfaces.CreateDrawingSurface(
+            Size {
+                Width: n as f32,
+                Height: n as f32,
+            },
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            DirectXAlphaMode::Premultiplied,
+        )?;
+        upload_surface_pixels(&surface, n as i32, n as i32, &px)?;
+        let src_brush = self
+            .gfx
+            .compositor
+            .CreateSurfaceBrushWithSurface(&surface)?;
+        src_brush.SetStretch(CompositionStretch::Fill)?;
+        let nine = self.gfx.compositor.CreateNineGridBrush()?;
+        nine.SetInsets(inset)?;
+        nine.SetSource(&src_brush)?;
+        self.shadow.SetBrush(&nine)?;
+        SHADOW_BRUSHES.with(|slot| slot.borrow_mut().push((key, nine, surface)));
+        Ok(())
+    }
+
+    fn restore_backdrop_geometry(&self, panel_size: Vector2) -> Result<()> {
+        if let Some(m) = self.pill_morph.as_ref() {
+            let c = &self.gfx.compositor;
+            let expr = |src: &HSTRING| -> Result<ExpressionAnimation> {
+                let e = c.CreateExpressionAnimationWithExpression(src)?;
+                e.SetReferenceParameter(h!("g"), &m.props)?;
+                Ok(e)
+            };
+            self.backdrop.StartAnimation(
+                h!("Offset"),
+                &expr(h!("Vector3((g.canvas_w - g.w) * 0.5, 0, 0)"))?,
+            )?;
+            self.backdrop
+                .StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
+        } else {
+            let _ = self.backdrop.StopAnimation(h!("Offset"));
+            let _ = self.backdrop.StopAnimation(h!("Size"));
+            self.backdrop.SetOffset(Vector3::default())?;
+            self.backdrop.SetSize(panel_size)?;
+        }
+        Ok(())
+    }
+
+    fn sync_backdrop(
+        &mut self,
+        allow_live: bool,
+        origin: (i32, i32),
+        panel_size: Vector2,
+    ) -> Result<()> {
         let look = BACKDROP_LOOK.get();
         let on = allow_live && look.enabled;
         let dark = look.dark;
         let fallback = look.solid_fallback_bgra;
-        let key = (on, dark, fallback);
+        let wp_gen = WALLPAPER_GEN.with(Cell::get);
+        let use_live = on && windows_transparency_enabled();
+        let (ox, oy) = if use_live { (0, 0) } else { origin };
+        let key = (on, dark, fallback, wp_gen, ox, oy);
         if self.backdrop_key == Some(key) {
+            if on && !self.wallpaper_mode && self.pill_morph.is_none() {
+                self.backdrop.SetOffset(Vector3::default())?;
+                self.backdrop.SetSize(panel_size)?;
+            }
             return Ok(());
         }
+        let mode_changed = self.backdrop_key.is_none_or(|prev| {
+            prev.0 != on || prev.1 != dark || prev.2 != fallback || prev.3 != wp_gen
+        });
         self.backdrop_key = Some(key);
         if !on {
+            self.wallpaper_mode = false;
             self.backdrop.SetIsVisible(false)?;
+            self.tint.SetIsVisible(false)?;
             return Ok(());
         }
         let c = &self.gfx.compositor;
-        let use_live = windows_transparency_enabled();
+        if mode_changed {
+            let tint_brush = c.CreateLinearGradientBrush()?;
+            tint_brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+            tint_brush.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+            let (top, bot) = if dark {
+                ([255, 255, 255, 18], [0, 0, 0, 34])
+            } else {
+                ([255, 255, 255, 72], [0, 0, 0, 12])
+            };
+            tint_brush
+                .ColorStops()?
+                .Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color_bgra(top))?)?;
+            tint_brush
+                .ColorStops()?
+                .Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color_bgra(bot))?)?;
+            self.tint.SetBrush(&tint_brush)?;
+        }
         let applied_live = if use_live {
-            (|| -> Result<()> {
-                let behind = c.CreateHostBackdropBrush()?;
-                let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                let sat = if dark { 1.55 } else { 1.35 };
-                let fx = SaturationEffect::create(src.cast::<IGraphicsEffectSource>()?, sat);
-                let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
-                brush.SetSourceParameter(h!("behind"), &behind)?;
-                self.backdrop.SetBrush(&brush)?;
-                Ok(())
-            })()
-            .is_ok()
+            if mode_changed {
+                (|| -> Result<()> {
+                    let behind = c.CreateHostBackdropBrush()?;
+                    let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
+                    let sat = if dark { 1.55 } else { 1.35 };
+                    let fx = SaturationEffect::create(src.cast::<IGraphicsEffectSource>()?, sat);
+                    let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
+                    brush.SetSourceParameter(h!("behind"), &behind)?;
+                    self.backdrop.SetBrush(&brush)?;
+                    Ok(())
+                })()
+                .is_ok()
+            } else {
+                true
+            }
         } else {
             false
         };
-        if !applied_live {
-            let solid = c.CreateColorBrushWithColor(ui_color_bgra(fallback))?;
-            self.backdrop.SetBrush(&solid)?;
+        let applied_wallpaper = if !applied_live {
+            let wp = WALLPAPER_BACKDROPS.with(|slot| {
+                let list = slot.borrow();
+                list.iter()
+                    .find(|(m, ..)| {
+                        origin.0 >= m.left
+                            && origin.0 < m.right
+                            && origin.1 >= m.top
+                            && origin.1 < m.bottom
+                    })
+                    .or_else(|| list.first())
+                    .cloned()
+            });
+            if let Some((mon, _img_w, _img_h, surface)) = wp {
+                (|| -> Result<()> {
+                    // Match `bar.rs` and `frame.rs` 1:1: full monitor-aligned blurred
+                    // wallpaper surface with no extra saturation shift or sheen tint,
+                    // clipped to the panel (or morphing pill) by `self.body`.
+                    let sb = c.CreateSurfaceBrushWithSurface(&surface)?;
+                    sb.SetStretch(CompositionStretch::Fill)?;
+                    sb.SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::Linear)?;
+                    self.backdrop.SetBrush(&sb)?;
+                    let _ = self.backdrop.StopAnimation(h!("Offset"));
+                    let _ = self.backdrop.StopAnimation(h!("Size"));
+                    self.backdrop.SetOffset(Vector3 {
+                        X: (mon.left - origin.0) as f32,
+                        Y: (mon.top - origin.1) as f32,
+                        Z: 0.0,
+                    })?;
+                    self.backdrop.SetSize(Vector2 {
+                        X: (mon.right - mon.left).max(1) as f32,
+                        Y: (mon.bottom - mon.top).max(1) as f32,
+                    })?;
+                    Ok(())
+                })()
+                .is_ok()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if applied_wallpaper {
+            self.wallpaper_mode = true;
+            self.tint.SetIsVisible(false)?;
+        } else {
+            if self.wallpaper_mode || (!applied_live && self.pill_morph.is_none()) {
+                self.restore_backdrop_geometry(panel_size)?;
+            } else if applied_live && self.pill_morph.is_none() {
+                self.backdrop.SetOffset(Vector3::default())?;
+                self.backdrop.SetSize(panel_size)?;
+            }
+            self.wallpaper_mode = false;
+            if !applied_live {
+                let solid = c.CreateColorBrushWithColor(ui_color_bgra(fallback))?;
+                self.backdrop.SetBrush(&solid)?;
+            }
+            self.tint.SetIsVisible(applied_live)?;
         }
         self.backdrop.SetIsVisible(true)?;
         Ok(())
@@ -1267,6 +1599,7 @@ impl ComposedPanel {
             scale,
         );
         let (s0, s1, sv) = scale_endpoints(state.progress, state.target, state.velocity);
+        let pad = self.shadow_pad as f32;
         let (ax, ay) = self.anchor_override.unwrap_or_else(|| {
             slide_anchor(
                 slide_dp,
@@ -1274,8 +1607,8 @@ impl ComposedPanel {
             )
         });
         let _ = self.root.SetCenterPoint(Vector3 {
-            X: ax,
-            Y: ay,
+            X: ax + pad,
+            Y: ay + pad,
             Z: 0.0,
         });
         let _ = animate_axis(c, &self.root, h!("Offset.X"), x0, x1, vx, state.spring);
@@ -1327,6 +1660,7 @@ impl ComposedPanel {
             let c = &self.gfx.compositor;
             let props = c.CreatePropertySet()?;
             props.InsertScalar(h!("canvas_w"), target_w)?;
+            props.InsertScalar(h!("pad"), 0.0)?;
             props.InsertScalar(h!("w"), target_w)?;
             props.InsertScalar(h!("h"), target_h)?;
             props.InsertScalar(h!("r"), radius_px)?;
@@ -1352,6 +1686,20 @@ impl ComposedPanel {
             )?;
             self.backdrop
                 .StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
+            self.tint.StartAnimation(
+                h!("Offset"),
+                &expr(h!("Vector3((g.canvas_w - g.w) * 0.5, 0, 0)"))?,
+            )?;
+            self.tint
+                .StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
+            self.shadow.StartAnimation(
+                h!("Offset"),
+                &expr(h!("Vector3((g.canvas_w - g.w) * 0.5, g.pad * 0.18, 0)"))?,
+            )?;
+            self.shadow.StartAnimation(
+                h!("Size"),
+                &expr(h!("Vector2(g.w + g.pad * 2, g.h + g.pad * 2)"))?,
+            )?;
             self.rim_geo.StartAnimation(
                 h!("Offset"),
                 &expr(h!("Vector2((g.canvas_w - g.w) * 0.5 + 0.5, 0.5)"))?,
@@ -1391,10 +1739,31 @@ impl ComposedPanel {
         } else {
             target_h
         };
+        let use_shadow = self.shadow_enabled && radius_px > 0.5;
+        let pad = if use_shadow {
+            (28.0 * frame.scale.max(0.5)).round() as i32
+        } else {
+            0
+        };
+        let pad_f = pad as f32;
+        if self.shadow_pad != pad {
+            self.shadow_pad = pad;
+            unsafe {
+                if pad > 0 {
+                    let _ = SetPropW(hwnd, SHADOW_PAD_PROP, Some(HANDLE(pad as isize as _)));
+                } else {
+                    let _ = RemovePropW(hwnd, SHADOW_PAD_PROP);
+                }
+            }
+        }
         let origin = (centre_x - (canvas_w * 0.5).round() as i32, top_y);
+        let canvas_size = Vector2 {
+            X: canvas_w,
+            Y: canvas_h,
+        };
 
         // Upload content surface at its exact painted size, centred in the canvas.
-        self.sync_backdrop(allow_live_backdrop)?;
+        self.sync_backdrop(allow_live_backdrop, origin, canvas_size)?;
         let fw = frame.width as i32;
         let fh = frame.height as i32;
         if let Err(err) = self.draw_pixels(fw, fh, &frame.pixels_pbgra) {
@@ -1406,13 +1775,29 @@ impl ComposedPanel {
                 return Err(err);
             }
         }
-        let canvas_size = Vector2 {
-            X: canvas_w,
-            Y: canvas_h,
+        let root_size = Vector2 {
+            X: canvas_w + pad_f * 2.0,
+            Y: canvas_h + pad_f * 2.0,
         };
-        self.root.SetSize(canvas_size)?;
+        self.root.SetSize(root_size)?;
+        self.body.SetOffset(Vector3 {
+            X: pad_f,
+            Y: pad_f,
+            Z: 0.0,
+        })?;
         self.body.SetSize(canvas_size)?;
+        if use_shadow {
+            self.sync_shadow_brush(frame.scale, BACKDROP_LOOK.get().dark)?;
+            self.shadow.SetIsVisible(true)?;
+        } else {
+            self.shadow.SetIsVisible(false)?;
+        }
         self.sync_rim_brush()?;
+        self.rim.SetOffset(Vector3 {
+            X: pad_f,
+            Y: pad_f,
+            Z: 0.0,
+        })?;
         self.rim.SetSize(canvas_size)?;
         self.rim.SetIsVisible(true)?;
         self.content.SetSize(Vector2 {
@@ -1426,20 +1811,20 @@ impl ComposedPanel {
         })?;
 
         let rect = RECT {
-            left: origin.0,
-            top: origin.1,
-            right: origin.0 + canvas_w as i32,
-            bottom: origin.1 + canvas_h as i32,
+            left: origin.0 - pad,
+            top: origin.1 - pad,
+            right: origin.0 + canvas_w as i32 + pad,
+            bottom: origin.1 + canvas_h as i32 + pad,
         };
         if self.last_window_rect != Some(rect) {
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
                     Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
-                    origin.0,
-                    origin.1,
-                    canvas_w as i32,
-                    canvas_h as i32,
+                    rect.left,
+                    rect.top,
+                    canvas_w as i32 + pad * 2,
+                    canvas_h as i32 + pad * 2,
                     SWP_SHOWWINDOW | SWP_NOACTIVATE,
                 );
             }
@@ -1451,6 +1836,8 @@ impl ComposedPanel {
         if let Some(m) = self.pill_morph.as_mut() {
             m.props.InsertScalar(h!("canvas_w"), canvas_w)?;
             let _ = put(&m.props, h!("canvas_w"), canvas_w);
+            m.props.InsertScalar(h!("pad"), pad_f)?;
+            let _ = put(&m.props, h!("pad"), pad_f);
             let motion = current_motion();
             let spring = if animated {
                 let expanding = target_w * target_h >= cur_w * cur_h;
@@ -1617,6 +2004,7 @@ impl ComposedPanel {
         self.surface = None;
         self.surface_size = (0, 0);
         self.backdrop_key = None;
+        self.wallpaper_mode = false;
         self.close_deadline = None;
         self.last_window_rect = None;
         self.gfx.trim();
@@ -1822,6 +2210,26 @@ fn upload_surface_pixels(
         interop.EndDraw()?;
     }
     Ok(())
+}
+
+/// Generates Smooth's two-layer SDF shadow texture (wide cubic falloff plus
+/// tight contact shadow) in premultiplied BGRA.
+fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
+    let half = n as f32 * 0.5;
+    let edge = half - reach;
+    let mut out = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            let (px, py) = ((x as f32 + 0.5 - half).abs(), (y as f32 + 0.5 - half).abs());
+            let (qx, qy) = (px - edge + corner, py - edge + corner);
+            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
+            let soft = (1.0 - (d / reach + 0.12).clamp(0.0, 1.0)).powi(3) * 0.62;
+            let tight = (1.0 - (d / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.30;
+            let a = ((soft + tight) * strength).clamp(0.0, 1.0);
+            out.extend_from_slice(&[0, 0, 0, (a * 255.0).round() as u8]);
+        }
+    }
+    out
 }
 
 /// Computes `(rest_seconds, travel_seconds)` for a GPU marquee scroll cycle.
@@ -2097,5 +2505,16 @@ mod tests {
         assert!(travel_long > travel_short);
         let frac = rest_long / (rest_long + travel_long);
         assert!(frac > 0.0 && frac < 1.0);
+    }
+
+    #[test]
+    fn shadow_pixels_darkens_center_and_fades_to_zero_at_border() {
+        let n = 64u32;
+        let px = shadow_pixels(n, 16.0, 12.0, 0.58);
+        assert_eq!(px.len(), (n * n * 4) as usize);
+        let alpha = |x: u32, y: u32| px[((y * n + x) * 4 + 3) as usize];
+        assert!(alpha(n / 2, n / 2) > 80, "interior should carry shadow");
+        assert_eq!(alpha(0, 0), 0, "outer corner must be fully transparent");
+        assert_eq!(alpha(n / 2, 0), 0, "outer top edge must be transparent");
     }
 }

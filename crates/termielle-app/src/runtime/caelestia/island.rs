@@ -33,8 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassW,
     SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -179,6 +179,12 @@ unsafe extern "system" fn island_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_NCHITTEST => {
+            if let Some(hit) = compose::hit_test_shadow(hwnd, lparam) {
+                return hit;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
             INPUT.with(|q| q.track_leave(hwnd));
@@ -189,14 +195,12 @@ unsafe extern "system" fn island_wndproc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let x = i32::from(lparam.0 as u16 as i16);
-            let y = i32::from((lparam.0 >> 16) as u16 as i16);
+            let (x, y) = compose::content_xy(hwnd, lparam);
             push_event(IslandEvent::Press(x, y));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let x = i32::from(lparam.0 as u16 as i16);
-            let y = i32::from((lparam.0 >> 16) as u16 as i16);
+            let (x, y) = compose::content_xy(hwnd, lparam);
             push_event(IslandEvent::Click(x, y));
             LRESULT(0)
         }
@@ -732,6 +736,7 @@ impl Island {
         let origin = self.origin(placement);
         if let Some(panel) = self.composed.as_mut() {
             let attached = placement.frame_dp.is_some();
+            panel.set_shadow(!attached);
             let morph_from = self.pending_morph.take();
             let do_hop = std::mem::take(&mut self.pending_hop);
             let do_dip = std::mem::take(&mut self.pending_dip);

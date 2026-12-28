@@ -9,8 +9,10 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::animation::FrameBuffer;
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
@@ -37,12 +39,57 @@ const MAX_TITLE_CHARS: usize = 48;
 const MAX_BODY_CHARS: usize = 96;
 
 /// One fresh Windows toast, ready for an alert banner.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ToastEvent {
     pub id: u32,
     pub app: String,
     pub title: String,
     pub body: String,
+    pub avatar: Option<Arc<FrameBuffer>>,
+    pub link: Option<String>,
+}
+
+/// Command sent from the shell thread to Windows Action Center.
+#[derive(Clone, Copy, Debug)]
+pub enum ToastCmd {
+    Remove(u32),
+    Clear,
+}
+
+type ToastCmdChannel = (Sender<ToastCmd>, Sender<()>);
+static TOAST_CMD: OnceLock<Mutex<Option<ToastCmdChannel>>> = OnceLock::new();
+
+fn cmd_slot() -> &'static Mutex<Option<ToastCmdChannel>> {
+    TOAST_CMD.get_or_init(|| Mutex::new(None))
+}
+
+/// Requests removal of a Windows notification by system ID.
+pub fn dismiss_system_toast(id: u32) {
+    if let Ok(guard) = cmd_slot().lock()
+        && let Some((cmd_tx, wake_tx)) = guard.as_ref()
+    {
+        let _ = cmd_tx.send(ToastCmd::Remove(id));
+        let _ = wake_tx.send(());
+    }
+}
+
+/// Requests clearing all Windows toast notifications from Action Center.
+pub fn clear_system_toasts() {
+    if let Ok(guard) = cmd_slot().lock()
+        && let Some((cmd_tx, wake_tx)) = guard.as_ref()
+    {
+        let _ = cmd_tx.send(ToastCmd::Clear);
+        let _ = wake_tx.send(());
+    }
+}
+
+/// Keeps dismissed IDs suppressed until Windows stops listing them, so
+/// dismissed notifications never resurrect on the next poll (Smooth's `still_gone`).
+fn still_gone(gone: &mut HashSet<u32>, present: &[u32], cleared: bool) {
+    if cleared {
+        gone.extend(present.iter().copied());
+    }
+    gone.retain(|id| present.contains(id));
 }
 
 impl ToastEvent {
@@ -194,7 +241,13 @@ pub fn spawn_toast_watcher(
         let mut seen = SeenIds::default();
         let mut seeded = false;
         let mut changes = Changes::default();
+        let mut gone: HashSet<u32> = HashSet::new();
+        let mut cleared_pending = false;
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<ToastCmd>();
         let (dir_tx, dir_rx) = std::sync::mpsc::channel::<()>();
+        if let Ok(mut guard) = cmd_slot().lock() {
+            *guard = Some((cmd_tx, dir_tx.clone()));
+        }
         let _dir_watcher = notifications_dir().and_then(|dir| {
             crate::runtime::caelestia::watcher::DirChangeWatcher::start(
                 vec![(dir, false)],
@@ -204,8 +257,27 @@ pub fn spawn_toast_watcher(
             )
         });
         loop {
-            let ask = changes.should_ask(list_stamp(), Instant::now());
+            let mut forced = false;
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    ToastCmd::Remove(id) => {
+                        let _ = listener.RemoveNotification(id);
+                        gone.insert(id);
+                        forced = true;
+                        changes.again = true;
+                    }
+                    ToastCmd::Clear => {
+                        let _ = listener.ClearNotifications();
+                        cleared_pending = true;
+                        forced = true;
+                        changes.again = true;
+                    }
+                }
+            }
+            let ask = forced || changes.should_ask(list_stamp(), Instant::now());
             if let Some(ids) = ask.then(|| current_toast_ids(&listener)).flatten() {
+                still_gone(&mut gone, &ids, cleared_pending);
+                cleared_pending = false;
                 if !seeded {
                     let old: Vec<u32> = ids
                         .iter()
@@ -215,7 +287,9 @@ pub fn spawn_toast_watcher(
                     seen.take_new(&old);
                     seeded = true;
                 }
-                let fresh = seen.take_new(&ids);
+                let active_ids: Vec<u32> =
+                    ids.into_iter().filter(|id| !gone.contains(id)).collect();
+                let fresh = seen.take_new(&active_ids);
                 if !fresh.is_empty() {
                     let events: Vec<ToastEvent> = fresh
                         .iter()
@@ -240,6 +314,9 @@ pub fn spawn_toast_watcher(
             } else {
                 std::thread::sleep(Duration::from_millis(TOAST_POLL_MS));
             }
+        }
+        if let Ok(mut guard) = cmd_slot().lock() {
+            *guard = None;
         }
     })
 }
@@ -270,9 +347,66 @@ fn created_ticks(listener: &UserNotificationListener, id: u32) -> Option<i64> {
         .map(|t| t.UniversalTime)
 }
 
-/// Reads one toast's app name plus title/body text. Anything unreadable
-/// yields `None` (a removed toast); the id stays marked seen.
+/// Reads one toast, preferring direct `wpndatabase.db` SQLite XML (to avoid
+/// Windows 11 WinRT `GetTextElements` stalls and retain avatars/protocol links)
+/// and falling back to WinRT.
 fn read_toast(listener: &UserNotificationListener, id: u32) -> Option<ToastEvent> {
+    if let Some(ev) = read_toast_sqlite(listener, id) {
+        return Some(ev);
+    }
+    read_toast_winrt(listener, id)
+}
+
+fn read_toast_sqlite(listener: &UserNotificationListener, id: u32) -> Option<ToastEvent> {
+    const SQL: &std::ffi::CStr = c"SELECT n.Payload, h.PrimaryId FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Id = ?1 ORDER BY n.ArrivalTime DESC LIMIT 1";
+    let db_path = notifications_dir()?.join("wpndatabase.db");
+    let db = termielle_platform::sqlite::Db::open(&db_path)?;
+    let row = db.rows(SQL, i64::from(id))?.pop()?;
+    let [xml, sender] = <[String; 2]>::try_from(row).ok()?;
+    let mut lines = termielle_platform::toast_xml::parse_lines(&xml).into_iter();
+    let title = trim_chars(&lines.next().unwrap_or_default(), MAX_TITLE_CHARS);
+    let body = trim_chars(&lines.collect::<Vec<_>>().join(" "), MAX_BODY_CHARS);
+    if title.is_empty() && body.is_empty() {
+        return None;
+    }
+    let app = listener
+        .GetNotification(id)
+        .ok()
+        .and_then(|n| n.AppInfo().ok())
+        .and_then(|a| a.DisplayInfo().ok())
+        .and_then(|d| d.DisplayName().ok())
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| sender_display_name(&sender));
+    let avatar = termielle_platform::toast_xml::parse_face(&xml)
+        .and_then(|face| decode_avatar(&face.path, face.round, 72));
+    let link = termielle_platform::toast_xml::parse_link(&xml);
+    Some(ToastEvent {
+        id,
+        app,
+        title,
+        body,
+        avatar,
+        link,
+    })
+}
+
+fn sender_display_name(primary_id: &str) -> String {
+    let base = primary_id
+        .split('!')
+        .next()
+        .unwrap_or(primary_id)
+        .rsplit(['\\', '.'])
+        .next()
+        .unwrap_or(primary_id);
+    if base.trim().is_empty() {
+        "Notification".to_string()
+    } else {
+        base.to_string()
+    }
+}
+
+fn read_toast_winrt(listener: &UserNotificationListener, id: u32) -> Option<ToastEvent> {
     let n = listener.GetNotification(id).ok()?;
     let app = n
         .AppInfo()
@@ -289,7 +423,75 @@ fn read_toast(listener: &UserNotificationListener, id: u32) -> Option<ToastEvent
         app,
         title,
         body,
+        avatar: None,
+        link: None,
     })
+}
+
+/// Decodes a local sender avatar image to `size_px x size_px` premultiplied BGRA
+/// using WIC, optionally applying an anti-aliased circular crop mask.
+fn decode_avatar(path: &str, round: bool, size_px: u32) -> Option<Arc<FrameBuffer>> {
+    use windows::Win32::Foundation::GENERIC_READ;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+        WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::core::HSTRING;
+
+    if size_px == 0 || !std::path::Path::new(path).exists() {
+        return None;
+    }
+    let wide = HSTRING::from(path);
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let decoder = factory
+            .CreateDecoderFromFilename(&wide, None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let scaler = factory.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(&frame, size_px, size_px, WICBitmapInterpolationModeFant)
+            .ok()?;
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        let stride = size_px * 4;
+        let mut pixels = vec![0u8; (stride * size_px) as usize];
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut pixels)
+            .ok()?;
+        if round {
+            let half = size_px as f32 * 0.5;
+            for y in 0..size_px {
+                for x in 0..size_px {
+                    let dx = x as f32 + 0.5 - half;
+                    let dy = y as f32 + 0.5 - half;
+                    let cov = (half - dx.hypot(dy)).clamp(0.0, 1.0);
+                    let i = ((y * size_px + x) * 4) as usize;
+                    for ch in &mut pixels[i..i + 4] {
+                        *ch = (f32::from(*ch) * cov).round() as u8;
+                    }
+                }
+            }
+        }
+        Some(Arc::new(FrameBuffer {
+            width: size_px,
+            height: size_px,
+            pixels_pbgra: pixels,
+            scale: 1.0,
+        }))
+    }
 }
 
 /// Toast text lines in layout order, skipping blanks.
@@ -353,5 +555,18 @@ mod tests {
             "still checked now and then"
         );
         assert!(c.should_ask(None, start), "no file: always ask");
+    }
+
+    #[test]
+    fn still_gone_suppresses_until_windows_drops_id() {
+        let mut gone = HashSet::new();
+        gone.insert(1);
+        still_gone(&mut gone, &[1, 2], false);
+        assert!(gone.contains(&1), "still listed by Windows, keep hidden");
+        still_gone(&mut gone, &[1, 2], true);
+        assert!(gone.contains(&1) && gone.contains(&2));
+        still_gone(&mut gone, &[2], false);
+        assert!(!gone.contains(&1), "dropped by Windows, free for reuse");
+        assert!(gone.contains(&2));
     }
 }

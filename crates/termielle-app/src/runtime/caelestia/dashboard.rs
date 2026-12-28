@@ -25,7 +25,7 @@ use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, SetCursor, WM_APP, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_SETCURSOR,
 };
 use windows::core::{PCWSTR, w};
 
@@ -159,6 +159,12 @@ unsafe extern "system" fn dash_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_NCHITTEST => {
+            if let Some(hit) = super::compose::hit_test_shadow(hwnd, lparam) {
+                return hit;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_SETCURSOR => {
             if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
@@ -174,10 +180,8 @@ unsafe extern "system" fn dash_wndproc(
         }
         WM_MOUSEMOVE => {
             INPUT.with(|q| q.track_leave(hwnd));
-            push_dash_event(DashEvent::Hover(
-                signed_lo(lparam.0 as usize),
-                signed_hi(lparam.0 as usize),
-            ));
+            let (x, y) = super::compose::content_xy(hwnd, lparam);
+            push_dash_event(DashEvent::Hover(x, y));
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
@@ -194,10 +198,8 @@ unsafe extern "system" fn dash_wndproc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            push_dash_event(DashEvent::Click(
-                signed_lo(lparam.0 as usize),
-                signed_hi(lparam.0 as usize),
-            ));
+            let (x, y) = super::compose::content_xy(hwnd, lparam);
+            push_dash_event(DashEvent::Click(x, y));
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

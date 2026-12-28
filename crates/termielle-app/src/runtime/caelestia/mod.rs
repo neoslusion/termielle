@@ -1244,6 +1244,7 @@ impl Shell {
         let edge = self.edge_offset_dp();
         self.sync_visualiser(left as i32, edge as i32);
         self.sync_live_wallpaper();
+        backdrop::ensure_compose_wallpaper(self.services.panel.0);
         let others_anim = self.render_others();
         let shown = wm::latest_monitors();
         let p = &self.params;
@@ -1510,7 +1511,15 @@ impl Shell {
         };
         let on_panel = panel.is_some_and(|h| {
             let mut r = RECT::default();
-            unsafe { GetWindowRect(h, &raw mut r) }.is_ok() && near(r)
+            if unsafe { GetWindowRect(h, &raw mut r) }.is_err() {
+                return false;
+            }
+            let pad = compose::shadow_inset(h);
+            r.left += pad;
+            r.top += pad;
+            r.right -= pad;
+            r.bottom -= pad;
+            near(r)
         });
         let on_strip = self
             .edges
@@ -1532,7 +1541,7 @@ impl Shell {
         };
         for batch in rx.try_iter() {
             for toast in batch.events {
-                notifications::push_notification(toast.display_title(), toast.display_subtitle());
+                notifications::push_system_notification(toast);
             }
         }
     }

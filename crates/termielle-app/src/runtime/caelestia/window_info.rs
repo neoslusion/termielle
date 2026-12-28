@@ -15,7 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetWindowRect, GetWindowThreadProcessId, IDC_HAND, LoadCursorW, MA_NOACTIVATE,
     PostMessageW, SetCursor, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_SETCURSOR,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -59,14 +59,6 @@ fn push_event(ev: WindowInfoEvent) {
     INPUT.with(|q| q.push(ev));
 }
 
-fn point(lparam: LPARAM) -> (i32, i32) {
-    let v = lparam.0 as usize;
-    (
-        i32::from(v as u16 as i16),
-        i32::from((v >> 16) as u16 as i16),
-    )
-}
-
 unsafe extern "system" fn window_info_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -74,6 +66,12 @@ unsafe extern "system" fn window_info_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_NCHITTEST => {
+            if let Some(hit) = super::compose::hit_test_shadow(hwnd, lparam) {
+                return hit;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_SETCURSOR => {
             if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
@@ -89,7 +87,7 @@ unsafe extern "system" fn window_info_wndproc(
         }
         WM_MOUSEMOVE => {
             INPUT.with(|q| q.track_leave(hwnd));
-            let (x, y) = point(lparam);
+            let (x, y) = super::compose::content_xy(hwnd, lparam);
             push_event(WindowInfoEvent::Hover(x, y));
             LRESULT(0)
         }
@@ -98,7 +96,7 @@ unsafe extern "system" fn window_info_wndproc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let (x, y) = point(lparam);
+            let (x, y) = super::compose::content_xy(hwnd, lparam);
             push_event(WindowInfoEvent::Click(x, y));
             LRESULT(0)
         }

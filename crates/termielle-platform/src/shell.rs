@@ -138,3 +138,19 @@ pub fn activate(action: ShellAction) {
         }
     }
 }
+
+/// Opens a safe protocol URL (e.g. `https://...`, `ms-settings:...`) via the
+/// Windows shell.
+pub fn open_url(url: &str) {
+    let target = HSTRING::from(url);
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}

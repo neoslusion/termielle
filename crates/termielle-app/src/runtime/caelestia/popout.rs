@@ -16,7 +16,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostThreadMessageW, SetCursor, WM_APP,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR,
 };
 use windows::core::{PCWSTR, w};
 
@@ -65,14 +65,6 @@ fn push_event(ev: PopoutEvent) {
     INPUT.with(|q| q.push(ev));
 }
 
-fn point(lparam: LPARAM) -> (i32, i32) {
-    let v = lparam.0 as usize;
-    (
-        i32::from(v as u16 as i16),
-        i32::from((v >> 16) as u16 as i16),
-    )
-}
-
 unsafe extern "system" fn popout_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -80,6 +72,12 @@ unsafe extern "system" fn popout_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_NCHITTEST => {
+            if let Some(hit) = super::compose::hit_test_shadow(hwnd, lparam) {
+                return hit;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_SETCURSOR => {
             if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
@@ -91,7 +89,7 @@ unsafe extern "system" fn popout_wndproc(
         }
         WM_MOUSEMOVE => {
             INPUT.with(|q| q.track_leave(hwnd));
-            let (x, y) = point(lparam);
+            let (x, y) = super::compose::content_xy(hwnd, lparam);
             push_event(PopoutEvent::Hover(x, y));
             LRESULT(0)
         }
@@ -100,7 +98,7 @@ unsafe extern "system" fn popout_wndproc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let (x, y) = point(lparam);
+            let (x, y) = super::compose::content_xy(hwnd, lparam);
             push_event(PopoutEvent::Click(x, y));
             LRESULT(0)
         }
