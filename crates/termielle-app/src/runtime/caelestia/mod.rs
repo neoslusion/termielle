@@ -3,13 +3,12 @@
 //! snapshot wakeups, and live dotfile hot-reloading.
 
 pub(crate) mod agents;
-mod anim;
+use termielle_motion as anim;
 mod backdrop;
 mod bar;
-mod brightness;
-mod bubble;
+use termielle_platform::{brightness, bubble, vpn, wifi};
 mod character;
-mod compose;
+use termielle_compose as compose;
 mod dashboard;
 mod desktop_clock;
 mod drawer;
@@ -37,10 +36,8 @@ pub(crate) mod theming;
 mod tray;
 mod ui;
 mod visualiser;
-mod vpn;
 pub(crate) mod watcher;
 mod weather;
-mod wifi;
 mod window_icons;
 mod window_info;
 
@@ -151,6 +148,7 @@ struct ShellParams {
     visualiser: termielle_wm::dotfiles::Visualiser,
     status_icons: bar::StatusIcons,
     hover_panels: termielle_wm::dotfiles::HoverPanels,
+    minimal_animations: bool,
     bar_scroll: termielle_wm::dotfiles::BarScroll,
     status_toasts: termielle_wm::dotfiles::StatusToasts,
     osd_microphone: bool,
@@ -183,6 +181,7 @@ impl ShellParams {
             visualiser: cfg.wm.visualiser,
             status_icons: bar::StatusIcons::from_ids(&cfg.wm.status_icons),
             hover_panels: cfg.wm.hover_panels,
+            minimal_animations: cfg.wm.minimal_animations,
             bar_scroll: cfg.wm.bar_scroll,
             status_toasts: cfg.wm.status_toasts,
             osd_microphone: cfg.wm.osd_microphone,
@@ -676,14 +675,37 @@ struct Shell {
     mic: Option<VolumeSnapshot>,
     /// False while the display is off or the session is locked.
     session_visible: bool,
+    /// Click-through radial glow pulsed when the pointer touches a hover edge.
+    /// Declared before `_compose` so its visuals drop before the compositor.
+    edge_touch: Option<compose::EdgeTouchGlow>,
     /// Declared last, so COM, the DispatcherQueue, and the composition device
     /// stay initialized until every composed panel and watcher is gone.
     _compose: compose::ComposeThreadGuard,
 }
 
+fn sync_motion_config(minimal_animations: bool) {
+    let (style, speed) = if minimal_animations {
+        (
+            termielle_motion::Style::Calm,
+            termielle_motion::Speed::Snappy,
+        )
+    } else {
+        (
+            termielle_motion::Style::Springy,
+            termielle_motion::Speed::Normal,
+        )
+    };
+    termielle_motion::set_motion_config(style, speed);
+}
+
 impl Shell {
     fn new(params: ShellParams, thread_id: u32, rx: mpsc::Receiver<ShellMsg>) -> Self {
+        termielle_motion::set_animations_enabled_probe(|| {
+            !game_mode() && crate::win_util::system_animations_enabled()
+        });
+        sync_motion_config(params.minimal_animations);
         let compose = compose::ComposeThreadGuard::new();
+        let edge_touch = compose::EdgeTouchGlow::new().ok();
         let volume_notify: VolumeNotify = Arc::new(move || unsafe {
             let _ = PostThreadMessageW(thread_id, MSG_VOLUME_CHANGED, WPARAM(0), LPARAM(0));
         });
@@ -752,6 +774,7 @@ impl Shell {
             }),
             mic: None,
             session_visible: true,
+            edge_touch,
             _compose: compose,
         }
     }
@@ -1411,6 +1434,13 @@ impl Shell {
     /// The pointer touched a hover strip: shows its panel.
     fn on_edge_hover(&mut self, index: usize) {
         use edges::Edge;
+        if let Some(glow) = self.edge_touch.as_mut() {
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&raw mut pt) }.is_ok() {
+                let scale = self.services.panel.1.max(1.0);
+                glow.pulse_at(pt.x, pt.y, 120.0 * scale, self.services.scheme.accent);
+            }
+        }
         match Edge::from_index(index) {
             Some(Edge::Osd) => {
                 if self.vol_osd.as_ref().is_some_and(VolumeOsd::is_open) {
@@ -1598,6 +1628,7 @@ impl Shell {
                         self.watcher.reset();
                     }
                     self.params = *next;
+                    sync_motion_config(self.params.minimal_animations);
                     backdrop::set_look(self.params.transparency);
                     let _ = self.services.refresh();
                     self.sync_mic_watch();

@@ -35,7 +35,7 @@ use windows::core::PCWSTR;
 pub(crate) mod caelestia;
 mod ctl;
 mod dotfiles;
-mod layered;
+pub(crate) use termielle_compose::layered;
 pub(crate) mod wm;
 mod worker;
 

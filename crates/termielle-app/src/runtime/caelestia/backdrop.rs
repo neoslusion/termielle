@@ -49,6 +49,14 @@ thread_local! {
     static ISLAND_GENERATION: Cell<u64> = const { Cell::new(0) };
 }
 
+fn sync_compose_backdrop() {
+    termielle_compose::set_backdrop_look(termielle_compose::BackdropLook {
+        enabled: is_on(),
+        dark: is_dark(),
+        solid_fallback_bgra: solid_fallback_bgra(),
+    });
+}
+
 /// Sets the look of everything this thread draws.
 pub(super) fn set_look(transparency: Transparency) {
     let look = transparency.enabled.then(|| transparency.clamped());
@@ -56,6 +64,7 @@ pub(super) fn set_look(transparency: Transparency) {
     if look.is_none() {
         WALLPAPERS.with_borrow_mut(Vec::clear);
     }
+    sync_compose_backdrop();
 }
 
 pub(super) fn is_on() -> bool {
@@ -87,6 +96,7 @@ pub(super) fn styled(mut scheme: CaelestiaScheme) -> CaelestiaScheme {
         scheme.surface[3] = alpha(look.layers);
         scheme.raised[3] = alpha(look.layers + 0.25);
     }
+    sync_compose_backdrop();
     scheme
 }
 

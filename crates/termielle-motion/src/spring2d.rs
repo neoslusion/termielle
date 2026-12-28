@@ -8,31 +8,31 @@
 /// silhouette morphs continuously instead of snapping between the pill and
 /// the expanded card.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Spring2D {
+pub struct Spring2D {
     /// Current animated width.
-    pub(crate) x: f32,
+    pub x: f32,
     /// Current animated height.
-    pub(crate) y: f32,
+    pub y: f32,
     /// Current animated corner radius.
-    pub(crate) z: f32,
+    pub z: f32,
     /// Current width velocity in px/s.
-    pub(crate) vx: f32,
+    pub vx: f32,
     /// Current height velocity in px/s.
-    pub(crate) vy: f32,
+    pub vy: f32,
     /// Current radius velocity in px/s.
-    pub(crate) vz: f32,
+    pub vz: f32,
     /// Target width.
-    pub(crate) target_x: f32,
+    pub target_x: f32,
     /// Target height.
-    pub(crate) target_y: f32,
+    pub target_y: f32,
     /// Target corner radius.
     target_z: f32,
     /// Where this morph started, so interrupted morphs still report progress.
     start_x: f32,
     start_y: f32,
     start_z: f32,
-    /// Params from `spring_params(animation_ms, spring_bounce)`.
-    pub(crate) stiffness: f32,
+    /// Spring stiffness and damping parameters.
+    pub stiffness: f32,
     damping: f32,
     /// High-water mark for content sequencing. Physical geometry may overshoot,
     /// but opacity/offset must never rewind when a morph is interrupted.
@@ -73,14 +73,16 @@ fn integrate(x: &mut f32, v: &mut f32, target: f32, stiffness: f32, damping: f32
 }
 
 impl Spring2D {
-    pub(crate) fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
         from_w: u32,
         from_h: u32,
         from_r: f32,
         target_w: u32,
         target_h: u32,
         target_r: f32,
-        params: termielle_core::SpringParams,
+        stiffness: f32,
+        damping: f32,
     ) -> Self {
         Self {
             x: from_w as f32,
@@ -95,8 +97,8 @@ impl Spring2D {
             start_x: from_w as f32,
             start_y: from_h as f32,
             start_z: from_r,
-            stiffness: params.stiffness,
-            damping: params.damping,
+            stiffness,
+            damping,
             max_progress: 0.0,
         }
     }
@@ -117,7 +119,7 @@ impl Spring2D {
     }
 
     /// Integrates one step of `dt` seconds. Returns ((width, height, radius), settled).
-    pub(crate) fn step(&mut self, dt: f32) -> ((u32, u32, u32), bool) {
+    pub fn step(&mut self, dt: f32) -> ((u32, u32, u32), bool) {
         integrate(
             &mut self.x,
             &mut self.vx,

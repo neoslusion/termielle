@@ -21,20 +21,20 @@ use crate::animation::FrameBuffer;
 use crate::animation::notch::{
     blend_frame_over, blit_rounded_pixels, draw_rounded_rect, smoothstep,
 };
-use crate::animation::spring::Spring2D;
 use crate::bar::volume::VolumeSnapshot;
 use crate::runtime::layered::present_layered;
 use crate::tasks::ThumbBitmap;
 use crate::theme::wallpaper::CaelestiaScheme;
 use termielle_core::VisualState;
+use termielle_motion::Spring2D;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassW,
     SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -140,8 +140,17 @@ pub(crate) enum IslandAction {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum IslandEvent {
+    Press(i32, i32),
     Click(i32, i32),
     Leave,
+}
+
+/// Pending GPU scrolling marquee computed during `draw_view` (logical slot + strip).
+struct IslandMarquee {
+    slot_dp: (i32, i32, u32, u32),
+    stride_px: f32,
+    strip: FrameBuffer,
+    content_key: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +186,12 @@ unsafe extern "system" fn island_wndproc(
         }
         WM_MOUSELEAVE => {
             INPUT.with(|q| q.left(IslandEvent::Leave));
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = i32::from(lparam.0 as u16 as i16);
+            let y = i32::from((lparam.0 >> 16) as u16 as i16);
+            push_event(IslandEvent::Press(x, y));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -248,6 +263,10 @@ pub(crate) struct Island {
     /// Previous logical `(w, h, r)` saved when a composed view changes size,
     /// consumed once by `show_frame` to kick off a GPU spring morph.
     pending_morph: Option<(u32, u32, u32)>,
+    pending_hop: bool,
+    pending_dip: bool,
+    /// Prepared GPU marquee for the current frame, positioned relative to `self.frame`.
+    marquee: Option<(i32, i32, IslandMarquee)>,
 }
 
 impl Island {
@@ -320,6 +339,9 @@ impl Island {
             hits: Vec::new(),
             composed,
             pending_morph: None,
+            pending_hop: false,
+            pending_dip: false,
+            marquee: None,
         })
     }
 
@@ -335,11 +357,19 @@ impl Island {
     }
 
     pub(crate) fn set_level(&mut self, level: Option<Level>) {
+        if level.is_some() && level != self.level {
+            self.pending_dip = true;
+        }
         self.level = level;
     }
 
     /// The newest notification still on screen, or none.
     pub(crate) fn set_alert(&mut self, alert: Option<(u64, String, String)>) {
+        let new_id = alert.as_ref().map(|(id, ..)| *id);
+        let old_id = self.alert.as_ref().map(|(id, ..)| *id);
+        if new_id.is_some() && new_id != old_id && new_id > Some(self.dismissed_alert) {
+            self.pending_hop = true;
+        }
         self.alert = alert;
     }
 
@@ -409,7 +439,8 @@ impl Island {
                     target.0,
                     target.1,
                     target.2 as f32,
-                    params,
+                    params.stiffness,
+                    params.damping,
                 ));
                 self.last_step = Instant::now();
             }
@@ -485,11 +516,15 @@ impl Island {
     fn hide(&mut self) {
         self.spring = None;
         self.pending_morph = None;
+        self.pending_hop = false;
+        self.pending_dip = false;
+        self.marquee = None;
         self.size = self.view.size(self.with_character);
         self.frame = FrameBuffer::default();
         self.base = FrameBuffer::default();
         self.hits.clear();
         if let Some(panel) = self.composed.as_mut() {
+            panel.set_marquee(None);
             panel.hide_static();
         }
         if self.shown {
@@ -502,45 +537,64 @@ impl Island {
 
     pub(crate) fn handle_event(&mut self, ev: IslandEvent) -> IslandAction {
         match ev {
-            IslandEvent::Leave if self.expanded => {
-                self.expanded = false;
-                IslandAction::Redraw
+            IslandEvent::Press(x, y) => {
+                if let Some(panel) = self.composed.as_mut() {
+                    panel.set_pressed(true, Some((x as f32, y as f32)));
+                }
+                IslandAction::None
             }
-            IslandEvent::Leave => IslandAction::None,
-            IslandEvent::Click(x, y) => match &self.view {
-                View::Alert { .. } => {
-                    if let Some((id, ..)) = &self.alert {
-                        self.dismissed_alert = *id;
-                    }
-                    IslandAction::OpenSidebar
+            IslandEvent::Leave => {
+                if let Some(panel) = self.composed.as_mut() {
+                    panel.set_pressed(false, None);
                 }
-                View::Player(track) => {
-                    let hit = self
-                        .hits
-                        .iter()
-                        .find(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
-                    use crate::tasks::transport::Command;
-                    match hit.map(|(h, _)| *h) {
-                        Some(Hit::Prev) => {
-                            IslandAction::Media(Command::Previous, track.app.clone())
-                        }
-                        Some(Hit::Toggle) => {
-                            IslandAction::Media(Command::Toggle, track.app.clone())
-                        }
-                        Some(Hit::Next) => IslandAction::Media(Command::Next, track.app.clone()),
-                        None => {
-                            self.expanded = false;
-                            IslandAction::Redraw
-                        }
-                    }
-                }
-                View::Media(_) => {
-                    self.expanded = true;
+                if self.expanded {
+                    self.expanded = false;
                     IslandAction::Redraw
+                } else {
+                    IslandAction::None
                 }
-                View::Clock(_) => IslandAction::OpenDashboard,
-                View::Level(_) => IslandAction::None,
-            },
+            }
+            IslandEvent::Click(x, y) => {
+                if let Some(panel) = self.composed.as_mut() {
+                    panel.set_pressed(false, None);
+                }
+                match &self.view {
+                    View::Alert { .. } => {
+                        if let Some((id, ..)) = &self.alert {
+                            self.dismissed_alert = *id;
+                        }
+                        self.pending_dip = true;
+                        IslandAction::OpenSidebar
+                    }
+                    View::Player(track) => {
+                        let hit = self.hits.iter().find(|(_, r)| {
+                            x >= r.left && x < r.right && y >= r.top && y < r.bottom
+                        });
+                        use crate::tasks::transport::Command;
+                        match hit.map(|(h, _)| *h) {
+                            Some(Hit::Prev) => {
+                                IslandAction::Media(Command::Previous, track.app.clone())
+                            }
+                            Some(Hit::Toggle) => {
+                                IslandAction::Media(Command::Toggle, track.app.clone())
+                            }
+                            Some(Hit::Next) => {
+                                IslandAction::Media(Command::Next, track.app.clone())
+                            }
+                            None => {
+                                self.expanded = false;
+                                IslandAction::Redraw
+                            }
+                        }
+                    }
+                    View::Media(_) => {
+                        self.expanded = true;
+                        IslandAction::Redraw
+                    }
+                    View::Clock(_) => IslandAction::OpenDashboard,
+                    View::Level(_) => IslandAction::None,
+                }
+            }
         }
     }
 
@@ -605,18 +659,22 @@ impl Island {
             scale,
         );
         self.hits.clear();
+        let mut marquee_out = None;
+        let use_marquee = self.composed.is_some();
         draw_view(
             &mut content,
             &self.view,
             (tw - room, th),
             self.scheme,
             &mut self.hits,
+            use_marquee.then_some(&mut marquee_out),
         );
         // Content is centred on the shape while it morphs.
         let (dx, dy) = (
             fillet as i32 + (w as i32 - tw as i32) / 2 + room as i32,
             (h as i32 - th as i32) / 2,
         );
+        self.marquee = marquee_out.map(|m| (dx, dy, m));
         blend_frame_over(&mut self.frame, &content, dx, dy, alpha);
         for (_, rect) in &mut self.hits {
             let (ox, oy) = (
@@ -675,6 +733,8 @@ impl Island {
         if let Some(panel) = self.composed.as_mut() {
             let attached = placement.frame_dp.is_some();
             let morph_from = self.pending_morph.take();
+            let do_hop = std::mem::take(&mut self.pending_hop);
+            let do_dip = std::mem::take(&mut self.pending_dip);
             if attached {
                 let _ =
                     panel.upload_with_backdrop(self.hwnd, &self.frame, origin, 0.0, false, false);
@@ -705,6 +765,29 @@ impl Island {
                     animate_from,
                 );
             }
+            if let Some((dx, dy, ref m)) = self.marquee {
+                let s = placement.scale;
+                let (sx, sy, sw, sh) = m.slot_dp;
+                panel.set_marquee(Some(termielle_compose::MarqueeSpec {
+                    rect: (
+                        (dx + sx) as f32 * s,
+                        (dy + sy) as f32 * s,
+                        sw as f32 * s,
+                        sh as f32 * s,
+                    ),
+                    stride_px: m.stride_px,
+                    strip: &m.strip,
+                    soft_px: 8.0 * s,
+                    content_key: m.content_key,
+                }));
+            } else {
+                panel.set_marquee(None);
+            }
+            if do_hop {
+                panel.hop(4.5 * placement.scale);
+            } else if do_dip {
+                panel.dip(3.0 * placement.scale);
+            }
             self.shown = true;
             return;
         }
@@ -727,6 +810,61 @@ impl Island {
     }
 }
 
+/// Builds a pre-rendered double-copy strip for a GPU scrolling marquee if
+/// `text` overflows `slot.2` logical dp.
+fn build_marquee_strip(
+    text: &str,
+    font_size: i32,
+    bold: bool,
+    color: [u8; 4],
+    slot_dp: (i32, i32, u32, u32),
+    scale: f32,
+) -> Option<IslandMarquee> {
+    use std::hash::{Hash, Hasher};
+    let (_, _, slot_w, slot_h) = slot_dp;
+    if slot_w <= 16 || slot_h == 0 || text.is_empty() {
+        return None;
+    }
+    let text_w = crate::animation::text_metrics::width(text, font_size, bold, scale);
+    if text_w <= slot_w {
+        return None;
+    }
+    let soft_dp = 8u32;
+    let stride_dp = text_w + 36;
+    let strip_w_dp = stride_dp + slot_w;
+    let strip_w_px = (strip_w_dp as f32 * scale).round().max(1.0) as u32;
+    let strip_h_px = (slot_h as f32 * scale).round().max(1.0) as u32;
+    let mut strip = FrameBuffer::default();
+    strip.resize_cleared(strip_w_px, strip_h_px, scale);
+    ui::text(
+        &mut strip,
+        text,
+        (soft_dp as i32, 0, stride_dp, slot_h),
+        font_size,
+        bold,
+        color,
+    );
+    ui::text(
+        &mut strip,
+        text,
+        ((soft_dp + stride_dp) as i32, 0, stride_dp, slot_h),
+        font_size,
+        bold,
+        color,
+    );
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    color.hash(&mut hasher);
+    font_size.hash(&mut hasher);
+    bold.hash(&mut hasher);
+    Some(IslandMarquee {
+        slot_dp,
+        stride_px: stride_dp as f32 * scale,
+        strip,
+        content_key: hasher.finish(),
+    })
+}
+
 /// Lays out `view` in a `size` box (dp), recording the player's buttons in
 /// device pixels.
 fn draw_view(
@@ -735,6 +873,7 @@ fn draw_view(
     size: (u32, u32),
     scheme: CaelestiaScheme,
     hits: &mut Vec<(Hit, RECT)>,
+    marquee_out: Option<&mut Option<IslandMarquee>>,
 ) {
     let (w, h) = size;
     match view {
@@ -770,14 +909,19 @@ fn draw_view(
                 format!("{} · {}", track.title, track.artist)
             };
             let x = 8 + h; // past the cover, which is as wide as it is high
-            ui::text(
-                frame,
-                &line,
-                (x as i32, 0, w - x - 14, h),
-                ui::BODY,
-                false,
-                scheme.primary,
-            );
+            let slot = (x as i32, 0, w - x - 14, h);
+            let drawn_marquee = if let Some(out) = marquee_out
+                && let Some(m) =
+                    build_marquee_strip(&line, ui::BODY, false, scheme.primary, slot, frame.scale)
+            {
+                *out = Some(m);
+                true
+            } else {
+                false
+            };
+            if !drawn_marquee {
+                ui::text(frame, &line, slot, ui::BODY, false, scheme.primary);
+            }
         }
         View::Level(level) => {
             let color = if level.muted {
@@ -872,14 +1016,31 @@ fn draw_view(
             }
             let text_x = 12 + art_size as i32 + 14;
             let text_w = w - text_x as u32 - 16;
-            ui::centred(
-                frame,
-                &track.title,
-                (text_x, 12, text_w, 22),
-                ui::TITLE,
-                true,
-                scheme.primary,
-            );
+            let title_slot = (text_x, 12, text_w, 22);
+            let title_marquee = if let Some(out) = marquee_out
+                && let Some(m) = build_marquee_strip(
+                    &track.title,
+                    ui::TITLE,
+                    true,
+                    scheme.primary,
+                    title_slot,
+                    frame.scale,
+                ) {
+                *out = Some(m);
+                true
+            } else {
+                false
+            };
+            if !title_marquee {
+                ui::centred(
+                    frame,
+                    &track.title,
+                    title_slot,
+                    ui::TITLE,
+                    true,
+                    scheme.primary,
+                );
+            }
             ui::centred(
                 frame,
                 &track.artist,
@@ -974,7 +1135,14 @@ pub(super) fn sample_frames(
             (h as f32 * scale) as u32,
             scale,
         );
-        draw_view(&mut content, &view, (w - room, h), scheme, &mut Vec::new());
+        draw_view(
+            &mut content,
+            &view,
+            (w - room, h),
+            scheme,
+            &mut Vec::new(),
+            None,
+        );
         blend_frame_over(&mut frame, &content, room as i32, 0, 255);
         if room > 0 {
             let character =
@@ -1032,6 +1200,9 @@ mod tests {
             hits: Vec::new(),
             composed: None,
             pending_morph: None,
+            pending_hop: false,
+            pending_dip: false,
+            marquee: None,
         }
     }
 
@@ -1053,7 +1224,16 @@ mod tests {
                     termielle_core::spring_params(350, 0.18),
                     termielle_core::spring_params(300, 0.0),
                 ] {
-                    let mut s = Spring2D::new(a.0, a.1, a.2 as f32, b.0, b.1, b.2 as f32, params);
+                    let mut s = Spring2D::new(
+                        a.0,
+                        a.1,
+                        a.2 as f32,
+                        b.0,
+                        b.1,
+                        b.2 as f32,
+                        params.stiffness,
+                        params.damping,
+                    );
                     let steps = (1..=600).find(|_| s.step(1.0 / 60.0).1);
                     assert!(
                         steps.is_some_and(|n| n < 120),
@@ -1171,6 +1351,7 @@ mod tests {
             (w, h),
             CaelestiaScheme::default(),
             &mut i.hits,
+            None,
         );
         let toggle = i
             .hits

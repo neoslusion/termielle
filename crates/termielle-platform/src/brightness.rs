@@ -234,7 +234,7 @@ fn from_percent(lo: u32, hi: u32, percent: u8) -> u32 {
 
 /// Current brightness in percent: the laptop panel, else the first
 /// external monitor that answers.
-pub(crate) fn get() -> Option<u8> {
+pub fn get() -> Option<u8> {
     let _com = Apartment::new(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED).ok();
     if let Some(level) = Panel::open().and_then(|p| p.get()) {
         return Some(level);
@@ -246,7 +246,7 @@ pub(crate) fn get() -> Option<u8> {
 }
 
 /// Sets every screen that can change to `percent`; false when none could.
-pub(crate) fn set(percent: u8) -> bool {
+pub fn set(percent: u8) -> bool {
     let _com = Apartment::new(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED).ok();
     let percent = percent.min(100);
     let mut done = Panel::open().and_then(|p| p.set(percent)).is_some();
@@ -260,7 +260,7 @@ pub(crate) fn set(percent: u8) -> bool {
 }
 
 /// Moves brightness by `delta` percent; returns the new level.
-pub(crate) fn step(delta: i8) -> Option<u8> {
+pub fn step(delta: i8) -> Option<u8> {
     let next = (i16::from(get()?) + i16::from(delta)).clamp(0, 100) as u8;
     set(next).then_some(next)
 }

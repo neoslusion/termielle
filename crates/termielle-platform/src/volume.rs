@@ -24,7 +24,7 @@ pub struct VolumeSnapshot {
 
 /// Called from an audio thread when the volume, mute state or default output
 /// device changes. Keep it short: post a message and return.
-pub(crate) type VolumeNotify = Arc<dyn Fn() + Send + Sync>;
+pub type VolumeNotify = Arc<dyn Fn() + Send + Sync>;
 
 #[windows::core::implement(IAudioEndpointVolumeCallback)]
 struct VolumeCallback {
@@ -77,7 +77,7 @@ impl IMMNotificationClient_Impl for DeviceCallback_Impl {
 
 /// Live registration for volume and default-device change events. Dropping
 /// it unregisters both.
-pub(crate) struct VolumeWatcher {
+pub struct VolumeWatcher {
     device_id: String,
     enumerator: IMMDeviceEnumerator,
     endpoint: IAudioEndpointVolume,
@@ -98,7 +98,7 @@ impl Drop for VolumeWatcher {
 /// Registers `notify` for changes on the current default output device. A
 /// no-op when `watcher` already follows that device. The calling thread must
 /// keep COM initialized while the watcher lives.
-pub(crate) fn watch_volume(
+pub fn watch_volume(
     watcher: &mut Option<VolumeWatcher>,
     notify: VolumeNotify,
 ) -> windows::core::Result<Option<String>> {
@@ -106,7 +106,7 @@ pub(crate) fn watch_volume(
 }
 
 /// [`watch_volume`] for the default microphone.
-pub(crate) fn watch_mic(
+pub fn watch_mic(
     watcher: &mut Option<VolumeWatcher>,
     notify: VolumeNotify,
 ) -> windows::core::Result<Option<String>> {

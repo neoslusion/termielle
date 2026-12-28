@@ -22,7 +22,7 @@ const TOGETHER: Duration = Duration::from_millis(400);
 const GOES_ON: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Default)]
-pub(super) struct VolumeBubble {
+pub struct VolumeBubble {
     volume: Option<Instant>,
     window: Option<Instant>,
     taken: Option<Instant>,
@@ -30,13 +30,13 @@ pub(super) struct VolumeBubble {
 
 impl VolumeBubble {
     /// Records a volume change; returns `true` when it matches the Explorer bubble.
-    pub(super) fn on_volume(&mut self, now: Instant) -> bool {
+    pub fn on_volume(&mut self, now: Instant) -> bool {
         self.volume = Some(now);
         self.take(now)
     }
 
     /// Records the Explorer flyout appearing; returns `true` when it is for volume.
-    pub(super) fn on_window(&mut self, now: Instant) -> bool {
+    pub fn on_window(&mut self, now: Instant) -> bool {
         self.window = Some(now);
         self.take(now)
     }
@@ -71,7 +71,7 @@ fn class_name(hwnd: HWND) -> String {
 }
 
 /// True when `hwnd` is a small `XamlExplorerHostIslandWindow` flyout.
-pub(super) fn is_explorer_bubble(hwnd: HWND) -> bool {
+pub fn is_explorer_bubble(hwnd: HWND) -> bool {
     if hwnd.is_invalid() || class_name(hwnd) != EXPLORER_ISLAND_CLASS {
         return false;
     }
@@ -92,7 +92,7 @@ pub(super) fn is_explorer_bubble(hwnd: HWND) -> bool {
 }
 
 /// Asynchronously hides Explorer's flyout so a hung shell never stalls ours.
-pub(super) fn hide_bubble(hwnd: HWND) {
+pub fn hide_bubble(hwnd: HWND) {
     if hwnd.is_invalid() {
         return;
     }

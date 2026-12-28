@@ -92,7 +92,7 @@ fn suspend() -> windows::core::Result<()> {
 }
 
 /// Signs out the current Windows user session via `ExitWindowsEx`.
-pub(crate) fn sign_out() {
+pub fn sign_out() {
     if let Err(error) = unsafe { ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_MAJOR_OTHER) } {
         eprintln!("Could not sign out of Windows: {error}");
     }
@@ -131,7 +131,7 @@ pub fn activate(action: ShellAction) {
         }
         ShellAction::ToggleBluetooth => {
             std::thread::spawn(|| {
-                let _ = crate::bar::connectivity::toggle_radio(
+                let _ = crate::connectivity::toggle_radio(
                     windows::Devices::Radios::RadioKind::Bluetooth,
                 );
             });

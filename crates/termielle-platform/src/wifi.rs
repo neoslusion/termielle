@@ -15,14 +15,14 @@ use windows::core::{GUID, PCWSTR};
 
 /// One network in range.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WifiNetwork {
-    pub(crate) ssid: String,
+pub struct WifiNetwork {
+    pub ssid: String,
     /// 0..=100.
-    pub(crate) signal: u8,
-    pub(crate) connected: bool,
+    pub signal: u8,
+    pub connected: bool,
     /// Windows has a saved profile, so it connects without a password.
-    pub(crate) profile: Option<String>,
-    pub(crate) secured: bool,
+    pub profile: Option<String>,
+    pub secured: bool,
     interface: GUID,
 }
 
@@ -138,7 +138,7 @@ fn merge(entries: Vec<WlanEntry>) -> Vec<WifiNetwork> {
 }
 
 /// Networks in range from Windows' last scan; empty without Wi-Fi.
-pub(crate) fn list_networks() -> Vec<WifiNetwork> {
+pub fn list_networks() -> Vec<WifiNetwork> {
     let Some(client) = Client::open() else {
         return Vec::new();
     };
@@ -151,7 +151,7 @@ pub(crate) fn list_networks() -> Vec<WifiNetwork> {
 }
 
 /// Connects to a network with a saved profile.
-pub(crate) fn connect(network: &WifiNetwork) -> Result<(), String> {
+pub fn connect(network: &WifiNetwork) -> Result<(), String> {
     let profile = network
         .profile
         .as_deref()

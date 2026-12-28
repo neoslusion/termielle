@@ -316,8 +316,11 @@ version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
+ "termielle-compose",
  "termielle-core",
  "termielle-ipc",
+ "termielle-motion",
+ "termielle-platform",
  "termielle-wm",
  "thiserror",
  "windows",
@@ -331,6 +334,17 @@ name = "termielle-asset"
 version = "0.3.0"
 dependencies = [
  "gif",
+]
+
+[[package]]
+name = "termielle-compose"
+version = "0.3.0"
+dependencies = [
+ "termielle-motion",
+ "termielle-platform",
+ "windows",
+ "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]
@@ -361,6 +375,21 @@ dependencies = [
  "termielle-core",
  "thiserror",
  "windows",
+]
+
+[[package]]
+name = "termielle-motion"
+version = "0.3.0"
+
+[[package]]
+name = "termielle-platform"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows",
+ "windows-core",
+ "windows-future",
 ]
 
 [[package]]

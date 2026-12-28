@@ -9,39 +9,35 @@
 
 use std::time::{Duration, Instant};
 
-use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
-};
-
 /// Snappy arrival with subtle (~0.8%) spring settle.
-pub(crate) const OPEN_SPRING: Spring = Spring::new(22.0, 0.84);
+pub const OPEN_SPRING: Spring = Spring::new(22.0, 0.84);
 /// Critically damped retreat: fast exit with zero overshoot.
-pub(crate) const CLOSE_SPRING: Spring = Spring::new(26.0, 1.0);
+pub const CLOSE_SPRING: Spring = Spring::new(26.0, 1.0);
 /// Envelope threshold at which a spring is considered settled.
 const SETTLE_EPS: f32 = 0.0005;
 
 /// A unit-mass damped harmonic oscillator. `omega` is the undamped angular
 /// frequency in rad/s; `zeta` is the damping ratio.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Spring {
-    pub(crate) omega: f32,
-    pub(crate) zeta: f32,
+pub struct Spring {
+    pub omega: f32,
+    pub zeta: f32,
 }
 
 impl Spring {
-    pub(crate) const fn new(omega: f32, zeta: f32) -> Self {
+    pub const fn new(omega: f32, zeta: f32) -> Self {
         Self { omega, zeta }
     }
 
     /// What Windows `CreateSpringScalarAnimation::SetPeriod` calls `Period`.
     /// Despite the name, it is `1 / omega` (measured empirically by Smooth).
-    pub(crate) fn period(&self) -> Duration {
+    pub fn period(&self) -> Duration {
         Duration::from_secs_f32(1.0 / self.omega)
     }
 
     /// Exact analytical position and velocity `t` seconds after starting at
     /// `x0` with velocity `v0` heading toward `target`.
-    pub(crate) fn sample(&self, x0: f32, v0: f32, target: f32, t: f32) -> (f32, f32) {
+    pub fn sample(&self, x0: f32, v0: f32, target: f32, t: f32) -> (f32, f32) {
         if !t.is_finite() || t <= 0.0 {
             return (x0, v0);
         }
@@ -79,7 +75,7 @@ impl Spring {
     }
 
     /// Time in seconds until the exponential envelope drops within `eps`.
-    pub(crate) fn settle(&self, eps: f32) -> f32 {
+    pub fn settle(&self, eps: f32) -> f32 {
         let decay = if self.zeta <= 1.0 {
             self.zeta * self.omega
         } else {
@@ -90,7 +86,7 @@ impl Spring {
 
     /// Peak fractional overshoot of a step response from rest.
     #[cfg(test)]
-    pub(crate) fn overshoot(&self) -> f32 {
+    pub fn overshoot(&self) -> f32 {
         if self.zeta >= 1.0 {
             0.0
         } else {
@@ -103,8 +99,8 @@ impl Spring {
 /// runs so mid-flight retargeting preserves exact position and velocity without
 /// querying the compositor.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Animated {
-    pub(crate) spring: Spring,
+pub struct Animated {
+    pub spring: Spring,
     from: f32,
     velocity: f32,
     target: f32,
@@ -113,7 +109,7 @@ pub(crate) struct Animated {
 }
 
 impl Animated {
-    pub(crate) fn new(value: f32) -> Self {
+    pub fn new(value: f32) -> Self {
         Self {
             spring: OPEN_SPRING,
             from: value,
@@ -124,11 +120,11 @@ impl Animated {
         }
     }
 
-    pub(crate) fn target(&self) -> f32 {
+    pub fn target(&self) -> f32 {
         self.target
     }
 
-    pub(crate) fn at(&self, now: Instant) -> (f32, f32) {
+    pub fn at(&self, now: Instant) -> (f32, f32) {
         if self.instant {
             return (self.target, 0.0);
         }
@@ -140,18 +136,18 @@ impl Animated {
     }
 
     #[cfg(test)]
-    pub(crate) fn value(&self, now: Instant) -> f32 {
+    pub fn value(&self, now: Instant) -> f32 {
         self.at(now).0
     }
 
-    pub(crate) fn settled(&self, now: Instant) -> bool {
+    pub fn settled(&self, now: Instant) -> bool {
         self.instant
             || now.saturating_duration_since(self.start).as_secs_f32()
                 > self.spring.settle(SETTLE_EPS)
     }
 
     /// Time remaining until the value stays within `eps` of its target.
-    pub(crate) fn left(&self, now: Instant, eps: f32) -> Duration {
+    pub fn left(&self, now: Instant, eps: f32) -> Duration {
         if self.settled(now) {
             return Duration::ZERO;
         }
@@ -177,7 +173,7 @@ impl Animated {
         })
     }
 
-    pub(crate) fn set(&mut self, value: f32) {
+    pub fn set(&mut self, value: f32) {
         *self = Self {
             target: value,
             from: value,
@@ -190,7 +186,7 @@ impl Animated {
     /// Retargets toward `target`, keeping current position and velocity.
     /// Passing `None` snaps immediately (reduced motion). Returns the initial
     /// velocity used by the new motion.
-    pub(crate) fn go(&mut self, now: Instant, target: f32, spring: Option<Spring>) -> f32 {
+    pub fn go(&mut self, now: Instant, target: f32, spring: Option<Spring>) -> f32 {
         let Some(spring) = spring else {
             self.set(target);
             return 0.0;
@@ -208,54 +204,35 @@ impl Animated {
     }
 }
 
-/// Returns `true` when Windows client-area animations are enabled and Termielle
-/// game mode is off.
-pub(crate) fn system_animations_enabled() -> bool {
-    if super::game_mode() {
-        return false;
-    }
-    let mut enabled = windows::core::BOOL(1);
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some((&raw mut enabled).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    }
-    .is_ok();
-    !ok || enabled.as_bool()
-}
-
 /// Snapshot of the spring for handing off to `Windows.UI.Composition`.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SpringState {
-    pub(crate) progress: f32,
-    pub(crate) velocity: f32,
-    pub(crate) target: f32,
-    pub(crate) spring: Option<Spring>,
-    pub(crate) remaining: Duration,
+pub struct SpringState {
+    pub progress: f32,
+    pub velocity: f32,
+    pub target: f32,
+    pub spring: Option<Spring>,
+    pub remaining: Duration,
 }
 
 /// Sampled state for one animation frame (layered fallback path).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct AnimSample {
+pub struct AnimSample {
     /// Spring progress (`0.0` = tucked off-edge, `1.0` = resting open; may
     /// slightly overshoot on open).
-    pub(crate) progress: f32,
+    pub progress: f32,
     /// Constant layered-window alpha (`0..=255`).
-    pub(crate) alpha: u8,
+    pub alpha: u8,
     /// Whether the window should remain visible on screen.
-    pub(crate) active: bool,
+    pub active: bool,
     /// Whether the 16ms animation timer should stay armed.
-    pub(crate) animating: bool,
+    pub animating: bool,
     /// `true` on the exact frame a closing animation reaches `Closed`.
-    pub(crate) just_closed: bool,
+    pub just_closed: bool,
 }
 
 /// Velocity-preserving analytical spring drawer animator.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DrawerAnimator {
+pub struct DrawerAnimator {
     value: Animated,
     open_intent: bool,
     active: bool,
@@ -270,7 +247,7 @@ impl Default for DrawerAnimator {
 }
 
 impl DrawerAnimator {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             value: Animated::new(0.0),
             open_intent: false,
@@ -280,57 +257,61 @@ impl DrawerAnimator {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_reduced_motion(reduced: bool) -> Self {
+    pub fn with_reduced_motion(reduced: bool) -> Self {
         Self {
             reduced_motion: Some(reduced),
             ..Self::new()
         }
     }
 
-    fn effective_spring(&self, spring: Spring) -> Option<Spring> {
-        let reduced = self
-            .reduced_motion
-            .unwrap_or_else(|| !system_animations_enabled());
-        (!reduced).then_some(spring)
+    fn effective_spring(&self, is_open: bool) -> Option<Spring> {
+        let mut motion = crate::current_motion();
+        if let Some(reduced) = self.reduced_motion {
+            motion.reduced = reduced;
+        }
+        if is_open {
+            motion.panel()
+        } else {
+            motion.retreat()
+        }
     }
 
     /// Monotonic counter incremented on every state transition (`open`, `close`,
     /// `snap_closed`) so compositor surfaces only push new animations on change.
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.generation
     }
 
-    pub(crate) fn open(&mut self) {
+    pub fn open(&mut self) {
         self.open_at(Instant::now());
     }
 
-    pub(crate) fn open_at(&mut self, now: Instant) {
+    pub fn open_at(&mut self, now: Instant) {
         if self.open_intent && self.active {
             return;
         }
-        let spring = self.effective_spring(OPEN_SPRING);
+        let spring = self.effective_spring(true);
         self.open_intent = true;
         self.active = true;
         self.value.go(now, 1.0, spring);
         self.generation = self.generation.wrapping_add(1);
     }
 
-    pub(crate) fn close(&mut self) {
+    pub fn close(&mut self) {
         self.close_at(Instant::now());
     }
 
-    pub(crate) fn close_at(&mut self, now: Instant) {
+    pub fn close_at(&mut self, now: Instant) {
         if !self.open_intent {
             return;
         }
-        let spring = self.effective_spring(CLOSE_SPRING);
+        let spring = self.effective_spring(false);
         self.open_intent = false;
         self.value.go(now, 0.0, spring);
         self.generation = self.generation.wrapping_add(1);
     }
 
-    pub(crate) fn snap_closed(&mut self) {
+    pub fn snap_closed(&mut self) {
         self.open_intent = false;
         self.active = false;
         self.value.set(0.0);
@@ -338,31 +319,27 @@ impl DrawerAnimator {
     }
 
     /// Logical open intent (`true` when opening or open).
-    pub(crate) fn is_open_intent(&self) -> bool {
+    pub fn is_open_intent(&self) -> bool {
         self.open_intent
     }
 
     /// Whether the drawer is currently visible on screen (including closing glide).
-    pub(crate) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         self.active
     }
 
-    pub(crate) fn is_animating(&self) -> bool {
+    pub fn is_animating(&self) -> bool {
         self.is_animating_at(Instant::now())
     }
 
-    pub(crate) fn is_animating_at(&self, now: Instant) -> bool {
+    pub fn is_animating_at(&self, now: Instant) -> bool {
         self.active && !self.value.settled(now)
     }
 
     /// Current analytical spring state for handing off to `Windows.UI.Composition`.
-    pub(crate) fn spring_state_at(&self, now: Instant) -> SpringState {
+    pub fn spring_state_at(&self, now: Instant) -> SpringState {
         let (progress, velocity) = self.value.at(now);
-        let spring = if self.open_intent {
-            self.effective_spring(OPEN_SPRING)
-        } else {
-            self.effective_spring(CLOSE_SPRING)
-        };
+        let spring = self.effective_spring(self.open_intent);
         let remaining = if spring.is_some() {
             self.value.left(now, 0.002)
         } else {
@@ -377,11 +354,11 @@ impl DrawerAnimator {
         }
     }
 
-    pub(crate) fn sample(&mut self) -> AnimSample {
+    pub fn sample(&mut self) -> AnimSample {
         self.sample_at(Instant::now())
     }
 
-    pub(crate) fn sample_at(&mut self, now: Instant) -> AnimSample {
+    pub fn sample_at(&mut self, now: Instant) -> AnimSample {
         if !self.active {
             return AnimSample {
                 progress: 0.0,
@@ -439,7 +416,7 @@ impl DrawerAnimator {
 /// Computes the physical-pixel slide offset (`0` at resting open, `slide_dp * scale` at closed).
 /// Permits gentle physical overshoot from the analytical spring.
 #[inline]
-pub(crate) fn slide_offset_px(progress: f32, slide_dp: f32, scale: f32) -> i32 {
+pub fn slide_offset_px(progress: f32, slide_dp: f32, scale: f32) -> i32 {
     ((1.0 - progress.clamp(-0.1, 1.15)) * slide_dp * scale).round() as i32
 }
 

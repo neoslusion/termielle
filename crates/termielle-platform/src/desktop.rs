@@ -15,7 +15,7 @@ pub struct Display {
     pub device: String,
     pub bounds: (i32, i32, i32, i32),
     pub primary: bool,
-    pub(crate) handle: HMONITOR,
+    pub handle: HMONITOR,
 }
 unsafe extern "system" fn enum_display(
     monitor: HMONITOR,

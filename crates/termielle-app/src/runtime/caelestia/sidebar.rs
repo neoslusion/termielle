@@ -361,6 +361,7 @@ impl SidebarDrawer {
                 scheme.secondary,
             );
         }
+        let list_top = y;
         if newer {
             let label = format!("\u{2191} {first} newer");
             ui::centred(
@@ -373,10 +374,12 @@ impl SidebarDrawer {
             );
             y += MORE_H + CARD_GAP;
         }
+        let cards_top = y;
         for item in history.iter().skip(first).take(shown) {
             self.paint_card(item, y, inner_w, scheme);
             y += CARD_H + CARD_GAP;
         }
+        let cards_bottom = (y - CARD_GAP).max(cards_top);
         if more {
             let rest = history.len() - first - shown;
             let label = format!("+{rest} older");
@@ -388,6 +391,25 @@ impl SidebarDrawer {
                 false,
                 scheme.secondary,
             );
+        }
+        if !history.is_empty() {
+            let fade_h = 18u32;
+            if newer && cards_bottom > list_top + fade_h as i32 {
+                crate::animation::notch::draw_vertical_fade(
+                    &mut self.win.frame,
+                    (PAD, cards_top, inner_w, fade_h),
+                    scheme.bar_tint,
+                    true,
+                );
+            }
+            if more && cards_bottom > cards_top + fade_h as i32 {
+                crate::animation::notch::draw_vertical_fade(
+                    &mut self.win.frame,
+                    (PAD, cards_bottom - fade_h as i32, inner_w, fade_h),
+                    scheme.bar_tint,
+                    false,
+                );
+            }
         }
 
         let w_px = self.win.frame.width as i32;

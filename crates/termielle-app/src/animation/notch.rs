@@ -601,6 +601,43 @@ fn fill_span(frame: &mut FrameBuffer, y: u32, xs: std::ops::Range<u32>, color: [
     }
 }
 
+/// Draws a smooth cubic-Hermite vertical fade strip over `rect` (logical dp)
+/// blending `tint_bgra` from ~90% at the outer edge down to 0% at the inner edge.
+pub(crate) fn draw_vertical_fade(
+    frame: &mut FrameBuffer,
+    rect: (i32, i32, u32, u32),
+    tint_bgra: [u8; 4],
+    from_top: bool,
+) {
+    let (x, y, w, h) = rect;
+    if w == 0 || h == 0 || frame.width == 0 || frame.height == 0 {
+        return;
+    }
+    let sx0 = sx(frame, x).clamp(0, frame.width as i32) as u32;
+    let sy0 = sx(frame, y).clamp(0, frame.height as i32) as u32;
+    let sx1 = sx(frame, x + w as i32).clamp(0, frame.width as i32) as u32;
+    let sy1 = sx(frame, y + h as i32).clamp(0, frame.height as i32) as u32;
+    if sx0 >= sx1 || sy0 >= sy1 {
+        return;
+    }
+    let span_y = (sy1 - sy0) as f32;
+    let max_alpha = 0.90f32;
+    for py in sy0..sy1 {
+        let frac = ((py - sy0) as f32 + 0.5) / span_y;
+        let t = if from_top { 1.0 - frac } else { frac };
+        let a = (smoothstep(0.0, 1.0, t) * max_alpha * 255.0).round() as u8;
+        if a == 0 {
+            continue;
+        }
+        fill_span(
+            frame,
+            py,
+            sx0..sx1,
+            [tint_bgra[0], tint_bgra[1], tint_bgra[2], a],
+        );
+    }
+}
+
 /// Draws a sleek horizontal mini progress bar with rounded ends.
 #[allow(clippy::too_many_arguments)] // same paint-op convention as draw_rounded_rect.
 pub fn draw_progress_bar(
@@ -796,5 +833,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn vertical_fade_blends_outer_edge_and_leaves_outside_untouched() {
+        let mut frame = FrameBuffer::default();
+        frame.resize_cleared(20, 20, 1.0);
+        for px in frame.pixels_pbgra.chunks_exact_mut(4) {
+            px.copy_from_slice(&[10, 10, 10, 255]);
+        }
+        let tint = [200, 180, 160, 255];
+        draw_vertical_fade(&mut frame, (4, 2, 10, 10), tint, true);
+
+        let pixel = |x: u32, y: u32| {
+            let i = ((y * 20 + x) * 4) as usize;
+            [
+                frame.pixels_pbgra[i],
+                frame.pixels_pbgra[i + 1],
+                frame.pixels_pbgra[i + 2],
+                frame.pixels_pbgra[i + 3],
+            ]
+        };
+        // Top row blends strongly toward tint; bottom row inside fade is nearly untouched.
+        assert!(pixel(8, 2)[0] > 160);
+        assert!(pixel(8, 11)[0] < 20);
+        // Outside rect stays exact base color.
+        assert_eq!(pixel(1, 5), [10, 10, 10, 255]);
+        assert_eq!(pixel(8, 15), [10, 10, 10, 255]);
     }
 }

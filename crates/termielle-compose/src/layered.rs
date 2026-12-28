@@ -1,6 +1,6 @@
 //! Showing drawn frames in layered windows, and other window helpers.
 
-use crate::animation::FrameBuffer;
+use crate::FrameBuffer;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -25,9 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const VK_DUMMY: u16 = 0xE8;
 /// Tag placed in `KEYBDINPUT::dwExtraInfo` on our synthetic dummy keystrokes so
 /// the low-level keyboard hook can ignore them deterministically.
-pub(crate) const DUMMY_KEY_EXTRA_INFO: usize = 0x5445_524D;
+pub const DUMMY_KEY_EXTRA_INFO: usize = 0x5445_524D;
 
-pub(super) fn dpi_scale_for_monitor(monitor: HMONITOR) -> f32 {
+pub fn dpi_scale_for_monitor(monitor: HMONITOR) -> f32 {
     let (mut dpi, mut unused) = (96, 96);
     if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused) }.is_ok() {
         dpi as f32 / 96.0
@@ -37,7 +37,7 @@ pub(super) fn dpi_scale_for_monitor(monitor: HMONITOR) -> f32 {
 }
 
 /// Returns `(window_rect, visible_frame_rect)` for `hwnd`.
-pub(super) fn visible_rect(hwnd: HWND) -> Option<(RECT, RECT)> {
+pub fn visible_rect(hwnd: HWND) -> Option<(RECT, RECT)> {
     let mut window = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut window) }.ok()?;
     let mut visible = window;
@@ -57,7 +57,7 @@ pub(super) fn visible_rect(hwnd: HWND) -> Option<(RECT, RECT)> {
 
 /// Injects the unassigned dummy key (down + up). Returns `false` if Windows
 /// refused the synthetic input (for example, while a game blocks `SendInput`).
-pub(super) fn tap_dummy_key() -> bool {
+pub fn tap_dummy_key() -> bool {
     let key = |flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -73,7 +73,7 @@ pub(super) fn tap_dummy_key() -> bool {
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) == 2 }
 }
 
-pub(super) fn force_foreground(hwnd: HWND) -> bool {
+pub fn force_foreground(hwnd: HWND) -> bool {
     let has_foreground = || unsafe { GetForegroundWindow() == hwnd };
     let finish = || unsafe {
         let _ = BringWindowToTop(hwnd);
@@ -127,7 +127,7 @@ pub(super) fn force_foreground(hwnd: HWND) -> bool {
 
 /// Puts premultiplied BGRA `pixels` of `size` on the layered window `hwnd`
 /// at `origin` (screen pixels), at opacity `alpha`.
-pub(super) fn upload_layered(
+pub fn upload_layered(
     hwnd: HWND,
     pixels: &[u8],
     size: (i32, i32),
@@ -216,7 +216,7 @@ pub(super) fn upload_layered(
 }
 
 /// Shows `frame` on the layered, never-activated popup `hwnd` at `origin`.
-pub(super) fn present_layered(
+pub fn present_layered(
     hwnd: HWND,
     frame: &FrameBuffer,
     origin: (i32, i32),

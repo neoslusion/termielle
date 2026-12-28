@@ -1,0 +1,15 @@
+//! Standalone Windows platform backends shared across Termielle crates.
+
+pub mod apartment;
+pub mod appbar;
+pub mod brightness;
+pub mod bubble;
+pub mod connectivity;
+pub mod desktop;
+pub mod paths;
+pub mod power;
+pub mod shell;
+pub mod volume;
+pub mod vpn;
+pub mod wifi;
+pub mod win_util;

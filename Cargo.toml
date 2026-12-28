@@ -5,6 +5,9 @@ members = [
   "crates/termielle-ipc",
   "crates/termielle-emit",
   "crates/termielle-asset",
+  "crates/termielle-motion",
+  "crates/termielle-platform",
+  "crates/termielle-compose",
   "crates/termielle-app",
 ]
 resolver = "3"
@@ -19,7 +22,9 @@ license = "GPL-3.0-only"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 thiserror = "2.0.19"
-windows = "0.62.2"
+# Pinned: newer major releases reorganize the Win32 surface. Migrate deliberately in one step.
+windows = "=0.62.2"
+windows-core = "=0.62.2"
 windows-future = "0.3.2"
 windows-numerics = "0.3.1"
 gif = "0.14.2"
@@ -35,3 +40,12 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Near-release speed with seconds-long incremental builds for day-to-day work.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+opt-level = 1
+strip = false
+incremental = true

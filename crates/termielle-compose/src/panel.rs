@@ -5,7 +5,7 @@
 //! (avoiding ~80 MB of hardware-driver overhead while keeping blur, clipping,
 //! opacity, and spring motion entirely on the GPU inside DWM).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -24,7 +24,7 @@ use windows::UI::Composition::{
     CompositionSurfaceBrush, Compositor, ContainerVisual, CubicBezierEasingFunction,
     ExpressionAnimation, ShapeVisual, SpriteVisual, Visual,
 };
-use windows::Win32::Foundation::{E_INVALIDARG, HMODULE, HWND, POINT, RECT, SIZE};
+use windows::Win32::Foundation::{E_INVALIDARG, HINSTANCE, HMODULE, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
@@ -41,6 +41,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAtt
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice3};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositionGraphicsDeviceInterop,
@@ -53,25 +54,54 @@ use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
     RO_INIT_SINGLETHREADED,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetWindowPos, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
 use windows::core::{BOOL, GUID, HSTRING, Interface, PCWSTR, Result, h, w};
 use windows_numerics::{Vector2, Vector3};
 
-use super::anim::{
-    Animated, CLOSE_SPRING, DrawerAnimator, OPEN_SPRING, Spring, system_animations_enabled,
-};
-use super::backdrop;
-use crate::animation::FrameBuffer;
+use crate::FrameBuffer;
+use termielle_motion::{Animated, DrawerAnimator, Spring, animations_enabled, current_motion};
+use termielle_platform::win_util::{mark_shell_overlay, trim_process_heap};
 
-const FADE_IN_MS: u64 = 140;
-const FADE_OUT_MS: u64 = 95;
+/// Appearance inputs supplied by the host shell for compositor backdrops and rims.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackdropLook {
+    pub enabled: bool,
+    pub dark: bool,
+    pub solid_fallback_bgra: [u8; 4],
+}
+
+impl Default for BackdropLook {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dark: true,
+            solid_fallback_bgra: [30, 30, 36, 255],
+        }
+    }
+}
+
+/// Updates the active backdrop look for composed panels on this thread.
+pub fn set_backdrop_look(look: BackdropLook) {
+    BACKDROP_LOOK.set(look);
+}
+
 /// Starting/ending scale for edge-anchored pop-in and pop-out animations.
 const SCALE_CLOSED: f32 = 0.94;
-/// Snappy spring for gliding selection/workspace highlights (`HighlightVisual`).
-const HIGHLIGHT_SPRING: Spring = Spring::new(30.0, 0.90);
+/// Tactile scale target when pressed down (Smooth's `Glass::press`).
+const SCALE_PRESSED: f32 = 0.955;
+const EDGE_GLOW_CLASS: PCWSTR = w!("TermielleEdgeTouchGlow");
 
 thread_local! {
     static COMPOSE_GFX: RefCell<Option<Rc<ComposeGfx>>> = const { RefCell::new(None) };
+    static BACKDROP_LOOK: Cell<BackdropLook> = const { Cell::new(BackdropLook {
+        enabled: false,
+        dark: true,
+        solid_fallback_bgra: [30, 30, 36, 255],
+    }) };
 }
 
 /// Keeps the WinRT STA apartment, `DispatcherQueueController`, and shared
@@ -79,13 +109,13 @@ thread_local! {
 ///
 /// Must be declared **last** in `Shell` so every `ComposedPanel` drops before
 /// the thread-local device and dispatcher queue are torn down.
-pub(super) struct ComposeThreadGuard {
+pub struct ComposeThreadGuard {
     _apartment: ApartmentKind,
     _queue: Option<DispatcherQueueController>,
 }
 
 enum ApartmentKind {
-    WinRt(crate::apartment::Apartment),
+    WinRt(termielle_platform::apartment::Apartment),
     Com(bool),
     None,
 }
@@ -98,9 +128,16 @@ impl Drop for ApartmentKind {
     }
 }
 
+impl Default for ComposeThreadGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ComposeThreadGuard {
-    pub(super) fn new() -> Self {
-        let apartment = match crate::apartment::Apartment::new(RO_INIT_SINGLETHREADED) {
+    pub fn new() -> Self {
+        let apartment = match termielle_platform::apartment::Apartment::new(RO_INIT_SINGLETHREADED)
+        {
             Ok(a) => ApartmentKind::WinRt(a),
             Err(_) => {
                 let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -137,7 +174,7 @@ impl Drop for ComposeThreadGuard {
     }
 }
 
-pub(super) fn is_available() -> bool {
+pub fn is_available() -> bool {
     COMPOSE_GFX.with(|slot| slot.borrow().is_some())
 }
 
@@ -147,8 +184,8 @@ fn current_gfx() -> Option<Rc<ComposeGfx>> {
 
 /// Marks a `WS_EX_NOREDIRECTIONBITMAP` popup window for DWM live host backdrop,
 /// excludes it from Alt+Tab / Win+Tab Peek, and prevents Do Not Disturb triggers.
-pub(super) fn configure_composed_window(hwnd: HWND) {
-    crate::win_util::mark_shell_overlay(hwnd);
+pub fn configure_composed_window(hwnd: HWND) {
+    mark_shell_overlay(hwnd);
     unsafe {
         let on = BOOL(1);
         let _ = DwmSetWindowAttribute(
@@ -305,6 +342,29 @@ struct HighlightVisual {
     shape: CompositionSpriteShape,
     at: Option<(f32, f32, f32, f32)>,
     colors: Option<([u8; 4], [u8; 4], f32)>,
+    stroke_px: f32,
+    radius_px: f32,
+    squeezed_px: f32,
+}
+
+/// Parameters for a zero-CPU GPU scrolling marquee strip (`parts::Marquee`).
+pub struct MarqueeSpec<'a> {
+    /// Visible slot in physical pixels `(x, y, w, h)`.
+    pub rect: (f32, f32, f32, f32),
+    /// Horizontal repeat stride in physical pixels (text width + gap).
+    pub stride_px: f32,
+    /// Pre-rendered premultiplied BGRA strip holding two side-by-side copies.
+    pub strip: &'a FrameBuffer,
+    /// Soft fade width in physical pixels at the left and right edges.
+    pub soft_px: f32,
+    /// Stable content key so unchanged text keeps scrolling without resetting.
+    pub content_key: u64,
+}
+
+struct MarqueeVisual {
+    visual: SpriteVisual,
+    _surface: CompositionDrawingSurface,
+    key: (i32, i32, i32, i32, i32, u64),
 }
 
 /// Expression-linked GPU morph state for floating pills (adapted from Smooth's
@@ -318,7 +378,7 @@ struct PillMorph {
 }
 
 /// Visual tree hosting one Caelestia slide-in panel on `Windows.UI.Composition`.
-pub(super) struct ComposedPanel {
+pub struct ComposedPanel {
     gfx: Rc<ComposeGfx>,
     _target: DesktopWindowTarget,
     root: ContainerVisual,
@@ -345,11 +405,14 @@ pub(super) struct ComposedPanel {
     bloom: Option<ContainerVisual>,
     /// Zero-CPU DWM blinking text caret (`SpriteVisual` + infinite step animation).
     caret: Option<(SpriteVisual, [u8; 4])>,
+    /// Zero-CPU DWM scrolling marquee with soft left/right mask edges.
+    marquee: Option<MarqueeVisual>,
+    pressed: bool,
     pill_morph: Option<PillMorph>,
 }
 
 impl ComposedPanel {
-    pub(super) fn new(hwnd: HWND) -> Result<Self> {
+    pub fn new(hwnd: HWND) -> Result<Self> {
         let gfx = current_gfx()
             .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
         let c = &gfx.compositor;
@@ -410,6 +473,8 @@ impl ComposedPanel {
             highlight: None,
             bloom: None,
             caret: None,
+            marquee: None,
+            pressed: false,
             pill_morph: None,
         })
     }
@@ -417,14 +482,15 @@ impl ComposedPanel {
     /// Sets an explicit physical-pixel anchor for pop-in/pop-out scale (for
     /// example, the hovered bar icon centre on a `Popout`). Pass `None` to
     /// derive the anchor automatically from `slide_dp`.
-    pub(super) fn set_anchor(&mut self, anchor: Option<(f32, f32)>) {
+    pub fn set_anchor(&mut self, anchor: Option<(f32, f32)>) {
         self.anchor_override = anchor;
     }
 
     /// Plays a subtle pop-in pulse anchored at `anchor` when switching cards
     /// inside an already-open pop-out.
-    pub(super) fn pop_pulse(&self, anchor: Option<(f32, f32)>) {
-        if !system_animations_enabled() {
+    pub fn pop_pulse(&self, anchor: Option<(f32, f32)>) {
+        let motion = current_motion();
+        if motion.reduced {
             return;
         }
         let (ax, ay) = anchor.unwrap_or((
@@ -437,30 +503,280 @@ impl ComposedPanel {
             Z: 0.0,
         });
         let c = &self.gfx.compositor;
-        let _ = animate_axis(
-            c,
-            &self.root,
+        let spring = motion.panel();
+        let _ = animate_axis(c, &self.root, h!("Scale.X"), 0.96, 1.0, 0.0, spring);
+        let _ = animate_axis(c, &self.root, h!("Scale.Y"), 0.96, 1.0, 0.0, spring);
+        let _ = fade_from(&self.content, Some(0.55), 1.0, motion.content_in());
+    }
+
+    /// Springs the whole panel slightly down under pointer press (`Glass::press`)
+    /// and back to `1.0` on release.
+    pub fn set_pressed(&mut self, down: bool, anchor: Option<(f32, f32)>) {
+        if self.pressed == down {
+            return;
+        }
+        self.pressed = down;
+        let (ax, ay) = anchor.unwrap_or((
+            self.surface_size.0 as f32 * 0.5,
+            self.surface_size.1 as f32 * 0.5,
+        ));
+        let _ = self.root.SetCenterPoint(Vector3 {
+            X: ax,
+            Y: ay,
+            Z: 0.0,
+        });
+        let target = if down { SCALE_PRESSED } else { 1.0 };
+        match current_motion().feedback() {
+            Some(s) => {
+                let _ = spring_to(&self.root, h!("Scale.X"), target, s);
+                let _ = spring_to(&self.root, h!("Scale.Y"), target, s);
+            }
+            None => {
+                let _ = put(&self.root, h!("Scale.X"), target);
+                let _ = put(&self.root, h!("Scale.Y"), target);
+            }
+        }
+    }
+
+    /// Insets the active gliding highlight pill by `by_px` on pointer press
+    /// (`parts::Frame::squeeze`), springing back when passed `0.0`.
+    pub fn squeeze_highlight(&mut self, by_px: f32) {
+        let Some(hl) = self.highlight.as_mut() else {
+            return;
+        };
+        let Some((x, y, w, h)) = hl.at else {
+            return;
+        };
+        if (hl.squeezed_px - by_px).abs() < 0.05 {
+            return;
+        }
+        hl.squeezed_px = by_px;
+        let inset = hl.stroke_px * 0.5 + by_px;
+        let ax = x + inset;
+        let ay = y + inset;
+        let aw = (w - inset * 2.0).max(1.0);
+        let ah = (h - inset * 2.0).max(1.0);
+        let r = (hl.radius_px - inset).clamp(0.0, aw.min(ah) * 0.5);
+        let _ = hl.geo.SetCornerRadius(Vector2 { X: r, Y: r });
+        match current_motion().feedback() {
+            Some(s) => {
+                for (prop, val) in [
+                    (h!("Offset.X"), ax),
+                    (h!("Offset.Y"), ay),
+                    (h!("Size.X"), aw),
+                    (h!("Size.Y"), ah),
+                ] {
+                    let _ = spring_to(&hl.geo, prop, val, s);
+                }
+            }
+            None => {
+                let _ = hl.geo.SetOffset(Vector2 { X: ax, Y: ay });
+                let _ = hl.geo.SetSize(Vector2 { X: aw, Y: ah });
+                for (prop, val) in [
+                    (h!("Offset.X"), ax),
+                    (h!("Offset.Y"), ay),
+                    (h!("Size.X"), aw),
+                    (h!("Size.Y"), ah),
+                ] {
+                    let _ = put(&hl.geo, prop, val);
+                }
+            }
+        }
+    }
+
+    /// Plays Smooth's squash-and-stretch hop (`play::hop`) anchored at the
+    /// bottom-center of the visual.
+    pub fn hop(&self, up_px: f32) {
+        let time = current_motion().hop();
+        if time.is_zero() || up_px <= 0.0 {
+            return;
+        }
+        let _ = self.root.SetCenterPoint(Vector3 {
+            X: self.surface_size.0 as f32 * 0.5,
+            Y: self.surface_size.1 as f32,
+            Z: 0.0,
+        });
+        let c = &self.gfx.compositor;
+        let Ok(rise) = c.CreateCubicBezierEasingFunction(
+            Vector2 { X: 0.2, Y: 0.75 },
+            Vector2 { X: 0.45, Y: 1.0 },
+        ) else {
+            return;
+        };
+        let Ok(fall) = c.CreateCubicBezierEasingFunction(
+            Vector2 { X: 0.55, Y: 0.0 },
+            Vector2 { X: 0.8, Y: 0.25 },
+        ) else {
+            return;
+        };
+        let move_through = |name: &HSTRING, keys: &[(f32, f32, &CubicBezierEasingFunction)]| {
+            let Ok(a) = c.CreateScalarKeyFrameAnimation() else {
+                return;
+            };
+            for (t, x, e) in keys {
+                let _ = a.InsertKeyFrameWithEasingFunction(*t, *x, *e);
+            }
+            let _ = a.SetDuration(span(time));
+            let _ = self.root.StartAnimation(name, &a);
+        };
+        move_through(
+            h!("Offset.Y"),
+            &[
+                (0.08, 0.0, &fall),
+                (0.36, -up_px, &rise),
+                (0.64, 0.0, &fall),
+                (0.80, -up_px * 0.16, &rise),
+                (1.0, 0.0, &fall),
+            ],
+        );
+        move_through(
             h!("Scale.X"),
-            0.96,
-            1.0,
-            0.0,
-            Some(OPEN_SPRING),
+            &[
+                (0.08, 1.08, &fall),
+                (0.24, 0.95, &rise),
+                (0.60, 0.98, &fall),
+                (0.70, 1.10, &rise),
+                (1.0, 1.0, &rise),
+            ],
         );
-        let _ = animate_axis(
-            c,
-            &self.root,
+        move_through(
             h!("Scale.Y"),
-            0.96,
-            1.0,
-            0.0,
-            Some(OPEN_SPRING),
+            &[
+                (0.08, 0.88, &fall),
+                (0.24, 1.07, &rise),
+                (0.60, 1.02, &fall),
+                (0.70, 0.88, &rise),
+                (1.0, 1.0, &rise),
+            ],
         );
-        let _ = fade_from(&self.content, Some(0.55), 1.0, Duration::from_millis(110));
+    }
+
+    /// Plays Smooth's velocity-impulse dip (`play::dip`) downward then springing
+    /// back to rest.
+    pub fn dip(&self, down_px: f32) {
+        let Some(s) = current_motion().bounce() else {
+            return;
+        };
+        if down_px <= 0.0 {
+            return;
+        }
+        let Ok(a) = self.gfx.compositor.CreateSpringScalarAnimation() else {
+            return;
+        };
+        let _ = a.SetDampingRatio(s.zeta);
+        let _ = a.SetPeriod(span(s.period()));
+        if let Ok(fin) = single(0.0) {
+            let _ = a.SetFinalValue(&fin);
+        }
+        let _ = a.SetInitialVelocity(down_px * s.omega * 1.7);
+        let _ = self.root.StartAnimation(h!("Offset.Y"), &a);
+    }
+
+    /// Places or clears a zero-CPU GPU scrolling marquee strip (`parts::Marquee`)
+    /// with soft left/right alpha fades.
+    pub fn set_marquee(&mut self, spec: Option<MarqueeSpec<'_>>) {
+        let Some(spec) = spec else {
+            if let Some(prev) = self.marquee.take()
+                && let Ok(kids) = self.body.Children()
+            {
+                let _ = kids.Remove(&prev.visual);
+            }
+            return;
+        };
+        let (rx, ry, rw, rh) = spec.rect;
+        if rw <= 1.0 || rh <= 1.0 || spec.strip.width == 0 || spec.strip.height == 0 {
+            self.set_marquee(None);
+            return;
+        }
+        let key = (
+            rx.round() as i32,
+            ry.round() as i32,
+            rw.round() as i32,
+            rh.round() as i32,
+            spec.stride_px.round() as i32,
+            spec.content_key,
+        );
+        if self.marquee.as_ref().is_some_and(|m| m.key == key) {
+            return;
+        }
+        if let Some(prev) = self.marquee.take()
+            && let Ok(kids) = self.body.Children()
+        {
+            let _ = kids.Remove(&prev.visual);
+        }
+        let gfx = self.gfx.clone();
+        let c = &gfx.compositor;
+        let made = (|| -> Result<MarqueeVisual> {
+            let sw = spec.strip.width as i32;
+            let sh = spec.strip.height as i32;
+            let surface = gfx.surfaces.CreateDrawingSurface(
+                Size {
+                    Width: sw as f32,
+                    Height: sh as f32,
+                },
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                DirectXAlphaMode::Premultiplied,
+            )?;
+            upload_surface_pixels(&surface, sw, sh, &spec.strip.pixels_pbgra)?;
+
+            let src_brush = c.CreateSurfaceBrushWithSurface(&surface)?;
+            src_brush.SetStretch(CompositionStretch::None)?;
+            src_brush.SetHorizontalAlignmentRatio(0.0)?;
+            src_brush.SetVerticalAlignmentRatio(0.5)?;
+
+            let mask = c.CreateLinearGradientBrush()?;
+            mask.SetStartPoint(Vector2 { X: 0.0, Y: 0.5 })?;
+            mask.SetEndPoint(Vector2 { X: 1.0, Y: 0.5 })?;
+            let soft = (spec.soft_px / rw).clamp(0.02, 0.25);
+            for (at, alpha) in [(0.0, 0u8), (soft, 255), (1.0 - soft, 255), (1.0, 0)] {
+                mask.ColorStops()?
+                    .Append(&c.CreateColorGradientStopWithOffsetAndColor(
+                        at,
+                        ui_color_bgra([255, 255, 255, alpha]),
+                    )?)?;
+            }
+
+            let masked = c.CreateMaskBrush()?;
+            masked.SetSource(&src_brush)?;
+            masked.SetMask(&mask)?;
+
+            let visual = c.CreateSpriteVisual()?;
+            visual.SetOffset(Vector3 {
+                X: rx,
+                Y: ry,
+                Z: 0.0,
+            })?;
+            visual.SetSize(Vector2 { X: rw, Y: rh })?;
+            visual.SetBrush(&masked)?;
+            self.body.Children()?.InsertAtTop(&visual)?;
+
+            if animations_enabled() && spec.stride_px > 1.0 {
+                let (rest_s, travel_s) = marquee_timings(spec.stride_px, spec.strip.scale);
+                let total_s = rest_s + travel_s;
+                let anim = c.CreateScalarKeyFrameAnimation()?;
+                let linear = c.CreateLinearEasingFunction()?;
+                anim.InsertKeyFrame(0.0, 0.0)?;
+                anim.InsertKeyFrame(rest_s / total_s, 0.0)?;
+                anim.InsertKeyFrameWithEasingFunction(1.0, -spec.stride_px.round(), &linear)?;
+                anim.SetDuration(span(Duration::from_secs_f32(total_s)))?;
+                anim.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+                src_brush.StartAnimation(h!("Offset.X"), &anim)?;
+            }
+
+            Ok(MarqueeVisual {
+                visual,
+                _surface: surface,
+                key,
+            })
+        })();
+        if let Ok(mv) = made {
+            self.marquee = Some(mv);
+        }
     }
 
     /// Moves or hides a GPU-springing rounded highlight pill over `content`
     /// (Smooth's `parts::Frame` technique). All pixel values are physical.
-    pub(super) fn set_highlight(
+    pub fn set_highlight(
         &mut self,
         rect: Option<(f32, f32, f32, f32)>,
         radius_px: f32,
@@ -472,12 +788,8 @@ impl ComposedPanel {
             if let Some(hl) = self.highlight.as_mut()
                 && hl.at.take().is_some()
             {
-                let dur = if system_animations_enabled() {
-                    Duration::from_millis(90)
-                } else {
-                    Duration::ZERO
-                };
-                let _ = fade_from(&hl.visual, None, 0.0, dur);
+                hl.squeezed_px = 0.0;
+                let _ = fade_from(&hl.visual, None, 0.0, current_motion().content_out());
             }
             return;
         };
@@ -500,6 +812,9 @@ impl ComposedPanel {
                     shape,
                     at: None,
                     colors: None,
+                    stroke_px: 0.0,
+                    radius_px: 0.0,
+                    squeezed_px: 0.0,
                 })
             })();
             match made {
@@ -510,6 +825,9 @@ impl ComposedPanel {
         let Some(hl) = self.highlight.as_mut() else {
             return;
         };
+        hl.stroke_px = stroke_px;
+        hl.radius_px = radius_px;
+        hl.squeezed_px = 0.0;
         let c = &self.gfx.compositor;
         let color_key = (fill_bgra, stroke_bgra, stroke_px);
         if hl.colors != Some(color_key) {
@@ -543,15 +861,16 @@ impl ComposedPanel {
         let ah = (h - stroke_px).max(1.0);
         let r = (radius_px - inset).clamp(0.0, aw.min(ah) * 0.5);
         let _ = hl.geo.SetCornerRadius(Vector2 { X: r, Y: r });
-        let animate = was.is_some() && system_animations_enabled();
-        if animate {
+        let motion = current_motion();
+        let follow = was.is_some().then(|| motion.follow()).flatten();
+        if let Some(s) = follow {
             for (prop, val) in [
                 (h!("Offset.X"), ax),
                 (h!("Offset.Y"), ay),
                 (h!("Size.X"), aw),
                 (h!("Size.Y"), ah),
             ] {
-                let _ = spring_to(&hl.geo, prop, val, HIGHLIGHT_SPRING);
+                let _ = spring_to(&hl.geo, prop, val, s);
             }
         } else {
             let _ = hl.geo.SetOffset(Vector2 { X: ax, Y: ay });
@@ -566,25 +885,20 @@ impl ComposedPanel {
             }
         }
         if was.is_none() {
-            let dur = if system_animations_enabled() {
-                Duration::from_millis(110)
-            } else {
-                Duration::ZERO
-            };
-            let _ = fade_from(&hl.visual, None, 1.0, dur);
+            let _ = fade_from(&hl.visual, None, 1.0, motion.content_in());
         }
     }
 
     /// Fires a one-shot GPU radial light bloom expanding from `click_at` inside
     /// `rect` (Smooth's `play::bloom`). Costs 0% CPU after creation.
-    pub(super) fn bloom(
+    pub fn bloom(
         &mut self,
         rect: (f32, f32, f32, f32),
         radius_px: f32,
         click_at: (f32, f32),
         color_bgra: [u8; 4],
     ) {
-        if !system_animations_enabled() {
+        if !animations_enabled() {
             return;
         }
         let (rx, ry, rw, rh) = rect;
@@ -641,7 +955,10 @@ impl ComposedPanel {
             spot.Children()?.InsertAtTop(&sprite)?;
             self.body.Children()?.InsertAtTop(&spot)?;
 
-            let dur = Duration::from_millis(320);
+            let dur = current_motion().bloom();
+            if dur.is_zero() {
+                return Ok(spot);
+            }
             let zoom_anim = c.CreateScalarKeyFrameAnimation()?;
             zoom_anim.InsertKeyFrame(0.0, 0.12)?;
             zoom_anim.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease(c)?)?;
@@ -664,7 +981,7 @@ impl ComposedPanel {
 
     /// Places or hides a zero-CPU DWM blinking text caret (`parts::Caret`).
     /// Calling this on each keystroke resets the blink cycle to solid `1.0`.
-    pub(super) fn set_caret(&mut self, rect: Option<(f32, f32, f32, f32)>, color_bgra: [u8; 4]) {
+    pub fn set_caret(&mut self, rect: Option<(f32, f32, f32, f32)>, color_bgra: [u8; 4]) {
         let Some((x, y, w, h)) = rect else {
             if let Some((v, _)) = self.caret.as_ref() {
                 let _ = v.SetIsVisible(false);
@@ -706,7 +1023,7 @@ impl ComposedPanel {
             X: w.max(1.5).round(),
             Y: h.max(2.0).round(),
         });
-        if !system_animations_enabled() {
+        if !animations_enabled() {
             let _ = v.SetOpacity(1.0);
             let _ = put(v, h!("Opacity"), 1.0);
             return;
@@ -726,7 +1043,7 @@ impl ComposedPanel {
 
     /// Updates the top-lit 1 px gradient glass rim brush when dark/light mode changes.
     fn sync_rim_brush(&mut self) -> Result<()> {
-        let dark = backdrop::is_dark();
+        let dark = BACKDROP_LOOK.get().dark;
         if self.rim_dark == Some(dark) {
             return Ok(());
         }
@@ -750,7 +1067,7 @@ impl ComposedPanel {
 
     /// Uploads `frame` into the composition surface, updates rounded clip and
     /// live host-backdrop brush, and resizes/shows the host HWND when needed.
-    pub(super) fn upload(
+    pub fn upload(
         &mut self,
         hwnd: HWND,
         frame: &FrameBuffer,
@@ -764,7 +1081,7 @@ impl ComposedPanel {
     /// Variant of [`Self::upload`] that lets multi-card surfaces (such as
     /// stacked toast notifications) disable the host-backdrop sprite so gaps
     /// between cards stay fully transparent.
-    pub(super) fn upload_with_backdrop(
+    pub fn upload_with_backdrop(
         &mut self,
         hwnd: HWND,
         frame: &FrameBuffer,
@@ -860,9 +1177,10 @@ impl ComposedPanel {
     }
 
     fn sync_backdrop(&mut self, allow_live: bool) -> Result<()> {
-        let on = allow_live && backdrop::is_on();
-        let dark = backdrop::is_dark();
-        let fallback = backdrop::solid_fallback_bgra();
+        let look = BACKDROP_LOOK.get();
+        let on = allow_live && look.enabled;
+        let dark = look.dark;
+        let fallback = look.solid_fallback_bgra;
         let key = (on, dark, fallback);
         if self.backdrop_key == Some(key) {
             return Ok(());
@@ -912,64 +1230,19 @@ impl ComposedPanel {
             self.surface_size = (w, h);
         }
         let surface = self.surface.as_ref().unwrap();
-        let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
         if self.surface_size != (w, h) {
+            let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
             unsafe {
                 interop.Resize(SIZE { cx: w, cy: h })?;
             }
             self.surface_size = (w, h);
         }
-        let mut at = POINT::default();
-        unsafe {
-            let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut at)?;
-            dc.SetDpi(96.0, 96.0);
-            let bitmap = dc.CreateBitmap(
-                D2D_SIZE_U {
-                    width: w as u32,
-                    height: h as u32,
-                },
-                Some(pixels.as_ptr().cast()),
-                (w as u32) * 4,
-                &D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    ..Default::default()
-                },
-            );
-            dc.Clear(None);
-            if let Ok(bitmap) = bitmap {
-                let dst = D2D_RECT_F {
-                    left: at.x as f32,
-                    top: at.y as f32,
-                    right: (at.x + w) as f32,
-                    bottom: (at.y + h) as f32,
-                };
-                dc.DrawBitmap(
-                    &bitmap,
-                    Some(&dst),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                    None,
-                    None,
-                );
-            }
-            interop.EndDraw()?;
-        }
-        Ok(())
+        upload_surface_pixels(surface, w, h, pixels)
     }
 
     /// Hands off the analytical spring transition to DWM when `anim.generation()`
     /// changed since the last sync. Unchanged ticks never touch the compositor.
-    pub(super) fn sync_animation(
-        &mut self,
-        anim: &DrawerAnimator,
-        slide_dp: (f32, f32),
-        scale: f32,
-    ) {
+    pub fn sync_animation(&mut self, anim: &DrawerAnimator, slide_dp: (f32, f32), scale: f32) {
         let generation = anim.generation();
         if self.synced_gen == generation {
             return;
@@ -1010,9 +1283,14 @@ impl ComposedPanel {
         let _ = animate_axis(c, &self.root, h!("Scale.X"), s0, s1, sv, state.spring);
         let _ = animate_axis(c, &self.root, h!("Scale.Y"), s0, s1, sv, state.spring);
 
+        let motion = current_motion();
         let opening = state.target >= 0.5;
         let fade_dur = if state.spring.is_some() {
-            Duration::from_millis(if opening { FADE_IN_MS } else { FADE_OUT_MS })
+            if opening {
+                motion.content_in()
+            } else {
+                motion.content_out()
+            }
         } else {
             Duration::ZERO
         };
@@ -1029,7 +1307,7 @@ impl ComposedPanel {
 
     /// Drives Smooth-style expression-linked pill morphing (`w, h, r`) inside
     /// DWM for a floating island, plus a subtle content crossfade.
-    pub(super) fn upload_morphed_pill(
+    pub fn upload_morphed_pill(
         &mut self,
         hwnd: HWND,
         frame: &FrameBuffer,
@@ -1102,7 +1380,7 @@ impl ComposedPanel {
             (None, Some(m)) => (m.w.at(now).0, m.h.at(now).0),
             _ => (target_w, target_h),
         };
-        let animated = animate_from.is_some() && system_animations_enabled();
+        let animated = animate_from.is_some() && animations_enabled();
         let canvas_w = if animated {
             cur_w.max(target_w).ceil()
         } else {
@@ -1173,9 +1451,14 @@ impl ComposedPanel {
         if let Some(m) = self.pill_morph.as_mut() {
             m.props.InsertScalar(h!("canvas_w"), canvas_w)?;
             let _ = put(&m.props, h!("canvas_w"), canvas_w);
+            let motion = current_motion();
             let spring = if animated {
                 let expanding = target_w * target_h >= cur_w * cur_h;
-                Some(if expanding { OPEN_SPRING } else { CLOSE_SPRING })
+                if expanding {
+                    motion.panel()
+                } else {
+                    motion.retreat()
+                }
             } else {
                 None
             };
@@ -1191,7 +1474,7 @@ impl ComposedPanel {
             let _ = drive_prop(c, &m.props, h!("h"), &mut m.h, target_h, spring, now);
             let _ = drive_prop(c, &m.props, h!("r"), &mut m.r, radius_px, spring, now);
             if animated {
-                let _ = fade_from(&self.content, Some(0.35), 1.0, Duration::from_millis(140));
+                let _ = fade_from(&self.content, Some(0.35), 1.0, motion.content_in());
             } else {
                 let _ = fade_from(&self.content, None, 1.0, Duration::ZERO);
             }
@@ -1211,7 +1494,7 @@ impl ComposedPanel {
 
     /// True while a shrinking floating island needs one settle tick to compact
     /// its HWND once the DWM spring lands.
-    pub(super) fn needs_morph_settle(&self) -> bool {
+    pub fn needs_morph_settle(&self) -> bool {
         self.pill_morph
             .as_ref()
             .is_some_and(|m| m.settle_deadline.is_some())
@@ -1219,7 +1502,7 @@ impl ComposedPanel {
 
     /// Returns `true` once the shrink spring has landed and the caller should
     /// re-upload at the compact final size.
-    pub(super) fn check_morph_settled(&mut self) -> bool {
+    pub fn check_morph_settled(&mut self) -> bool {
         let Some(m) = self.pill_morph.as_mut() else {
             return false;
         };
@@ -1231,31 +1514,56 @@ impl ComposedPanel {
         }
     }
 
-    /// Plays a top-center anchored GPU spring morph + content crossfade for a
-    /// frame-attached island (keeping concave top fillets crisp with zero CPU
-    /// morph frames).
-    pub(super) fn morph_attached(&mut self, old_px: (f32, f32), new_px: (f32, f32)) {
-        if !system_animations_enabled() {
+    /// Plays an unstretched top-center anchored reveal/tuck + content crossfade
+    /// for a frame-attached island (keeping text and concave top fillets crisp).
+    pub fn morph_attached(&mut self, old_px: (f32, f32), new_px: (f32, f32)) {
+        let motion = current_motion();
+        if motion.reduced {
             return;
         }
-        let expanding = new_px.0 * new_px.1 >= old_px.0 * old_px.1;
-        let spring = if expanding { OPEN_SPRING } else { CLOSE_SPRING };
-        let sx = clamped_morph_scale(old_px.0, new_px.0);
-        let sy = clamped_morph_scale(old_px.1, new_px.1);
-        let _ = self.root.SetCenterPoint(Vector3 {
-            X: new_px.0 * 0.5,
-            Y: 0.0,
-            Z: 0.0,
-        });
+        let growing = new_px.0 > old_px.0 + 0.5 || new_px.1 > old_px.1 + 0.5;
         let c = &self.gfx.compositor;
-        let _ = animate_axis(c, &self.root, h!("Scale.X"), sx, 1.0, 0.0, Some(spring));
-        let _ = animate_axis(c, &self.root, h!("Scale.Y"), sy, 1.0, 0.0, Some(spring));
-        let _ = fade_from(&self.content, Some(0.35), 1.0, Duration::from_millis(140));
+        if growing {
+            let start_w = old_px.0.clamp(1.0, new_px.0.max(1.0));
+            let start_h = old_px.1.clamp(1.0, new_px.1.max(1.0));
+            let start_x = (new_px.0 - start_w) * 0.5;
+            let spring = motion.panel();
+            let _ = animate_obj_axis(c, &self.clip_geo, h!("Offset.X"), start_x, 0.0, 0.0, spring);
+            let _ = animate_obj_axis(
+                c,
+                &self.clip_geo,
+                h!("Size.X"),
+                start_w,
+                new_px.0,
+                0.0,
+                spring,
+            );
+            let _ = animate_obj_axis(
+                c,
+                &self.clip_geo,
+                h!("Size.Y"),
+                start_h,
+                new_px.1,
+                0.0,
+                spring,
+            );
+        } else {
+            let _ = animate_obj_axis(
+                c,
+                &self.content,
+                h!("Offset.Y"),
+                -6.0,
+                0.0,
+                0.0,
+                motion.retreat(),
+            );
+        }
+        let _ = fade_from(&self.content, Some(0.35), 1.0, motion.content_in());
     }
 
     /// Starts any unsynced close transition and reports `true` once the closing
     /// animation has finished and the HWND can be hidden.
-    pub(super) fn check_close_done(
+    pub fn check_close_done(
         &mut self,
         anim: &DrawerAnimator,
         slide_dp: (f32, f32),
@@ -1269,23 +1577,24 @@ impl ComposedPanel {
 
     /// True only while a close animation still needs a completion tick.
     /// Open and resting states animate purely on DWM with zero timer ticks.
-    pub(super) fn needs_tick(&self, anim: &DrawerAnimator) -> bool {
+    pub fn needs_tick(&self, anim: &DrawerAnimator) -> bool {
         !anim.is_open_intent()
             && (self.synced_gen != anim.generation() || self.close_deadline.is_some())
     }
 
     /// Hides the visual tree, frees the drawing surface, and trims WARP memory.
-    pub(super) fn hide(&mut self, anim: &DrawerAnimator) {
+    pub fn hide(&mut self, anim: &DrawerAnimator) {
         self.hide_static();
         self.synced_gen = anim.generation();
     }
 
     /// Hides a composed surface that does not use [`DrawerAnimator`].
-    pub(super) fn hide_static(&mut self) {
+    pub fn hide_static(&mut self) {
         let _ = self.root.SetIsVisible(false);
         let _ = self.brush.SetSurface(None);
         if let Some(hl) = self.highlight.as_mut() {
             hl.at = None;
+            hl.squeezed_px = 0.0;
             let _ = hl.visual.SetOpacity(0.0);
         }
         if let Some(prev) = self.bloom.take()
@@ -1296,6 +1605,12 @@ impl ComposedPanel {
         if let Some((v, _)) = self.caret.as_ref() {
             let _ = v.SetIsVisible(false);
         }
+        if let Some(prev) = self.marquee.take()
+            && let Ok(kids) = self.body.Children()
+        {
+            let _ = kids.Remove(&prev.visual);
+        }
+        self.pressed = false;
         if let Some(m) = self.pill_morph.as_mut() {
             m.settle_deadline = None;
         }
@@ -1305,7 +1620,239 @@ impl ComposedPanel {
         self.close_deadline = None;
         self.last_window_rect = None;
         self.gfx.trim();
-        crate::win_util::trim_process_heap();
+        trim_process_heap();
+    }
+}
+
+unsafe extern "system" fn edge_glow_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Click-through radial light pulse shown at a screen edge hover point
+/// (adapted from Smooth's `play::Touch`).
+pub struct EdgeTouchGlow {
+    hwnd: HWND,
+    _target: DesktopWindowTarget,
+    visual: SpriteVisual,
+    color: Option<[u8; 4]>,
+    size_px: f32,
+}
+
+impl EdgeTouchGlow {
+    pub fn new() -> Result<Self> {
+        let gfx = current_gfx()
+            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+        let instance: HINSTANCE = unsafe { GetModuleHandleW(None)?.into() };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(edge_glow_wndproc),
+            hInstance: instance,
+            lpszClassName: EDGE_GLOW_CLASS,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&wc);
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TRANSPARENT
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_TOPMOST
+                    | WS_EX_NOREDIRECTIONBITMAP,
+                EDGE_GLOW_CLASS,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?
+        };
+        mark_shell_overlay(hwnd);
+        let c = &gfx.compositor;
+        let target = unsafe {
+            c.cast::<ICompositorDesktopInterop>()?
+                .CreateDesktopWindowTarget(hwnd, true)?
+        };
+        let visual = c.CreateSpriteVisual()?;
+        visual.SetOpacity(0.0)?;
+        target.SetRoot(&visual)?;
+        Ok(Self {
+            hwnd,
+            _target: target,
+            visual,
+            color: None,
+            size_px: 0.0,
+        })
+    }
+
+    pub fn pulse_at(&mut self, screen_x: i32, screen_y: i32, size_px: f32, color_bgra: [u8; 4]) {
+        let dur = current_motion().edge_touch();
+        if dur.is_zero() || size_px <= 2.0 {
+            return;
+        }
+        let Ok(c) = self.visual.Compositor() else {
+            return;
+        };
+        if self.color != Some(color_bgra) {
+            self.color = Some(color_bgra);
+            if let Ok(brush) = c.CreateRadialGradientBrush() {
+                let [b, g, r, a] = color_bgra;
+                let alpha = a.max(200);
+                for (at, k) in [(0.0, 1.0f32), (0.35, 0.62), (0.7, 0.18), (1.0, 0.0)] {
+                    let stop = [b, g, r, (f32::from(alpha) * k).round() as u8];
+                    if let Ok(stops) = brush.ColorStops()
+                        && let Ok(gs) =
+                            c.CreateColorGradientStopWithOffsetAndColor(at, ui_color_bgra(stop))
+                    {
+                        let _ = stops.Append(&gs);
+                    }
+                }
+                let _ = self.visual.SetBrush(&brush);
+            }
+        }
+        if (self.size_px - size_px).abs() > 0.5 {
+            self.size_px = size_px;
+            let _ = self.visual.SetSize(Vector2 {
+                X: size_px,
+                Y: size_px,
+            });
+            let _ = self.visual.SetCenterPoint(Vector3 {
+                X: size_px * 0.5,
+                Y: size_px * 0.5,
+                Z: 0.0,
+            });
+        }
+        let s = size_px.round() as i32;
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
+                screen_x - s / 2,
+                screen_y - s / 2,
+                s,
+                s,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        if let Ok(op) = c.CreateScalarKeyFrameAnimation() {
+            let _ = op.InsertKeyFrame(0.0, 0.0);
+            let _ = op.InsertKeyFrame(0.16, 0.55);
+            let _ = op.InsertKeyFrame(1.0, 0.0);
+            let _ = op.SetDuration(span(dur));
+            let _ = self.visual.StartAnimation(h!("Opacity"), &op);
+        }
+        if let Ok(scale_anim) = c.CreateScalarKeyFrameAnimation()
+            && let Ok(ef) = ease(&c)
+        {
+            let _ = scale_anim.InsertKeyFrame(0.0, 0.6);
+            let _ = scale_anim.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ef);
+            let _ = scale_anim.SetDuration(span(dur));
+            let _ = self.visual.StartAnimation(h!("Scale.X"), &scale_anim);
+            let _ = self.visual.StartAnimation(h!("Scale.Y"), &scale_anim);
+        }
+    }
+}
+
+impl Drop for EdgeTouchGlow {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+/// Uploads premultiplied BGRA pixels into a `CompositionDrawingSurface`.
+fn upload_surface_pixels(
+    surface: &CompositionDrawingSurface,
+    w: i32,
+    h: i32,
+    pixels: &[u8],
+) -> Result<()> {
+    let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+    let mut at = POINT::default();
+    unsafe {
+        let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut at)?;
+        dc.SetDpi(96.0, 96.0);
+        let bitmap = dc.CreateBitmap(
+            D2D_SIZE_U {
+                width: w as u32,
+                height: h as u32,
+            },
+            Some(pixels.as_ptr().cast()),
+            (w as u32) * 4,
+            &D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            },
+        );
+        dc.Clear(None);
+        if let Ok(bitmap) = bitmap {
+            let dst = D2D_RECT_F {
+                left: at.x as f32,
+                top: at.y as f32,
+                right: (at.x + w) as f32,
+                bottom: (at.y + h) as f32,
+            };
+            dc.DrawBitmap(
+                &bitmap,
+                Some(&dst),
+                1.0,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+                None,
+            );
+        }
+        interop.EndDraw()?;
+    }
+    Ok(())
+}
+
+/// Computes `(rest_seconds, travel_seconds)` for a GPU marquee scroll cycle.
+fn marquee_timings(stride_px: f32, scale: f32) -> (f32, f32) {
+    let dp = stride_px / scale.max(0.5);
+    let rest_s = 2.5;
+    let travel_s = (dp / 34.0).max(1.5);
+    (rest_s, travel_s)
+}
+
+fn animate_obj_axis(
+    c: &Compositor,
+    obj: &impl Interface,
+    prop: &HSTRING,
+    from: f32,
+    to: f32,
+    velocity: f32,
+    spring: Option<Spring>,
+) -> Result<()> {
+    let obj: windows::UI::Composition::CompositionObject = obj.cast()?;
+    match spring {
+        Some(s) if (from - to).abs() > 0.001 || velocity.abs() > 0.05 => {
+            let anim = c.CreateSpringScalarAnimation()?;
+            anim.SetDampingRatio(s.zeta)?;
+            anim.SetPeriod(span(s.period()))?;
+            anim.SetInitialValue(&single(from)?)?;
+            anim.SetInitialVelocity(velocity)?;
+            anim.SetFinalValue(&single(to)?)?;
+            obj.StartAnimation(prop, &anim)
+        }
+        _ => put(&obj, prop, to),
     }
 }
 
@@ -1352,6 +1899,7 @@ fn slide_anchor(slide_dp: (f32, f32), size: (f32, f32)) -> (f32, f32) {
 
 /// Bounded scale ratio for attached-island spring morphs so concave top fillets
 /// stay crisp while still giving tactile spring motion.
+#[cfg(test)]
 fn clamped_morph_scale(old: f32, new: f32) -> f32 {
     if new <= 0.0 || old <= 0.0 {
         return 1.0;
@@ -1538,5 +2086,16 @@ mod tests {
         assert!((clamped_morph_scale(100.0, 400.0) - 0.82).abs() < 1e-6);
         assert!((clamped_morph_scale(400.0, 100.0) - 1.14).abs() < 1e-6);
         assert!((clamped_morph_scale(200.0, 200.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn marquee_timings_scale_with_stride() {
+        let (rest_short, travel_short) = marquee_timings(100.0, 1.0);
+        let (rest_long, travel_long) = marquee_timings(400.0, 1.0);
+        assert!(rest_short > 0.0 && travel_short >= 1.5);
+        assert_eq!(rest_short, rest_long);
+        assert!(travel_long > travel_short);
+        let frac = rest_long / (rest_long + travel_long);
+        assert!(frac > 0.0 && frac < 1.0);
     }
 }

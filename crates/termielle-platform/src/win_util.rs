@@ -5,7 +5,7 @@ use windows::Win32::Foundation::HWND;
 /// Explorer's taskbar window (`Shell_TrayWnd`), skipping the shell's own
 /// tray window of the same class: apps must find that one first, so it sits
 /// above Explorer's in the window order.
-pub(crate) fn explorer_taskbar() -> Option<HWND> {
+pub fn explorer_taskbar() -> Option<HWND> {
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
     let me = std::process::id();
     let mut after: Option<HWND> = None;
@@ -28,13 +28,13 @@ pub(crate) fn explorer_taskbar() -> Option<HWND> {
     }
 }
 
-pub(crate) fn encode_wide(value: &str) -> Vec<u16> {
+pub fn encode_wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// Marks a shell overlay window so Windows neither treats it as a fullscreen
 /// app (suppressing Do Not Disturb) nor includes it in Alt+Tab / Win+Tab Peek.
-pub(crate) fn mark_shell_overlay(hwnd: HWND) {
+pub fn mark_shell_overlay(hwnd: HWND) {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Graphics::Dwm::{DWMWA_EXCLUDED_FROM_PEEK, DwmSetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::SetPropW;
@@ -56,7 +56,7 @@ pub(crate) fn mark_shell_overlay(hwnd: HWND) {
 }
 
 /// Releases freed heap pages retained by the CRT/OS allocator back to Windows.
-pub(crate) fn trim_process_heap() {
+pub fn trim_process_heap() {
     use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
     use windows::Win32::System::SystemServices::{
         HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
@@ -75,9 +75,27 @@ pub(crate) fn trim_process_heap() {
     }
 }
 
+/// Returns `true` when Windows client-area animations are enabled.
+pub fn system_animations_enabled() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut enabled = windows::core::BOOL(1);
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut enabled).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    !ok || enabled.as_bool()
+}
+
 /// Puts the thread in per-monitor DPI mode until dropped, so window and
 /// monitor rectangles are physical pixels on every monitor.
-pub(crate) struct PhysicalDpi(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
+pub struct PhysicalDpi(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
 impl PhysicalDpi {
     pub fn enter() -> Self {
         Self(unsafe {

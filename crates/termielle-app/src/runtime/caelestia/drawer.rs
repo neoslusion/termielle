@@ -118,6 +118,22 @@ impl Drawer {
         }
     }
 
+    /// Springs the whole panel slightly down under pointer press.
+    #[allow(dead_code)]
+    pub(super) fn set_pressed(&mut self, down: bool, anchor: Option<(f32, f32)>) {
+        if let Some(panel) = self.composed.as_mut() {
+            panel.set_pressed(down, anchor);
+        }
+    }
+
+    /// Insets the active gliding highlight pill while pressed.
+    #[allow(dead_code)]
+    pub(super) fn squeeze_highlight(&mut self, by_px: f32) {
+        if let Some(panel) = self.composed.as_mut() {
+            panel.squeeze_highlight(by_px);
+        }
+    }
+
     /// Fires a one-shot GPU radial light bloom inside `rect` (physical pixels).
     pub(super) fn bloom(
         &mut self,

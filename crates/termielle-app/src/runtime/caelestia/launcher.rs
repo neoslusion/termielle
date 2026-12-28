@@ -172,6 +172,7 @@ pub(crate) enum LauncherEvent {
     Dismiss,
     Hover(i32, i32),
     Leave,
+    Press(i32, i32),
     Click(i32, i32),
 }
 
@@ -413,6 +414,13 @@ unsafe extern "system" fn launcher_wndproc(
         }
         WM_MOUSELEAVE => {
             INPUT.with(|q| q.left(LauncherEvent::Leave));
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            push_launcher_event(LauncherEvent::Press(
+                signed_lo(lparam.0 as usize),
+                signed_hi(lparam.0 as usize),
+            ));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -931,6 +939,9 @@ impl CaelestiaLauncher {
                 }
             }
             LauncherEvent::Leave => {
+                if let Some(panel) = self.composed.as_mut() {
+                    panel.squeeze_highlight(0.0);
+                }
                 if self.hovered.is_some() {
                     self.hovered = None;
                     true
@@ -938,7 +949,25 @@ impl CaelestiaLauncher {
                     false
                 }
             }
+            LauncherEvent::Press(x, y) => {
+                let scale = self.last_scale.max(0.5);
+                let inv = 1.0 / scale;
+                let lx = (x as f32 * inv).round() as i32;
+                let ly = (y as f32 * inv).round() as i32;
+                if self
+                    .row_hits
+                    .iter()
+                    .any(|r| lx >= r.x && lx < r.x + r.w && ly >= r.y && ly < r.y + r.h)
+                    && let Some(panel) = self.composed.as_mut()
+                {
+                    panel.squeeze_highlight(3.0 * scale);
+                }
+                false
+            }
             LauncherEvent::Click(x, y) => {
+                if let Some(panel) = self.composed.as_mut() {
+                    panel.squeeze_highlight(0.0);
+                }
                 let scale = self.last_scale.max(0.5);
                 let inv = 1.0 / scale;
                 let lx = (x as f32 * inv).round() as i32;

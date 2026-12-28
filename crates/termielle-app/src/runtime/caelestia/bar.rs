@@ -33,7 +33,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_HAND, LoadCursorW,
     MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetWindowPos, ShowWindow, WM_LBUTTONUP,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
@@ -50,6 +50,7 @@ pub(crate) const MSG_BAR_INPUT: u32 = windows::Win32::UI::WindowsAndMessaging::W
 pub(crate) enum BarInputEvent {
     Hover(i32, i32),
     Leave,
+    Press(i32, i32),
     Click(i32, i32),
     RightClick(i32, i32),
     Wheel(i32, i32, i16),
@@ -103,6 +104,12 @@ unsafe extern "system" fn bar_wndproc(
         }
         WM_MOUSELEAVE => {
             INPUT.with(|q| q.left((hwnd, BarInputEvent::Leave)));
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = signed_lo_word(lparam.0 as usize);
+            let y = signed_hi_word(lparam.0 as usize);
+            push_bar_event(hwnd, BarInputEvent::Press(x, y));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -485,8 +492,26 @@ impl VerticalBar {
                 }
                 false
             }
-            BarInputEvent::Leave => self.hovered.take().is_some(),
+            BarInputEvent::Leave => {
+                if let Some(panel) = self.composed.as_mut() {
+                    panel.squeeze_highlight(0.0);
+                }
+                self.hovered.take().is_some()
+            }
+            BarInputEvent::Press(dx, dy) => {
+                let lx = (dx as f32 / scale).round() as i32;
+                let ly = (dy as f32 / scale).round() as i32;
+                if self.hits.iter().any(|z| z.contains(lx, ly))
+                    && let Some(panel) = self.composed.as_mut()
+                {
+                    panel.squeeze_highlight(2.5 * scale);
+                }
+                false
+            }
             BarInputEvent::Click(dx, dy) => {
+                if let Some(panel) = self.composed.as_mut() {
+                    panel.squeeze_highlight(0.0);
+                }
                 let lx = (dx as f32 / scale).round() as i32;
                 let ly = (dy as f32 / scale).round() as i32;
                 if let Some(hit) = self.hits.iter().find(|z| z.contains(lx, ly)).copied() {

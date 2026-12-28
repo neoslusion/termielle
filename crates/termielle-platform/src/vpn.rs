@@ -13,7 +13,7 @@ use windows::Win32::Networking::WinSock::AF_UNSPEC;
 use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
 
 /// Posted to the shell thread when an interface changes.
-pub(super) const MSG_NET_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 62;
+pub const MSG_NET_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 62;
 
 /// `IF_TYPE_PPP`: dial-up style links, which Windows' own VPN client uses.
 const IF_TYPE_PPP: u32 = 23;
@@ -52,7 +52,7 @@ fn is_vpn(if_type: u32, description: &str) -> bool {
 }
 
 /// The name of the first connected VPN adapter, if any.
-pub(super) fn active_vpn() -> Option<String> {
+pub fn active_vpn() -> Option<String> {
     let flags = GAA_FLAG_SKIP_UNICAST
         | GAA_FLAG_SKIP_ANYCAST
         | GAA_FLAG_SKIP_MULTICAST
@@ -88,10 +88,10 @@ pub(super) fn active_vpn() -> Option<String> {
 }
 
 /// Live interface-change registration; dropping it stops the events.
-pub(super) struct NetWatcher(HANDLE);
+pub struct NetWatcher(HANDLE);
 
 impl NetWatcher {
-    pub(super) fn start(thread_id: u32) -> Option<Self> {
+    pub fn start(thread_id: u32) -> Option<Self> {
         unsafe extern "system" fn changed(
             context: *const core::ffi::c_void,
             _: *const MIB_IPINTERFACE_ROW,

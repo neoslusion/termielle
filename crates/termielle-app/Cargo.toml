@@ -8,15 +8,17 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+termielle-compose = { path = "../termielle-compose" }
 termielle-core = { path = "../termielle-core" }
 termielle-ipc = { path = "../termielle-ipc" }
+termielle-motion = { path = "../termielle-motion" }
+termielle-platform = { path = "../termielle-platform" }
 termielle-wm = { path = "../termielle-wm", features = ["lua"] }
 thiserror.workspace = true
 windows-future.workspace = true
 windows-numerics.workspace = true
-windows-core = "0.62.2"
+windows-core.workspace = true
 windows = { workspace = true, features = [
-  "Win32_Devices_Display",
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Graphics_Direct2D",
@@ -31,11 +33,7 @@ windows = { workspace = true, features = [
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
   "Win32_Media_MediaFoundation",
-  "Win32_NetworkManagement_IpHelper",
-  "Win32_NetworkManagement_Ndis",
-  "Win32_NetworkManagement_WiFi",
   "Win32_Networking_WinHttp",
-  "Win32_Networking_WinSock",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_DataExchange",
@@ -53,14 +51,11 @@ windows = { workspace = true, features = [
   "Win32_System_Threading",
   "Win32_System_Shutdown",
   "Win32_System_Time",
-  "Win32_Security",
   "Win32_Storage_FileSystem",
   "Win32_Storage_Packaging_Appx",
   "Win32_System_Variant",
   "Win32_System_Wmi",
   "Win32_System_WinRT",
-  "Win32_System_WinRT_Composition",
-  "Win32_System_WinRT_Graphics_Direct2D",
   "Win32_UI_HiDpi",
   "Win32_UI_Accessibility",
   "Win32_UI_Shell",
@@ -78,16 +73,11 @@ windows = { workspace = true, features = [
   "Storage_Streams",
   "System",
   "Graphics",
-  "Graphics_DirectX",
-  "Graphics_Effects",
   "Graphics_Imaging",
   "UI",
-  "UI_Composition",
-  "UI_Composition_Desktop",
   "UI_Notifications",
   "UI_Notifications_Management",
   "ApplicationModel",
   "Devices_Radios",
-  "Networking_Connectivity",
 ] }
 
