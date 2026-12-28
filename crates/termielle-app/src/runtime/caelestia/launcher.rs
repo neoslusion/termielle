@@ -28,11 +28,10 @@ use std::os::windows::ffi::OsStrExt as _;
 use termielle_core::{load_config, save_config_atomic};
 use termielle_wm::dotfiles::LauncherSize;
 use termielle_wm::schemes::PRESETS;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::Ime::{
     CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR, GCS_RESULTSTR,
@@ -50,13 +49,12 @@ use windows::Win32::UI::Shell::{
     SHGetKnownFolderItem, SIGDN_NORMALDISPLAY, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    GetForegroundWindow, HWND_TOPMOST, IDC_HAND, LoadCursorW, PostThreadMessageW, RegisterClassW,
-    SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor,
-    SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    ASFW_ANY, AllowSetForegroundWindow, DefWindowProcW, DestroyWindow, GetForegroundWindow,
+    HWND_TOPMOST, IDC_HAND, LoadCursorW, PostThreadMessageW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetWindowPos,
+    ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_SETCURSOR, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DestroyIcon, GetWindowRect, HC_ACTION, HHOOK, HICON, MSLLHOOKSTRUCT,
@@ -68,6 +66,7 @@ use windows::core::{Interface, PCWSTR, w};
 use super::anim::{DrawerAnimator, slide_offset_px};
 use super::compose::{self, ComposedPanel};
 use super::input::InputQueue;
+use super::panel_window::PanelWindow;
 use super::ui::{self, icon};
 
 const LAUNCHER_CLASS: PCWSTR = w!("TermielleCaelestiaLauncher");
@@ -539,50 +538,16 @@ const THUMB_DP: (u32, u32) = (52, 30);
 
 impl CaelestiaLauncher {
     pub(crate) fn new() -> windows::core::Result<Self> {
-        let instance: HINSTANCE = unsafe { GetModuleHandleW(None)?.into() };
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(launcher_wndproc),
-            hInstance: instance,
-            lpszClassName: LAUNCHER_CLASS,
-            ..Default::default()
-        };
-        unsafe {
-            let _ = RegisterClassW(&wc);
+        let (hwnd, composed) = PanelWindow {
+            class: LAUNCHER_CLASS,
+            wndproc: Some(launcher_wndproc),
+            title: w!("Caelestia Launcher"),
+            // Notice: NO WS_EX_NOACTIVATE — launcher takes keyboard focus cleanly when opened!
+            ex_style: WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            shadow: true,
+            mark_fallback: false,
         }
-        // Notice: NO WS_EX_NOACTIVATE — launcher takes keyboard focus cleanly when opened!
-        let base_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let create = |ex_style| unsafe {
-            CreateWindowExW(
-                ex_style,
-                LAUNCHER_CLASS,
-                w!("Caelestia Launcher"),
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                None,
-                None,
-                Some(instance),
-                None,
-            )
-        };
-        let (hwnd, composed) = if compose::is_available() {
-            let h = create(base_style | WS_EX_NOREDIRECTIONBITMAP)?;
-            compose::configure_composed_window(h);
-            match ComposedPanel::new(h) {
-                Ok(mut panel) => {
-                    panel.set_shadow(true);
-                    (h, Some(panel))
-                }
-                Err(_) => {
-                    let _ = unsafe { DestroyWindow(h) };
-                    (create(base_style | WS_EX_LAYERED)?, None)
-                }
-            }
-        } else {
-            (create(base_style | WS_EX_LAYERED)?, None)
-        };
+        .create()?;
 
         let apps = Arc::new(Mutex::new(Vec::new()));
         spawn_app_indexer(apps.clone());

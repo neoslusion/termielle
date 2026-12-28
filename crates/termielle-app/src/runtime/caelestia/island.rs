@@ -16,6 +16,7 @@ use super::character::Character;
 use super::compose::{self, ComposedPanel};
 use super::frame::{Corner, paint_concave_corner};
 use super::input::InputQueue;
+use super::panel_window::PanelWindow;
 use super::ui::{self, icon};
 use crate::animation::FrameBuffer;
 use crate::animation::notch::{
@@ -27,14 +28,12 @@ use crate::tasks::ThumbBitmap;
 use crate::theme::wallpaper::CaelestiaScheme;
 use termielle_core::VisualState;
 use termielle_motion::Spring2D;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassW,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DefWindowProcW, DestroyWindow, HWND_TOPMOST, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WM_APP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{PCWSTR, w};
 
@@ -298,50 +297,15 @@ pub(crate) struct Island {
 
 impl Island {
     pub(crate) fn new() -> windows::core::Result<Self> {
-        let instance: HINSTANCE = unsafe { GetModuleHandleW(None)?.into() };
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(island_wndproc),
-            hInstance: instance,
-            lpszClassName: ISLAND_CLASS,
-            ..Default::default()
-        };
-        unsafe {
-            let _ = RegisterClassW(&wc);
+        let (hwnd, composed) = PanelWindow {
+            class: ISLAND_CLASS,
+            wndproc: Some(island_wndproc),
+            title: w!(""),
+            ex_style: WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            shadow: false,
+            mark_fallback: true,
         }
-        let base_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let create = |ex_style| unsafe {
-            CreateWindowExW(
-                ex_style,
-                ISLAND_CLASS,
-                w!(""),
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                None,
-                None,
-                Some(instance),
-                None,
-            )
-        };
-        let (hwnd, composed) = if compose::is_available() {
-            let h = create(base_style | WS_EX_NOREDIRECTIONBITMAP)?;
-            compose::configure_composed_window(h);
-            match ComposedPanel::new(h) {
-                Ok(panel) => (h, Some(panel)),
-                Err(_) => {
-                    let _ = unsafe { DestroyWindow(h) };
-                    let fallback = create(base_style | WS_EX_LAYERED)?;
-                    crate::win_util::mark_shell_overlay(fallback);
-                    (fallback, None)
-                }
-            }
-        } else {
-            let fallback = create(base_style | WS_EX_LAYERED)?;
-            crate::win_util::mark_shell_overlay(fallback);
-            (fallback, None)
-        };
+        .create()?;
         let view = View::Clock(String::new());
         Ok(Self {
             hwnd,

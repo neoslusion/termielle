@@ -23,6 +23,7 @@ mod notifications;
 mod now_playing;
 mod osd;
 mod overview;
+mod panel_window;
 mod popout;
 mod preview;
 #[cfg(test)]

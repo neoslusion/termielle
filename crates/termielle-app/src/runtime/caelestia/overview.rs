@@ -13,26 +13,25 @@ use crate::runtime::layered::present_layered;
 use crate::runtime::wm::{self, WmCommand};
 use crate::theme::wallpaper::CaelestiaScheme;
 use termielle_wm::snapshot::{ClientInfo, WindowId};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetFocus, SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN,
     VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow,
-    GetWindowRect, HC_ACTION, HHOOK, HWND_TOPMOST, IDC_HAND, LoadCursorW, MSLLHOOKSTRUCT,
-    RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor,
-    SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
-    WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CallNextHookEx, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowRect, HC_ACTION,
+    HHOOK, HWND_TOPMOST, IDC_HAND, LoadCursorW, MSLLHOOKSTRUCT, SW_HIDE, SW_SHOW, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, UnhookWindowsHookEx, WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_CHAR,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{PCWSTR, w};
 
 use super::anim::{DrawerAnimator, slide_offset_px};
 use super::compose::{self, ComposedPanel};
 use super::input::InputQueue;
+use super::panel_window::PanelWindow;
 use super::preview::LivePreview;
 use super::ui::{self, icon};
 
@@ -208,49 +207,15 @@ pub(crate) struct WorkspaceOverview {
 
 impl WorkspaceOverview {
     pub(crate) fn new() -> windows::core::Result<Self> {
-        let instance: HINSTANCE = unsafe { GetModuleHandleW(None)?.into() };
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(overview_wndproc),
-            hInstance: instance,
-            lpszClassName: OVERVIEW_CLASS,
-            ..Default::default()
-        };
-        unsafe {
-            let _ = RegisterClassW(&wc);
+        let (hwnd, composed) = PanelWindow {
+            class: OVERVIEW_CLASS,
+            wndproc: Some(overview_wndproc),
+            title: w!("Workspace Overview"),
+            ex_style: WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            shadow: true,
+            mark_fallback: false,
         }
-        let base_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let create = |ex_style| unsafe {
-            CreateWindowExW(
-                ex_style,
-                OVERVIEW_CLASS,
-                w!("Workspace Overview"),
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                None,
-                None,
-                Some(instance),
-                None,
-            )
-        };
-        let (hwnd, composed) = if compose::is_available() {
-            let h = create(base_style | WS_EX_NOREDIRECTIONBITMAP)?;
-            compose::configure_composed_window(h);
-            match ComposedPanel::new(h) {
-                Ok(mut panel) => {
-                    panel.set_shadow(true);
-                    (h, Some(panel))
-                }
-                Err(_) => {
-                    let _ = unsafe { DestroyWindow(h) };
-                    (create(base_style | WS_EX_LAYERED)?, None)
-                }
-            }
-        } else {
-            (create(base_style | WS_EX_LAYERED)?, None)
-        };
+        .create()?;
         Ok(Self {
             hwnd,
             visible: false,

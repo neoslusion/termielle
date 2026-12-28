@@ -9,19 +9,18 @@ use crate::animation::notch::draw_rounded_rect;
 use crate::bar::volume::VolumeSnapshot;
 use crate::runtime::layered::present_layered;
 use crate::theme::wallpaper::CaelestiaScheme;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA,
-    MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
-    WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    DefWindowProcW, DestroyWindow, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
+    ShowWindow, WM_MOUSEACTIVATE, WM_NCHITTEST, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::core::{PCWSTR, w};
 
 use super::anim::{DrawerAnimator, slide_offset_px};
-use super::compose::{self, ComposedPanel};
+use super::compose::ComposedPanel;
+use super::panel_window::PanelWindow;
 use super::ui::{self, icon};
 
 const OSD_CLASS: PCWSTR = w!("TermielleCaelestiaOsd");
@@ -63,55 +62,19 @@ pub(crate) struct VolumeOsd {
 
 impl VolumeOsd {
     pub(crate) fn new() -> windows::core::Result<Self> {
-        let instance: HINSTANCE = unsafe { GetModuleHandleW(None)?.into() };
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(osd_wndproc),
-            hInstance: instance,
-            lpszClassName: OSD_CLASS,
-            ..Default::default()
-        };
-        unsafe {
-            let _ = RegisterClassW(&wc);
+        let (hwnd, composed) = PanelWindow {
+            class: OSD_CLASS,
+            wndproc: Some(osd_wndproc),
+            title: w!(""),
+            ex_style: WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOOLWINDOW
+                | WS_EX_TOPMOST,
+            shadow: true,
+            mark_fallback: true,
         }
-        let layered_style =
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let create = |ex_style| unsafe {
-            CreateWindowExW(
-                ex_style,
-                OSD_CLASS,
-                w!(""),
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                None,
-                None,
-                Some(instance),
-                None,
-            )
-        };
-        let (hwnd, composed) = if compose::is_available() {
-            let h = create(layered_style | WS_EX_NOREDIRECTIONBITMAP)?;
-            let _ = unsafe { SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA) };
-            compose::configure_composed_window(h);
-            match ComposedPanel::new(h) {
-                Ok(mut panel) => {
-                    panel.set_shadow(true);
-                    (h, Some(panel))
-                }
-                Err(_) => {
-                    let _ = unsafe { DestroyWindow(h) };
-                    let fallback = create(layered_style)?;
-                    crate::win_util::mark_shell_overlay(fallback);
-                    (fallback, None)
-                }
-            }
-        } else {
-            let fallback = create(layered_style)?;
-            crate::win_util::mark_shell_overlay(fallback);
-            (fallback, None)
-        };
+        .create()?;
         Ok(Self {
             hwnd,
             visible: false,

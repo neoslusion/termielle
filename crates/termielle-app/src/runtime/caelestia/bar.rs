@@ -14,8 +14,9 @@
 use std::collections::HashMap;
 
 use super::backdrop;
-use super::compose::{self, ComposedPanel};
+use super::compose::ComposedPanel;
 use super::input::InputQueue;
+use super::panel_window::PanelWindow;
 use super::popout::PopoutKind;
 use super::services::{Clock, SystemStats};
 use super::ui::{self, icon};
@@ -25,15 +26,12 @@ use crate::runtime::layered::present_layered;
 use crate::runtime::wm::{self, WmCommand};
 use crate::theme::wallpaper::CaelestiaScheme;
 use termielle_wm::snapshot::{MonitorId, WmSnapshot};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_HAND, LoadCursorW,
-    MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_HAND, LoadCursorW, MA_NOACTIVATE, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor,
+    SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{PCWSTR, w};
 
@@ -350,50 +348,15 @@ impl VerticalBar {
     }
 
     pub(crate) fn new() -> windows::core::Result<Self> {
-        let instance: HINSTANCE = unsafe { GetModuleHandleW(None)?.into() };
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(bar_wndproc),
-            hInstance: instance,
-            lpszClassName: BAR_CLASS,
-            ..Default::default()
-        };
-        unsafe {
-            let _ = RegisterClassW(&wc);
+        let (hwnd, composed) = PanelWindow {
+            class: BAR_CLASS,
+            wndproc: Some(bar_wndproc),
+            title: w!(""),
+            ex_style: WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            shadow: false,
+            mark_fallback: true,
         }
-        let base_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let create = |ex_style| unsafe {
-            CreateWindowExW(
-                ex_style,
-                BAR_CLASS,
-                w!(""),
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                None,
-                None,
-                Some(instance),
-                None,
-            )
-        };
-        let (hwnd, composed) = if compose::is_available() {
-            let h = create(base_style | WS_EX_NOREDIRECTIONBITMAP)?;
-            compose::configure_composed_window(h);
-            match ComposedPanel::new(h) {
-                Ok(panel) => (h, Some(panel)),
-                Err(_) => {
-                    let _ = unsafe { DestroyWindow(h) };
-                    let fallback = create(base_style | WS_EX_LAYERED)?;
-                    crate::win_util::mark_shell_overlay(fallback);
-                    (fallback, None)
-                }
-            }
-        } else {
-            let fallback = create(base_style | WS_EX_LAYERED)?;
-            crate::win_util::mark_shell_overlay(fallback);
-            (fallback, None)
-        };
+        .create()?;
         Ok(Self {
             hwnd,
             visible: false,

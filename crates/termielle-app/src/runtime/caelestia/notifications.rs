@@ -12,20 +12,19 @@ use crate::animation::FrameBuffer;
 use crate::animation::notch::{blit_rounded_pixels, draw_rounded_rect};
 use crate::runtime::layered::present_layered;
 use crate::theme::wallpaper::CaelestiaScheme;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_HAND, LoadCursorW,
-    MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_HAND, LoadCursorW, MA_NOACTIVATE, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor,
+    SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{PCWSTR, w};
 
 use super::anim::{DrawerAnimator, slide_offset_px};
-use super::compose::{self, ComposedPanel};
+use super::compose::ComposedPanel;
 use super::input::InputQueue;
+use super::panel_window::PanelWindow;
 use super::truncate_chars;
 use super::ui::{self, icon};
 
@@ -511,50 +510,15 @@ pub(crate) struct NotificationStack {
 
 impl NotificationStack {
     pub(crate) fn new() -> windows::core::Result<Self> {
-        let instance: HINSTANCE = unsafe { GetModuleHandleW(None)?.into() };
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(notif_wndproc),
-            hInstance: instance,
-            lpszClassName: NOTIF_CLASS,
-            ..Default::default()
-        };
-        unsafe {
-            let _ = RegisterClassW(&wc);
+        let (hwnd, composed) = PanelWindow {
+            class: NOTIF_CLASS,
+            wndproc: Some(notif_wndproc),
+            title: w!(""),
+            ex_style: WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            shadow: false,
+            mark_fallback: true,
         }
-        let create = |ex_style| unsafe {
-            CreateWindowExW(
-                ex_style,
-                NOTIF_CLASS,
-                w!(""),
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                None,
-                None,
-                Some(instance),
-                None,
-            )
-        };
-        let base_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let (hwnd, composed) = if compose::is_available() {
-            let h = create(base_style | WS_EX_NOREDIRECTIONBITMAP)?;
-            compose::configure_composed_window(h);
-            match ComposedPanel::new(h) {
-                Ok(panel) => (h, Some(panel)),
-                Err(_) => {
-                    let _ = unsafe { DestroyWindow(h) };
-                    let fallback = create(base_style | WS_EX_LAYERED)?;
-                    crate::win_util::mark_shell_overlay(fallback);
-                    (fallback, None)
-                }
-            }
-        } else {
-            let fallback = create(base_style | WS_EX_LAYERED)?;
-            crate::win_util::mark_shell_overlay(fallback);
-            (fallback, None)
-        };
+        .create()?;
         Ok(Self {
             hwnd,
             visible: false,

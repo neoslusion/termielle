@@ -6,20 +6,18 @@
 //! DWM-driven native-Hz spring animations. Otherwise (for example, in unit-test
 //! threads like `previews.rs`), they fall back to `WS_EX_LAYERED`.
 
-use windows::Win32::Foundation::{HINSTANCE, HWND};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, HWND_TOPMOST, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WNDCLASSW, WNDPROC,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    DestroyWindow, HWND_TOPMOST, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetWindowPos, ShowWindow, WNDPROC, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{PCWSTR, w};
 
 use super::anim::{DrawerAnimator, slide_offset_px};
 #[cfg(test)]
 use super::backdrop::PanelBackdrop;
-use super::compose::{self, ComposedPanel};
+use super::compose::ComposedPanel;
+use super::panel_window::PanelWindow;
 use super::ui;
 use crate::animation::FrameBuffer;
 use crate::runtime::layered::present_layered;
@@ -44,49 +42,15 @@ impl Drawer {
         wndproc: WNDPROC,
         slide: (f32, f32),
     ) -> windows::core::Result<Self> {
-        let instance: HINSTANCE = unsafe { GetModuleHandleW(None)?.into() };
-        let wc = WNDCLASSW {
-            lpfnWndProc: wndproc,
-            hInstance: instance,
-            lpszClassName: class,
-            ..Default::default()
-        };
-        unsafe {
-            let _ = RegisterClassW(&wc);
+        let (hwnd, composed) = PanelWindow {
+            class,
+            wndproc,
+            title: w!(""),
+            ex_style: WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            shadow: true,
+            mark_fallback: false,
         }
-        let base_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let create = |ex_style| unsafe {
-            CreateWindowExW(
-                ex_style,
-                class,
-                w!(""),
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                None,
-                None,
-                Some(instance),
-                None,
-            )
-        };
-        let (hwnd, composed) = if compose::is_available() {
-            let h = create(base_style | WS_EX_NOREDIRECTIONBITMAP)?;
-            compose::configure_composed_window(h);
-            match ComposedPanel::new(h) {
-                Ok(mut panel) => {
-                    panel.set_shadow(true);
-                    (h, Some(panel))
-                }
-                Err(_) => {
-                    let _ = unsafe { DestroyWindow(h) };
-                    (create(base_style | WS_EX_LAYERED)?, None)
-                }
-            }
-        } else {
-            (create(base_style | WS_EX_LAYERED)?, None)
-        };
+        .create()?;
         Ok(Self {
             hwnd,
             anim: DrawerAnimator::default(),
