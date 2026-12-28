@@ -296,6 +296,15 @@ fn handle_slot() -> &'static Mutex<Option<ShellHandle>> {
     SHELL_HANDLE.get_or_init(|| Mutex::new(None))
 }
 
+/// Sends to the running shell; `false` when there is none.
+fn send_to_shell(msg: ShellMsg) -> bool {
+    handle_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .is_some_and(|h| h.send(msg))
+}
+
 /// Wakes the Caelestia vertical bar / outer frame whenever WM workspace state or theme changes.
 pub(crate) fn notify_wm_or_theme_changed() {
     if let Ok(guard) = handle_slot().lock() {
@@ -307,59 +316,39 @@ pub(crate) fn notify_wm_or_theme_changed() {
 
 /// Toggles the Caelestia bottom-edge Launcher drawer.
 pub(crate) fn toggle_launcher() -> bool {
-    handle_slot()
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .is_some_and(|h| h.send(ShellMsg::ToggleLauncher))
+    send_to_shell(ShellMsg::ToggleLauncher)
 }
 
 /// Opens the Launcher prefilled with `>clip ` for clipboard history search.
 pub(crate) fn open_clipboard_launcher() -> bool {
-    handle_slot()
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .is_some_and(|h| h.send(ShellMsg::OpenClipboard))
+    send_to_shell(ShellMsg::OpenClipboard)
 }
 
 /// Toggles the live rounded Workspace Overview (`Super+Tab`).
 pub(crate) fn toggle_overview() -> bool {
-    handle_slot()
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .is_some_and(|h| h.send(ShellMsg::ToggleOverview))
+    send_to_shell(ShellMsg::ToggleOverview)
 }
 
 /// Triggers the GPU gliding focus border ring between two window rects.
 pub(crate) fn glide_focus_border(from: RECT, to: RECT, radius_dp: u32, thickness_dp: u32) {
-    if let Some(h) = handle_slot().lock().ok().and_then(|g| g.clone()) {
-        h.send(ShellMsg::FocusGlide {
-            from,
-            to,
-            radius_dp,
-            thickness_dp,
-        });
-    }
+    send_to_shell(ShellMsg::FocusGlide {
+        from,
+        to,
+        radius_dp,
+        thickness_dp,
+    });
 }
 
 pub(super) fn start_color_picker() {
-    if let Some(h) = handle_slot().lock().ok().and_then(|g| g.clone()) {
-        h.send(ShellMsg::StartColorPicker);
-    }
+    send_to_shell(ShellMsg::StartColorPicker);
 }
 
 pub(super) fn start_timer(seconds: u64, label: String) {
-    if let Some(h) = handle_slot().lock().ok().and_then(|g| g.clone()) {
-        h.send(ShellMsg::StartTimer { seconds, label });
-    }
+    send_to_shell(ShellMsg::StartTimer { seconds, label });
 }
 
 pub(super) fn stop_timer() {
-    if let Some(h) = handle_slot().lock().ok().and_then(|g| g.clone()) {
-        h.send(ShellMsg::StopTimer);
-    }
+    send_to_shell(ShellMsg::StopTimer);
 }
 
 pub(super) fn has_active_timer() -> bool {
@@ -367,9 +356,7 @@ pub(super) fn has_active_timer() -> bool {
 }
 
 pub(super) fn toggle_auto_light_dark() {
-    if let Some(h) = handle_slot().lock().ok().and_then(|g| g.clone()) {
-        h.send(ShellMsg::ToggleAutoLightDark);
-    }
+    send_to_shell(ShellMsg::ToggleAutoLightDark);
 }
 
 static TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -378,38 +365,22 @@ static PICKER_QUEUE: Mutex<Vec<PickerEvent>> = Mutex::new(Vec::new());
 
 /// Toggles the Caelestia top-edge Dashboard drawer.
 pub(crate) fn toggle_dashboard() -> bool {
-    handle_slot()
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .is_some_and(|h| h.send(ShellMsg::ToggleDashboard))
+    send_to_shell(ShellMsg::ToggleDashboard)
 }
 
 /// Toggles the Caelestia right-edge Session / Power drawer.
 pub(crate) fn toggle_session() -> bool {
-    handle_slot()
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .is_some_and(|h| h.send(ShellMsg::ToggleSession))
+    send_to_shell(ShellMsg::ToggleSession)
 }
 
 /// Toggles the Caelestia bottom-left Quick Settings popout beside the left bar.
 pub(crate) fn toggle_quick_settings() -> bool {
-    handle_slot()
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .is_some_and(|h| h.send(ShellMsg::ToggleQuickSettings))
+    send_to_shell(ShellMsg::ToggleQuickSettings)
 }
 
 /// Toggles the window info popout beside the bar.
 pub(crate) fn toggle_window_info() -> bool {
-    handle_slot()
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .is_some_and(|h| h.send(ShellMsg::ToggleWindowInfo))
+    send_to_shell(ShellMsg::ToggleWindowInfo)
 }
 
 /// The bar and frame of a monitor besides the primary.
@@ -491,23 +462,17 @@ pub(crate) fn with_game_mode(island: &IslandConfig) -> std::borrow::Cow<'_, Isla
 /// Asks the shell to look at the lock keys now; the keyboard hook calls it
 /// when Caps or Num Lock is released.
 pub(crate) fn poke_status() {
-    if let Some(h) = handle_slot().lock().ok().and_then(|g| g.clone()) {
-        h.send(ShellMsg::CheckStatus);
-    }
+    send_to_shell(ShellMsg::CheckStatus);
 }
 
 /// Pauses or resumes background ticks and live wallpaper on lock/display-off.
 pub(crate) fn set_session_visible(visible: bool) {
-    if let Some(h) = handle_slot().lock().ok().and_then(|g| g.clone()) {
-        h.send(ShellMsg::SessionVisible(visible));
-    }
+    send_to_shell(ShellMsg::SessionVisible(visible));
 }
 
 /// Refreshes wallpaper-derived colors and backdrop after `WM_SETTINGCHANGE`.
 pub(crate) fn notify_wallpaper_changed() {
-    if let Some(h) = handle_slot().lock().ok().and_then(|g| g.clone()) {
-        h.send(ShellMsg::WallpaperChanged);
-    }
+    send_to_shell(ShellMsg::WallpaperChanged);
 }
 
 /// Caps Lock, Num Lock and charger state, compared between looks.
@@ -593,9 +558,7 @@ pub(crate) fn step_brightness(delta: i8) {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     std::thread::spawn(move || match brightness::step(delta) {
         Some(level) => {
-            if let Some(h) = handle_slot().lock().ok().and_then(|g| g.clone()) {
-                h.send(ShellMsg::Brightness(level));
-            }
+            send_to_shell(ShellMsg::Brightness(level));
         }
         None => {
             if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -610,20 +573,12 @@ pub(crate) fn step_brightness(delta: i8) {
 
 /// Toggles the settings drawer, which edits `shell.json`.
 pub(crate) fn toggle_settings() -> bool {
-    handle_slot()
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .is_some_and(|h| h.send(ShellMsg::ToggleSettings))
+    send_to_shell(ShellMsg::ToggleSettings)
 }
 
 /// Toggles the notification sidebar on the right edge.
 pub(crate) fn toggle_sidebar() -> bool {
-    handle_slot()
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .is_some_and(|h| h.send(ShellMsg::ToggleSidebar))
+    send_to_shell(ShellMsg::ToggleSidebar)
 }
 
 /// Runtime owner living inside `run_gui`, matching Termielle's worker architecture.
@@ -643,11 +598,7 @@ impl CaelestiaShell {
         let already_running = self.last.is_some();
         self.last = Some(params.clone());
         if already_running {
-            let sent = handle_slot()
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .is_some_and(|h| h.send(ShellMsg::Reconfigure(Box::new(params.clone()))));
+            let sent = send_to_shell(ShellMsg::Reconfigure(Box::new(params.clone())));
             if sent {
                 return;
             }
