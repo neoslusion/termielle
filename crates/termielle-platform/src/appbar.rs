@@ -171,48 +171,10 @@ fn process_is_explorer(pid: u32) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
 }
 
-const SHELL_TRAY_WND_UTF16: &[u16] = &[
-    b'S' as u16,
-    b'h' as u16,
-    b'e' as u16,
-    b'l' as u16,
-    b'l' as u16,
-    b'_' as u16,
-    b'T' as u16,
-    b'r' as u16,
-    b'a' as u16,
-    b'y' as u16,
-    b'W' as u16,
-    b'n' as u16,
-    b'd' as u16,
-];
-const SHELL_SECONDARY_TRAY_WND_UTF16: &[u16] = &[
-    b'S' as u16,
-    b'h' as u16,
-    b'e' as u16,
-    b'l' as u16,
-    b'l' as u16,
-    b'_' as u16,
-    b'S' as u16,
-    b'e' as u16,
-    b'c' as u16,
-    b'o' as u16,
-    b'n' as u16,
-    b'd' as u16,
-    b'a' as u16,
-    b'r' as u16,
-    b'y' as u16,
-    b'T' as u16,
-    b'r' as u16,
-    b'a' as u16,
-    b'y' as u16,
-    b'W' as u16,
-    b'n' as u16,
-    b'd' as u16,
-];
-
 fn is_taskbar_class_utf16(cls: &[u16]) -> bool {
-    cls == SHELL_TRAY_WND_UTF16 || cls == SHELL_SECONDARY_TRAY_WND_UTF16
+    ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"]
+        .iter()
+        .any(|name| name.encode_utf16().eq(cls.iter().copied()))
 }
 
 /// Fast zero-allocation check used by `EVENT_OBJECT_SHOW` to catch Explorer revealing a taskbar.
