@@ -116,6 +116,97 @@ impl TrayIcon {
     }
 }
 
+/// Windows' own volume, network, battery and notification tray icons.
+fn is_windows_builtin_guid(guid: Option<GUID>) -> bool {
+    guid.is_some_and(|g| (0x7820_AE73..=0x7820_AE76).contains(&g.data1))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RemovedIcon {
+    owner: isize,
+    uid: u32,
+    guid: Option<GUID>,
+    pid: u32,
+}
+
+/// Tracks icons deleted right around an Explorer restart (`TaskbarCreated`)
+/// so still-alive apps whose icon got lost during the handoff are re-asked.
+#[derive(Default)]
+struct RestartTracker {
+    explorer_bar: isize,
+    wait: u8,
+    removed: Vec<RemovedIcon>,
+}
+
+impl RestartTracker {
+    fn remember(&mut self, icon: &TrayIcon, owner_pid: impl Fn(isize) -> u32) {
+        if icon.hidden || is_windows_builtin_guid(icon.guid) {
+            return;
+        }
+        if self.wait == 0 && owner_pid(self.explorer_bar) != 0 {
+            return;
+        }
+        let pid = owner_pid(icon.owner);
+        if pid != 0 && pid != std::process::id() {
+            self.removed.push(RemovedIcon {
+                owner: icon.owner,
+                uid: icon.uid,
+                guid: icon.guid,
+                pid,
+            });
+        }
+    }
+
+    fn tick(
+        &mut self,
+        bar: isize,
+        in_front: bool,
+        icons: &[TrayIcon],
+        owner_pid: impl Fn(isize) -> u32,
+    ) -> Vec<isize> {
+        if bar != self.explorer_bar {
+            self.explorer_bar = bar;
+            self.wait = 2;
+            return Vec::new();
+        }
+        if self.wait == 0 {
+            self.removed.clear();
+            return Vec::new();
+        }
+        self.wait -= 1;
+        if self.wait > 0 {
+            return Vec::new();
+        }
+        let mut ask = Vec::new();
+        for r in self.removed.drain(..) {
+            if bar == 0 || !in_front || icons.iter().any(|i| i.matches(r.owner, r.uid, r.guid)) {
+                continue;
+            }
+            if !ask.contains(&r.owner) && owner_pid(r.owner) == r.pid {
+                ask.push(r.owner);
+            }
+        }
+        ask
+    }
+}
+
+static RESTART: Mutex<RestartTracker> = Mutex::new(RestartTracker {
+    explorer_bar: 0,
+    wait: 0,
+    removed: Vec::new(),
+});
+
+fn hwnd_pid(raw: isize) -> u32 {
+    if raw == 0 {
+        return 0;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(HWND(raw as *mut core::ffi::c_void), Some(&mut pid));
+    }
+    pid
+}
+
 struct State {
     icons: Vec<TrayIcon>,
     /// Bumped on every visible change, so the bar knows to redraw.
@@ -151,10 +242,20 @@ pub(crate) fn generation() -> u64 {
 pub(crate) fn for_each_visible(mut f: impl FnMut(usize, &FrameBuffer, &str)) {
     let s = state();
     for (i, icon) in s.icons.iter().enumerate() {
-        if let (false, Some(image)) = (icon.hidden, icon.image.as_ref()) {
+        if !icon.hidden
+            && !is_windows_builtin_guid(icon.guid)
+            && let Some(image) = icon.image.as_ref()
+        {
             f(i, image, &icon.tip);
         }
     }
+}
+
+/// Returns the tooltip text registered for tray icon `index`, if non-empty.
+pub(crate) fn tip_for(index: usize) -> Option<String> {
+    let s = state();
+    let tip = s.icons.get(index)?.tip.trim();
+    (!tip.is_empty()).then(|| tip.to_owned())
 }
 
 /// The icon clicked last and its screen rectangle, used to answer
@@ -376,12 +477,15 @@ impl TrayWindow {
     }
 
     /// Every second: keeps `TaskbandHWND` mirrored, takes the tray back if a
-    /// restarted Explorer got ahead, and drops icons whose app has gone.
+    /// restarted Explorer got ahead, re-asks owners whose icons vanished on
+    /// Explorer restart, and drops icons whose app has gone.
     fn tick(&self) {
         unsafe { lend_tasks(self.hwnd) };
-        if unsafe { FindWindowW(TRAY_CLASS, None) }.ok() != Some(self.hwnd) {
+        let in_front = unsafe { FindWindowW(TRAY_CLASS, None) }.ok() == Some(self.hwnd);
+        if !in_front {
             self.claim();
         }
+        let explorer_bar = crate::win_util::explorer_taskbar().map_or(0, |h| h.0 as isize);
         let mut s = state();
         let before = s.icons.len();
         s.icons.retain(|i| {
@@ -389,6 +493,23 @@ impl TrayWindow {
         });
         if s.icons.len() != before {
             changed(&mut s);
+        }
+        let ask = RESTART.lock().unwrap_or_else(PoisonError::into_inner).tick(
+            explorer_bar,
+            in_front,
+            &s.icons,
+            hwnd_pid,
+        );
+        drop(s);
+        for owner in ask {
+            unsafe {
+                let _ = SendNotifyMessageW(
+                    HWND(owner as *mut core::ffi::c_void),
+                    self.taskbar_created,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
         }
     }
 
@@ -664,7 +785,11 @@ fn apply(
     let found = icons.iter().position(|i| i.matches(owner, nid.uid, guid));
     let index = match (message, found) {
         (NIM_DELETE, Some(i)) => {
-            icons.remove(i);
+            let removed = icons.remove(i);
+            RESTART
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remember(&removed, hwnd_pid);
             return true;
         }
         (NIM_SETVERSION, Some(i)) => {
@@ -916,5 +1041,49 @@ mod tests {
         mod_new.guid = g;
         apply(&mut icons, NIM_MODIFY, &mod_new, image);
         assert_eq!((icons[0].owner, icons[0].uid), (20, 5));
+    }
+
+    #[test]
+    fn windows_builtin_guids_are_filtered() {
+        assert!(is_windows_builtin_guid(Some(GUID::from_u128(
+            0x7820_AE73_0000_0000_0000_0000_0000_0000
+        ))));
+        assert!(is_windows_builtin_guid(Some(GUID::from_u128(
+            0x7820_AE76_0000_0000_0000_0000_0000_0000
+        ))));
+        assert!(!is_windows_builtin_guid(Some(GUID::from_u128(
+            0x1234_5678_0000_0000_0000_0000_0000_0000
+        ))));
+        assert!(!is_windows_builtin_guid(None));
+    }
+
+    #[test]
+    fn restart_tracker_reasks_only_lost_icons_after_explorer_restart() {
+        let mut tracker = RestartTracker {
+            explorer_bar: 100,
+            ..Default::default()
+        };
+        let vpn = TrayIcon {
+            owner: 500,
+            uid: 1,
+            guid: None,
+            callback: 0,
+            version: 0,
+            tip: "VPN".into(),
+            hidden: false,
+            image: None,
+        };
+        // Normal delete while old taskbar is alive is ignored.
+        tracker.remember(&vpn, |h| if h == 100 { 10 } else { 42 });
+        assert!(tracker.removed.is_empty());
+
+        // Explorer restart: new bar handle starts settle countdown (2 ticks).
+        assert!(tracker.tick(200, true, &[], |_| 42).is_empty());
+        // Icon deleted during settle window is remembered.
+        tracker.remember(&vpn, |h| if h == 500 { 42 } else { 10 });
+        assert_eq!(tracker.removed.len(), 1);
+        // First settle tick waits (2 -> 1); second completes (1 -> 0) and re-asks.
+        assert!(tracker.tick(200, true, &[], |_| 42).is_empty());
+        assert_eq!(tracker.tick(200, true, &[], |_| 42), vec![500]);
     }
 }

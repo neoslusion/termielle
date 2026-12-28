@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use crate::animation::notch::{draw_progress_bar, draw_rounded_rect};
 use crate::bar::connectivity::{self, BluetoothState, ConnectivitySnapshot};
 use crate::bar::shell::{self, ShellAction};
-use crate::bar::volume::{self, VolumeSnapshot};
+use crate::bar::volume::{self, AudioDevice, AudioSession, VolumeSnapshot};
 use crate::theme::wallpaper::CaelestiaScheme;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -33,6 +33,7 @@ pub(crate) const MSG_POPOUT_INPUT: u32 = WM_APP + 54;
 pub(crate) const MSG_POPOUT_DATA: u32 = WM_APP + 55;
 
 const W_DP: u32 = 240;
+const SOUND_W_DP: u32 = 280;
 const PAD: i32 = 16;
 const ROW_H: i32 = 20;
 const BUTTON_H: u32 = 30;
@@ -109,6 +110,10 @@ unsafe extern "system" fn popout_wndproc(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
     Mute,
+    MasterVolumeBar,
+    AudioDevice(usize),
+    SessionMute(usize),
+    SessionVolume(usize),
     ToggleBluetooth,
     Settings(PopoutKind),
     /// Join the network at this index of the Wi-Fi list.
@@ -132,6 +137,13 @@ struct NetworkInfo {
     wifi: Vec<WifiNetwork>,
 }
 
+/// Output devices and per-app audio sessions; read off the shell thread.
+#[derive(Clone, Debug)]
+struct AudioInfo {
+    devices: Vec<AudioDevice>,
+    sessions: Vec<AudioSession>,
+}
+
 /// One card, ready to paint.
 struct Card {
     title: &'static str,
@@ -145,7 +157,10 @@ struct Card {
 
 /// Wi-Fi networks the network card lists.
 const WIFI_ROWS: usize = 5;
+const DEVICE_ROWS: usize = 4;
+const SESSION_ROWS: usize = 5;
 const LIST_ROW_H: i32 = 24;
+const SESSION_ROW_H: i32 = 36;
 
 pub(crate) struct Popout {
     pub(super) win: Drawer,
@@ -159,6 +174,7 @@ pub(crate) struct Popout {
     card_switched: bool,
     last_accent: [u8; 4],
     network: Arc<Mutex<Option<NetworkInfo>>>,
+    audio: Arc<Mutex<Option<AudioInfo>>>,
 }
 
 impl Popout {
@@ -173,6 +189,7 @@ impl Popout {
             card_switched: false,
             last_accent: [255, 255, 255, 255],
             network: Arc::new(Mutex::new(None)),
+            audio: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -205,6 +222,9 @@ impl Popout {
         self.hovered = None;
         if switched && kind == PopoutKind::Network {
             self.read_network(thread_id, 0);
+        }
+        if switched && kind == PopoutKind::Sound {
+            self.read_audio(thread_id, 0);
         }
         if !self.win.anim.is_open_intent() {
             self.win.anim.open();
@@ -240,6 +260,27 @@ impl Popout {
                     state: connectivity::query_connectivity(),
                     name: connectivity::internet_profile_name(),
                     wifi: super::wifi::list_networks(),
+                };
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(info);
+                }
+                unsafe {
+                    let _ = PostThreadMessageW(thread_id, MSG_POPOUT_DATA, WPARAM(0), LPARAM(0));
+                }
+            });
+    }
+
+    fn read_audio(&self, thread_id: u32, delay_ms: u64) {
+        let slot = Arc::clone(&self.audio);
+        let _ = std::thread::Builder::new()
+            .name("termielle-popout-audio".into())
+            .spawn(move || {
+                if delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                let info = AudioInfo {
+                    devices: volume::list_output_devices(),
+                    sessions: volume::list_audio_sessions(),
                 };
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some(info);
@@ -295,6 +336,98 @@ impl Popout {
                     Some(Action::Mute) => {
                         // The volume change event redraws the card.
                         let _ = volume::toggle_mute();
+                    }
+                    Some(Action::MasterVolumeBar) => {
+                        if let Some(h) = hit {
+                            let pct = (((lx - h.x) as f32 / h.w.max(1) as f32) * 100.0)
+                                .round()
+                                .clamp(0.0, 100.0) as u8;
+                            let _ = volume::set_volume(pct);
+                        }
+                    }
+                    Some(Action::AudioDevice(i)) => {
+                        let id = self
+                            .audio
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref()?.devices.get(i).map(|d| d.id.clone()));
+                        if let Some(id) = id {
+                            let slot = Arc::clone(&self.audio);
+                            std::thread::spawn(move || {
+                                if let Err(err) = volume::set_default_output_device(&id) {
+                                    super::push_notification("Audio", err);
+                                }
+                                let info = AudioInfo {
+                                    devices: volume::list_output_devices(),
+                                    sessions: volume::list_audio_sessions(),
+                                };
+                                if let Ok(mut guard) = slot.lock() {
+                                    *guard = Some(info);
+                                }
+                                unsafe {
+                                    let _ = PostThreadMessageW(
+                                        thread_id,
+                                        MSG_POPOUT_DATA,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            });
+                        }
+                    }
+                    Some(Action::SessionMute(i)) => {
+                        let exe = self
+                            .audio
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref()?.sessions.get(i).map(|s| s.exe.clone()));
+                        if let Some(exe) = exe {
+                            let slot = Arc::clone(&self.audio);
+                            std::thread::spawn(move || {
+                                let _ = volume::toggle_session_mute(&exe);
+                                let info = AudioInfo {
+                                    devices: volume::list_output_devices(),
+                                    sessions: volume::list_audio_sessions(),
+                                };
+                                if let Ok(mut guard) = slot.lock() {
+                                    *guard = Some(info);
+                                }
+                                unsafe {
+                                    let _ = PostThreadMessageW(
+                                        thread_id,
+                                        MSG_POPOUT_DATA,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            });
+                        }
+                    }
+                    Some(Action::SessionVolume(i)) => {
+                        if let Some(h) = hit {
+                            let pct = (((lx - h.x) as f32 / h.w.max(1) as f32) * 100.0)
+                                .round()
+                                .clamp(0.0, 100.0) as u8;
+                            let exe =
+                                self.audio.lock().ok().and_then(|g| {
+                                    g.as_ref()?.sessions.get(i).map(|s| s.exe.clone())
+                                });
+                            if let Some(exe) = exe {
+                                if let Ok(mut guard) = self.audio.lock()
+                                    && let Some(info) = guard.as_mut()
+                                    && let Some(sess) = info.sessions.get_mut(i)
+                                {
+                                    sess.volume = pct;
+                                    if pct > 0 {
+                                        sess.muted = false;
+                                    }
+                                }
+                                std::thread::spawn(move || {
+                                    let _ = volume::set_session_volume(&exe, pct);
+                                });
+                                return true;
+                            }
+                        }
                     }
                     Some(Action::ToggleBluetooth) => {
                         shell::activate(ShellAction::ToggleBluetooth);
@@ -478,20 +611,38 @@ impl Popout {
             return;
         }
         let card = self.card(volume, system);
+        let audio_info = (self.kind == PopoutKind::Sound)
+            .then(|| self.audio.lock().ok().and_then(|g| g.clone()))
+            .flatten();
+        let w_dp = if self.kind == PopoutKind::Sound {
+            SOUND_W_DP
+        } else {
+            W_DP
+        };
         let mut h = PAD + 22 + 6 + card.rows.len() as i32 * ROW_H;
         if card.meter.is_some() {
-            h += 8 + 6;
+            h += 8 + 10;
         }
         if !card.list.is_empty() {
             h += 8 + card.list.len() as i32 * LIST_ROW_H;
         }
+        if let Some(info) = &audio_info {
+            let devs = info.devices.len().min(DEVICE_ROWS);
+            let sess = info.sessions.len().min(SESSION_ROWS);
+            if devs > 1 {
+                h += 10 + 18 + devs as i32 * LIST_ROW_H;
+            }
+            if sess > 0 {
+                h += 10 + 18 + sess as i32 * SESSION_ROW_H;
+            }
+        }
         h += 12 + BUTTON_H as i32 + PAD;
 
-        self.win.begin(W_DP, h as u32, scale);
-        ui::panel(&mut self.win.frame, W_DP, h as u32, scheme);
+        self.win.begin(w_dp, h as u32, scale);
+        ui::panel(&mut self.win.frame, w_dp, h as u32, scheme);
         self.hits.clear();
 
-        let inner_w = W_DP - 2 * PAD as u32;
+        let inner_w = w_dp - 2 * PAD as u32;
         let mut y = PAD;
         ui::text(
             &mut self.win.frame,
@@ -528,12 +679,181 @@ impl Popout {
                 PAD,
                 y,
                 inner_w,
-                6,
+                8,
                 pct,
                 scheme.raised,
                 scheme.accent,
             );
-            y += 6;
+            if self.kind == PopoutKind::Sound {
+                self.hits.push(Hit {
+                    action: Action::MasterVolumeBar,
+                    x: PAD,
+                    y: y - 4,
+                    w: inner_w as i32,
+                    h: 16,
+                });
+            }
+            y += 10;
+        }
+        if let Some(info) = &audio_info {
+            let devs: Vec<_> = info.devices.iter().take(DEVICE_ROWS).enumerate().collect();
+            if devs.len() > 1 {
+                y += 10;
+                ui::text(
+                    &mut self.win.frame,
+                    "Output",
+                    (PAD, y, inner_w, 16),
+                    ui::CAPTION,
+                    true,
+                    scheme.secondary,
+                );
+                y += 18;
+                for (i, d) in devs {
+                    let action = Action::AudioDevice(i);
+                    let hovered = self.hovered == Some(action);
+                    if hovered || d.is_default {
+                        let fill = if hovered {
+                            scheme.raised
+                        } else {
+                            scheme.selection
+                        };
+                        draw_rounded_rect(
+                            &mut self.win.frame,
+                            PAD - 6,
+                            y,
+                            inner_w + 12,
+                            LIST_ROW_H as u32,
+                            10,
+                            fill,
+                            fill,
+                        );
+                    }
+                    ui::text(
+                        &mut self.win.frame,
+                        &d.name,
+                        (PAD, y, inner_w - 22, LIST_ROW_H as u32),
+                        ui::CAPTION,
+                        d.is_default,
+                        if d.is_default {
+                            scheme.accent
+                        } else {
+                            scheme.primary
+                        },
+                    );
+                    if d.is_default {
+                        ui::right(
+                            &mut self.win.frame,
+                            "\u{2713}",
+                            (PAD + inner_w as i32 - 20, y, 20, LIST_ROW_H as u32),
+                            ui::CAPTION,
+                            true,
+                            scheme.accent,
+                        );
+                    }
+                    self.hits.push(Hit {
+                        action,
+                        x: PAD - 6,
+                        y,
+                        w: inner_w as i32 + 12,
+                        h: LIST_ROW_H,
+                    });
+                    y += LIST_ROW_H;
+                }
+            }
+            let sess: Vec<_> = info
+                .sessions
+                .iter()
+                .take(SESSION_ROWS)
+                .enumerate()
+                .collect();
+            if !sess.is_empty() {
+                y += 10;
+                ui::text(
+                    &mut self.win.frame,
+                    "Apps",
+                    (PAD, y, inner_w, 16),
+                    ui::CAPTION,
+                    true,
+                    scheme.secondary,
+                );
+                y += 18;
+                for (i, s) in sess {
+                    let mute_action = Action::SessionMute(i);
+                    let vol_action = Action::SessionVolume(i);
+                    let icon_glyph = if s.muted {
+                        ui::icon::MUTED
+                    } else {
+                        ui::icon::VOLUME
+                    };
+                    let mute_ink = if s.muted {
+                        ui::danger(scheme)
+                    } else if self.hovered == Some(mute_action) {
+                        scheme.accent
+                    } else {
+                        scheme.secondary
+                    };
+                    ui::centred(
+                        &mut self.win.frame,
+                        icon_glyph,
+                        (PAD - 4, y, 22, 18),
+                        ui::ICON,
+                        false,
+                        mute_ink,
+                    );
+                    self.hits.push(Hit {
+                        action: mute_action,
+                        x: PAD - 4,
+                        y,
+                        w: 22,
+                        h: 18,
+                    });
+                    ui::text(
+                        &mut self.win.frame,
+                        &s.label,
+                        (PAD + 20, y, inner_w - 60, 18),
+                        ui::CAPTION,
+                        false,
+                        scheme.primary,
+                    );
+                    let pct_txt = if s.muted {
+                        "Mute".to_owned()
+                    } else {
+                        format!("{}%", s.volume)
+                    };
+                    ui::right(
+                        &mut self.win.frame,
+                        &pct_txt,
+                        (PAD + inner_w as i32 - 40, y, 40, 18),
+                        ui::CAPTION,
+                        false,
+                        scheme.secondary,
+                    );
+                    let bar_y = y + 21;
+                    let bar_fill = if s.muted { 0 } else { s.volume };
+                    draw_progress_bar(
+                        &mut self.win.frame,
+                        PAD + 20,
+                        bar_y,
+                        inner_w - 20,
+                        6,
+                        bar_fill,
+                        scheme.raised,
+                        if s.muted {
+                            scheme.secondary
+                        } else {
+                            scheme.accent
+                        },
+                    );
+                    self.hits.push(Hit {
+                        action: vol_action,
+                        x: PAD + 20,
+                        y: bar_y - 4,
+                        w: (inner_w - 20) as i32,
+                        h: 14,
+                    });
+                    y += SESSION_ROW_H;
+                }
+            }
         }
         if !card.list.is_empty() {
             y += 8;

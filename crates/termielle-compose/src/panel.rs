@@ -98,6 +98,7 @@ const SCALE_CLOSED: f32 = 0.94;
 /// Tactile scale target when pressed down (Smooth's `Glass::press`).
 const SCALE_PRESSED: f32 = 0.955;
 const EDGE_GLOW_CLASS: PCWSTR = w!("TermielleEdgeTouchGlow");
+const FOCUS_GLIDE_CLASS: PCWSTR = w!("TermielleFocusGlide");
 const SHADOW_PAD_PROP: PCWSTR = w!("TermielleShadowPad");
 
 /// Returns the transparent outer drop-shadow margin (physical px) around `hwnd`.
@@ -472,6 +473,8 @@ pub struct ComposedPanel {
     gfx: Rc<ComposeGfx>,
     _target: DesktopWindowTarget,
     root: ContainerVisual,
+    ambient_glow: SpriteVisual,
+    ambient_glow_color: Option<[u8; 4]>,
     shadow: SpriteVisual,
     body: ContainerVisual,
     clip_geo: CompositionRoundedRectangleGeometry,
@@ -520,6 +523,11 @@ impl ComposedPanel {
         root.SetIsVisible(false)?;
         target.SetRoot(&root)?;
 
+        let ambient_glow = c.CreateSpriteVisual()?;
+        ambient_glow.SetOpacity(0.0)?;
+        ambient_glow.SetIsVisible(false)?;
+        root.Children()?.InsertAtTop(&ambient_glow)?;
+
         let shadow = c.CreateSpriteVisual()?;
         shadow.SetIsVisible(false)?;
         root.Children()?.InsertAtTop(&shadow)?;
@@ -558,6 +566,8 @@ impl ComposedPanel {
             gfx,
             _target: target,
             root,
+            ambient_glow,
+            ambient_glow_color: None,
             shadow,
             body,
             clip_geo,
@@ -1948,6 +1958,41 @@ impl ComposedPanel {
         let _ = fade_from(&self.content, Some(0.35), 1.0, motion.content_in());
     }
 
+    /// Updates a soft radial ambient glow behind the panel (used by the Dynamic
+    /// Island for album-art + audio-energy breathing). Passing `None` or zero
+    /// intensity hides the glow immediately.
+    pub fn set_ambient_glow(&mut self, color_bgra: Option<[u8; 4]>, intensity: f32) {
+        let clamped = intensity.clamp(0.0, 0.55);
+        let Some(color) = color_bgra.filter(|_| clamped > 0.01) else {
+            let _ = self.ambient_glow.SetOpacity(0.0);
+            let _ = self.ambient_glow.SetIsVisible(false);
+            return;
+        };
+        let c = &self.gfx.compositor;
+        if self.ambient_glow_color != Some(color) {
+            self.ambient_glow_color = Some(color);
+            if let Ok(brush) = c.CreateRadialGradientBrush() {
+                let [b, g, r, _] = color;
+                for (at, k) in [(0.0f32, 0.95f32), (0.45, 0.45), (0.78, 0.12), (1.0, 0.0)] {
+                    let stop = [b, g, r, (255.0 * k).round() as u8];
+                    if let Ok(stops) = brush.ColorStops()
+                        && let Ok(gs) =
+                            c.CreateColorGradientStopWithOffsetAndColor(at, ui_color_bgra(stop))
+                    {
+                        let _ = stops.Append(&gs);
+                    }
+                }
+                let _ = self.ambient_glow.SetBrush(&brush);
+            }
+        }
+        if let Ok(size) = self.root.Size() {
+            let _ = self.ambient_glow.SetSize(size);
+            let _ = self.ambient_glow.SetOffset(Vector3::default());
+        }
+        let _ = self.ambient_glow.SetIsVisible(true);
+        let _ = self.ambient_glow.SetOpacity(clamped);
+    }
+
     /// Starts any unsynced close transition and reports `true` once the closing
     /// animation has finished and the HWND can be hidden.
     pub fn check_close_done(
@@ -1997,6 +2042,8 @@ impl ComposedPanel {
         {
             let _ = kids.Remove(&prev.visual);
         }
+        let _ = self.ambient_glow.SetIsVisible(false);
+        let _ = self.ambient_glow.SetOpacity(0.0);
         self.pressed = false;
         if let Some(m) = self.pill_morph.as_mut() {
             m.settle_deadline = None;
@@ -2152,6 +2199,192 @@ impl EdgeTouchGlow {
 }
 
 impl Drop for EdgeTouchGlow {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+/// Click-through GPU hollow focus ring that springs from the previously focused
+/// window rectangle to the newly focused window rectangle and fades seamlessly
+/// onto the native `DWMWA_BORDER_COLOR` with zero permanent overlay overdraw.
+pub struct FocusGlide {
+    hwnd: HWND,
+    _target: DesktopWindowTarget,
+    root: ContainerVisual,
+    shape_visual: ShapeVisual,
+    geo: CompositionRoundedRectangleGeometry,
+    shape: CompositionSpriteShape,
+    color: Option<[u8; 4]>,
+    deadline: Option<Instant>,
+}
+
+impl FocusGlide {
+    pub fn new() -> Result<Self> {
+        let gfx = current_gfx()
+            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+        let instance: HINSTANCE = unsafe { GetModuleHandleW(None)?.into() };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(edge_glow_wndproc),
+            hInstance: instance,
+            lpszClassName: FOCUS_GLIDE_CLASS,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&wc);
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TRANSPARENT
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_TOPMOST
+                    | WS_EX_NOREDIRECTIONBITMAP,
+                FOCUS_GLIDE_CLASS,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?
+        };
+        mark_shell_overlay(hwnd);
+        let c = &gfx.compositor;
+        let target = unsafe {
+            c.cast::<ICompositorDesktopInterop>()?
+                .CreateDesktopWindowTarget(hwnd, true)?
+        };
+        let root = c.CreateContainerVisual()?;
+        root.SetOpacity(0.0)?;
+        root.SetIsVisible(false)?;
+        target.SetRoot(&root)?;
+
+        let shape_visual = c.CreateShapeVisual()?;
+        let geo = c.CreateRoundedRectangleGeometry()?;
+        let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
+        shape_visual.Shapes()?.Append(&shape)?;
+        root.Children()?.InsertAtTop(&shape_visual)?;
+
+        Ok(Self {
+            hwnd,
+            _target: target,
+            root,
+            shape_visual,
+            geo,
+            shape,
+            color: None,
+            deadline: None,
+        })
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    /// Steps the completion timer and hides the overlay once faded out.
+    pub fn step(&mut self) -> bool {
+        let Some(deadline) = self.deadline else {
+            return false;
+        };
+        if Instant::now() >= deadline {
+            self.deadline = None;
+            let _ = self.root.SetIsVisible(false);
+            let _ = self.root.SetOpacity(0.0);
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    self.hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                );
+            }
+            return false;
+        }
+        true
+    }
+
+    pub fn glide(
+        &mut self,
+        from: RECT,
+        to: RECT,
+        radius_px: f32,
+        thickness_px: f32,
+        color_bgra: [u8; 4],
+    ) {
+        if !animations_enabled() || from == to {
+            return;
+        }
+        let pad = thickness_px.max(2.0).ceil() as i32 + 4;
+        let left = from.left.min(to.left) - pad;
+        let top = from.top.min(to.top) - pad;
+        let right = from.right.max(to.right) + pad;
+        let bottom = from.bottom.max(to.bottom) + pad;
+        let w = right - left;
+        let h = bottom - top;
+        if w <= 0 || h <= 0 || w > 8000 || h > 8000 {
+            return;
+        }
+        let Ok(c) = self.root.Compositor() else {
+            return;
+        };
+        if self.color != Some(color_bgra) {
+            self.color = Some(color_bgra);
+            if let Ok(brush) = c.CreateColorBrushWithColor(ui_color_bgra(color_bgra)) {
+                let _ = self.shape.SetStrokeBrush(&brush);
+            }
+        }
+        let stroke = thickness_px.max(1.5);
+        let _ = self.shape.SetStrokeThickness(stroke);
+        let size = Vector2 {
+            X: w as f32,
+            Y: h as f32,
+        };
+        let _ = self.root.SetSize(size);
+        let _ = self.shape_visual.SetSize(size);
+        let r = radius_px.max(0.0);
+        let _ = self.geo.SetCornerRadius(Vector2 { X: r, Y: r });
+
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
+                left,
+                top,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        let _ = self.root.SetIsVisible(true);
+
+        let fx = (from.left - left) as f32;
+        let fy = (from.top - top) as f32;
+        let fw = (from.right - from.left).max(1) as f32;
+        let fh = (from.bottom - from.top).max(1) as f32;
+        let tx = (to.left - left) as f32;
+        let ty = (to.top - top) as f32;
+        let tw = (to.right - to.left).max(1) as f32;
+        let th = (to.bottom - to.top).max(1) as f32;
+
+        let spring = current_motion().follow();
+        let _ = animate_obj_axis(&c, &self.geo, h!("Offset.X"), fx, tx, 0.0, spring);
+        let _ = animate_obj_axis(&c, &self.geo, h!("Offset.Y"), fy, ty, 0.0, spring);
+        let _ = animate_obj_axis(&c, &self.geo, h!("Size.X"), fw, tw, 0.0, spring);
+        let _ = animate_obj_axis(&c, &self.geo, h!("Size.Y"), fh, th, 0.0, spring);
+
+        let dur = Duration::from_millis(320);
+        let _ = fade_from(&self.root, Some(0.95), 0.0, dur);
+        self.deadline = Some(Instant::now() + dur);
+    }
+}
+
+impl Drop for FocusGlide {
     fn drop(&mut self) {
         if !self.hwnd.0.is_null() {
             unsafe {

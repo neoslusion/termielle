@@ -414,10 +414,8 @@ pub(crate) fn run_standalone_shell(
     while unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.as_bool() {
         match msg.message {
             MSG_TASKBAR_CREATED => {
-                if !try_mode
-                    && config.island.bar.replace_taskbar
-                    && crate::bar::appbar::hide_taskbar()
-                {
+                if !try_mode && config.island.bar.replace_taskbar {
+                    crate::bar::appbar::cover_taskbar_again();
                     let _ = wm::dispatch(WmCommand::Retile);
                 }
             }
@@ -496,12 +494,11 @@ pub(crate) fn run_standalone_shell(
                 }
             }
             WM_TIMER if msg.wParam.0 == TIMER_HOUSEKEEPING_ID => {
-                // Re-assert taskbar hiding if Explorer restarted.
+                // Non-blocking re-cover if Explorer flashed a taskbar back into view.
                 if !try_mode
                     && config.island.bar.replace_taskbar
-                    && crate::bar::appbar::hide_taskbar()
+                    && crate::bar::appbar::cover_taskbar()
                 {
-                    // The hidden taskbar's strip was handed back.
                     let _ = wm::dispatch(WmCommand::Retile);
                 }
                 // Fallback when kernel directory watching is unavailable.
@@ -546,6 +543,7 @@ pub(crate) fn run_standalone_shell(
         let _ = DestroyWindow(host_hwnd);
     }
     crate::bar::appbar::restore_taskbar();
+    let _ = crate::bar::appbar::finish_appbar_ops(std::time::Duration::from_secs(2));
     restart
 }
 

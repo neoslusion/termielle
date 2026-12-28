@@ -125,6 +125,8 @@ pub struct WmConfig {
     /// Built-in Caelestia color scheme name (`"caelestia"`, `"catppuccin-mocha"`, `"tokyonight"`,
     /// `"gruvbox"`, `"nord"`, `"rosepine"`, `"dracula"`, `"everforest"`, `"dynamic"`). `None` prefers `scheme.json` then wallpaper.
     pub scheme: Option<String>,
+    /// Automatically follow Windows `AppsUseLightTheme` changes for light/dark mode.
+    pub auto_light_dark: bool,
     /// Live-watch `~/.config/hypr/`, `shell.json`, and `scheme.json` for instant hot-reload on save.
     pub watch_dotfiles: bool,
     /// Enable Hyprland-style `Alt` + Left-drag move/swap and `Alt` + Right-drag resize (`bindm`).
@@ -217,6 +219,7 @@ impl Default for WmConfig {
             forward_toasts: false,
             dynamic_island: true,
             scheme: None,
+            auto_light_dark: false,
             watch_dotfiles: true,
             alt_mouse_drag: true,
             exec_once: Vec::new(),
@@ -296,5 +299,19 @@ pub fn spring_params(duration_ms: u32, bounce: f32) -> SpringParams {
     SpringParams {
         stiffness: (std::f32::consts::TAU / duration).powi(2),
         damping: (1.0 - bounce) * 4.0 * std::f32::consts::PI / duration,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_wm_config_defaults_auto_light_dark_to_false() {
+        let legacy = br#"{"enabled": true, "gaps_in": 4, "bar_width": 48}"#;
+        let parsed: WmConfig = serde_json::from_slice(legacy).unwrap();
+        assert!(parsed.enabled);
+        assert_eq!(parsed.gaps_in, 4);
+        assert!(!parsed.auto_light_dark);
     }
 }

@@ -365,6 +365,10 @@ fn run_taskbar_watchdog(parent_pid: Option<u32>) {
         }
         wm::recover_cloaked_windows();
         let restored = crate::bar::appbar::restore_taskbar_force();
+        if restored {
+            std::thread::sleep(Duration::from_secs(2));
+            crate::bar::appbar::settle_taskbar();
+        }
         let disabled = RuntimePaths::current()
             .power_directory()
             .and_then(|dir| crate::power::is_disabled(&dir).ok())

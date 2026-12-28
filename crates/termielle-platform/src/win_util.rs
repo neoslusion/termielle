@@ -93,6 +93,27 @@ pub fn system_animations_enabled() -> bool {
     !ok || enabled.as_bool()
 }
 
+/// Returns `true` when Windows apps are configured to use the light theme.
+pub fn apps_use_light_theme() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+    let mut val = 0u32;
+    let mut bytes = size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut val).cast()),
+            Some(&mut bytes),
+        )
+    }
+    .is_ok();
+    ok && val != 0
+}
+
 /// Puts the thread in per-monitor DPI mode until dropped, so window and
 /// monitor rectangles are physical pixels on every monitor.
 pub struct PhysicalDpi(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);

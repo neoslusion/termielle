@@ -12,9 +12,10 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 use crate::theme::wallpaper::CaelestiaScheme;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible, IsZoomed};
 
@@ -65,6 +66,7 @@ pub(crate) fn frame_radius_dp(frame_dp: u32, window_dp: u32) -> u32 {
 /// Applies native DWM active border colors without creating any overlay window.
 pub(crate) struct ActiveBorder {
     last_target: Option<HWND>,
+    last_rect: Option<RECT>,
     last_colorref: Option<u32>,
     last_corner_pref: Option<u32>,
 }
@@ -73,6 +75,7 @@ impl ActiveBorder {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
             last_target: None,
+            last_rect: None,
             last_colorref: None,
             last_corner_pref: None,
         })
@@ -82,6 +85,7 @@ impl ActiveBorder {
         if let Some(prev) = self.last_target.take() {
             reset_border_color(prev);
         }
+        self.last_rect = None;
         self.last_colorref = None;
         self.last_corner_pref = None;
     }
@@ -130,12 +134,41 @@ impl ActiveBorder {
             }
         }
 
+        let prev_rect = self.last_rect;
+        let next_rect = extended_frame_rect(target);
+        if let (Some(prev), Some(from), Some(to)) = (self.last_target, prev_rect, next_rect)
+            && prev != target
+            && from != to
+        {
+            crate::runtime::caelestia::glide_focus_border(
+                from,
+                to,
+                drawn_window_radius(corner_radius_dp),
+                border_width_dp,
+            );
+        }
+
         set_border_color(target, colorref);
         set_corner_preference(target, corner_pref);
         self.last_target = Some(target);
+        self.last_rect = next_rect;
         self.last_colorref = Some(colorref);
         self.last_corner_pref = Some(corner_pref);
     }
+}
+
+fn extended_frame_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast(),
+            size_of::<RECT>() as u32,
+        )
+    }
+    .ok()
+    .map(|()| rect)
 }
 
 impl Drop for ActiveBorder {

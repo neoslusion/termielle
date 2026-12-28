@@ -114,6 +114,8 @@ pub(crate) enum WmCommand {
     LaunchTerminal,
     Exec(String),
     ToggleLauncher,
+    ToggleOverview,
+    OpenClipboard,
     ToggleDashboard,
     ToggleSession,
     Lock,
@@ -882,6 +884,14 @@ impl WmRuntime {
                         }
                     }
                 }
+                false
+            }
+            WmCommand::ToggleOverview => {
+                let _ = crate::runtime::caelestia::toggle_overview();
+                false
+            }
+            WmCommand::OpenClipboard => {
+                let _ = crate::runtime::caelestia::open_clipboard_launcher();
                 false
             }
             WmCommand::ToggleDashboard => {

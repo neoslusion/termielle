@@ -51,6 +51,33 @@ pub(super) fn adopt_scheme_file() -> Result<(), String> {
     Ok(())
 }
 
+/// Switches between light and dark mode to match Windows `AppsUseLightTheme`
+/// when `auto_light_dark` is enabled.
+pub(super) fn sync_system_light_dark(light: bool) {
+    let Ok(path) = scheme_path() else {
+        return;
+    };
+    let current_text = std::fs::read_to_string(&path).ok();
+    let name = current_text
+        .as_deref()
+        .and_then(|t| scheme_field(t, "name"));
+    let updated = if name.as_deref().is_some_and(is_dynamic) {
+        if let Ok(scheme) = wallpaper::wallpaper_scheme(light) {
+            write_if_changed(&path, &dynamic_json(scheme, light)).is_ok()
+        } else {
+            false
+        }
+    } else if light {
+        find_preset("caelestia-light")
+            .is_some_and(|p| write_if_changed(&path, &preset_json(p)).is_ok())
+    } else {
+        find_preset("caelestia").is_some_and(|p| write_if_changed(&path, &preset_json(p)).is_ok())
+    };
+    if updated {
+        let _ = adopt_scheme_file();
+    }
+}
+
 /// Installs the colours of `scheme.json` without touching a saved theme.
 pub(super) fn load_scheme_file() -> Result<(), String> {
     let path = scheme_path()?;

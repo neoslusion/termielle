@@ -7,24 +7,41 @@
 //! even after a hard kill.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect,
+    MonitorFromWindow, PtInRect,
 };
-use windows::Win32::UI::Shell::{ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Shell::{
+    ABE_LEFT, ABM_GETSTATE, ABM_NEW, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE, ABS_ALWAYSONTOP,
+    ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetWindowRect, GetWindowThreadProcessId, SPI_SETWORKAREA, SW_HIDE, SW_SHOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ShowWindow, SystemParametersInfoW,
+    FindWindowExW, GetClassNameW, GetCursorPos, GetWindowRect, GetWindowThreadProcessId,
+    IsWindowVisible, MSG, PM_NOREMOVE, PM_QS_SENDMESSAGE, PeekMessageW, PostMessageW,
+    SPI_SETWORKAREA, SW_HIDE, SW_SHOWNA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
+    ShowWindowAsync, SystemParametersInfoW, WM_COMMAND,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{PCWSTR, PWSTR, w};
 
 const STATE_FILE: &str = "taskbar-state.json";
+/// Undocumented Explorer `Shell_TrayWnd` `WM_COMMAND` identifiers (same as Smooth).
+const CMD_RUN_DIALOG: usize = 401;
+const CMD_SHOW_DESKTOP: usize = 407;
 
 /// True while this process has the native taskbar hidden.
 static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// True once restore has started so late background cover requests become no-ops.
+static RETURNED: AtomicBool = AtomicBool::new(false);
 
 /// Which side of a monitor's work area a hidden taskbar was holding back,
 /// and where its inner edge was.
@@ -46,6 +63,9 @@ struct ReclaimedEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct TaskbarState {
     owner_pid: u32,
+    #[serde(default)]
+    original_state: Option<u32>,
+    #[serde(default)]
     reclaimed: Vec<ReclaimedEntry>,
 }
 
@@ -96,7 +116,7 @@ fn remove_state_file() {
     }
 }
 
-fn persist_current_state() {
+fn persist_current_state(original_state: Option<u32>) {
     let Some(path) = state_path() else {
         return;
     };
@@ -111,6 +131,7 @@ fn persist_current_state() {
         .collect();
     let state = TaskbarState {
         owner_pid: std::process::id(),
+        original_state,
         reclaimed,
     };
     let _ = save_state_to(&path, &state);
@@ -145,49 +166,239 @@ pub fn pending_owner_pid() -> Option<u32> {
         .map(|s| s.owner_pid)
 }
 
-/// Enumerates all Explorer taskbar windows (`Shell_TrayWnd` and every
-/// `Shell_SecondaryTrayWnd`), skipping any owned by this process.
-fn explorer_taskbars() -> Vec<HWND> {
-    let me = std::process::id();
-    let mut out = Vec::new();
-    if let Some(main_tray) = crate::win_util::explorer_taskbar() {
-        if !main_tray.is_invalid() {
-            out.push(main_tray);
-        }
+fn process_is_explorer(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
     }
-    let mut after: Option<HWND> = None;
-    while let Ok(hwnd) =
-        unsafe { FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()) }
-    {
-        if hwnd.is_invalid() {
-            break;
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    ok && len > 0
+        && String::from_utf16_lossy(&buf[..len as usize])
+            .to_ascii_lowercase()
+            .ends_with("\\explorer.exe")
+}
+
+/// Fast check used by `EVENT_OBJECT_SHOW` to catch Explorer revealing a taskbar.
+pub fn is_explorer_taskbar_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let mut cls = [0u16; 48];
+    let len = unsafe { GetClassNameW(hwnd, &mut cls) }.max(0) as usize;
+    if len == 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&cls[..len]);
+    name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
+}
+
+/// Enumerates all Explorer-owned taskbar windows (`Shell_TrayWnd` and every
+/// `Shell_SecondaryTrayWnd`), skipping our own tray host window.
+fn explorer_taskbars() -> Vec<HWND> {
+    let mut out = Vec::new();
+    for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+        let mut after: Option<HWND> = None;
+        while let Ok(hwnd) = unsafe { FindWindowExW(None, after, class, PCWSTR::null()) } {
+            if hwnd.is_invalid() {
+                break;
+            }
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if process_is_explorer(pid) && !out.contains(&hwnd) {
+                out.push(hwnd);
+            }
+            after = Some(hwnd);
         }
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid != me && !out.contains(&hwnd) {
-            out.push(hwnd);
-        }
-        after = Some(hwnd);
     }
     out
 }
 
-/// Hides the Windows taskbars. True when this handed a taskbar's strip back
-/// to the work area, so tiled windows need laying out again.
-pub fn hide_taskbar() -> bool {
-    let widened = hide_taskbar_windows();
-    TASKBAR_HIDDEN.store(true, Ordering::Relaxed);
-    persist_current_state();
-    widened
+/// Off-thread Explorer IPC worker so `SHAppBarMessage` never stalls the UI thread.
+fn ask(job: impl FnOnce() + Send + 'static) {
+    type Job = Box<dyn FnOnce() + Send>;
+    static WORKER: OnceLock<Sender<Job>> = OnceLock::new();
+    let tx = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let _ = std::thread::Builder::new()
+            .name("termielle-appbar".into())
+            .spawn(move || {
+                for job in rx {
+                    job();
+                }
+            });
+        tx
+    });
+    let _ = tx.send(Box::new(job));
 }
 
-/// Restores the native taskbar, but only when this process hid it. A user who
-/// keeps the taskbar on auto-hide never sees it forced open by a clean exit.
+/// Waits up to `timeout` for queued AppBar IPC operations to complete while
+/// pumping sent messages so Explorer cannot deadlock waiting on our windows.
+pub fn finish_appbar_ops(timeout: Duration) -> bool {
+    let (tx, rx) = mpsc::channel();
+    ask(move || {
+        let _ = tx.send(());
+    });
+    let start = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(5)) {
+            Ok(()) => return true,
+            Err(RecvTimeoutError::Timeout) if start.elapsed() < timeout => unsafe {
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&raw mut msg, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+            },
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Registers and positions a left-edge AppBar strip on the off-thread worker.
+pub fn register_left_strip(hwnd: HWND, monitor: RECT, width_px: u32) {
+    let raw = hwnd.0 as isize;
+    ask(move || {
+        let mut data = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: HWND(raw as *mut _),
+            uCallbackMessage: 0,
+            uEdge: ABE_LEFT,
+            rc: RECT {
+                left: monitor.left,
+                top: monitor.top,
+                right: monitor.left + width_px as i32,
+                bottom: monitor.bottom,
+            },
+            lParam: LPARAM(0),
+        };
+        unsafe {
+            let _ = SHAppBarMessage(ABM_NEW, &raw mut data);
+            let _ = SHAppBarMessage(ABM_SETPOS, &raw mut data);
+        }
+    });
+}
+
+/// Unregisters an AppBar strip on the off-thread worker.
+pub fn unregister_strip(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    ask(move || {
+        let mut data = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: HWND(raw as *mut _),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = SHAppBarMessage(ABM_REMOVE, &raw mut data);
+        }
+    });
+}
+
+fn appbar_state_data(hwnd: HWND) -> APPBARDATA {
+    APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        hWnd: hwnd,
+        ..Default::default()
+    }
+}
+
+fn get_taskbar_state() -> u32 {
+    let mut data = appbar_state_data(HWND::default());
+    unsafe { SHAppBarMessage(ABM_GETSTATE, &raw mut data) as u32 }
+}
+
+fn set_taskbar_state(state: u32) {
+    if let Some(&bar) = explorer_taskbars().first() {
+        let mut data = appbar_state_data(bar);
+        data.lParam = LPARAM(state as isize);
+        unsafe {
+            let _ = SHAppBarMessage(ABM_SETSTATE, &raw mut data);
+        }
+    }
+}
+
+/// Hides Explorer's taskbars using Smooth's `ABM_SETSTATE(ABS_AUTOHIDE)` +
+/// non-blocking `ShowWindowAsync(SW_HIDE)` architecture so Explorer itself
+/// releases screen space instead of fighting `SPI_SETWORKAREA`.
+pub fn hide_taskbar() -> bool {
+    let was_hidden = TASKBAR_HIDDEN.swap(true, Ordering::SeqCst);
+    RETURNED.store(false, Ordering::SeqCst);
+    if !was_hidden {
+        let orig = state_path()
+            .and_then(|p| load_state_from(&p))
+            .and_then(|s| s.original_state)
+            .unwrap_or_else(get_taskbar_state);
+        persist_current_state(Some(orig));
+    }
+    let covered = cover_taskbar();
+    ask(|| {
+        if !RETURNED.load(Ordering::SeqCst) {
+            set_taskbar_state(ABS_AUTOHIDE);
+            cover_taskbar();
+        }
+    });
+    !was_hidden || covered
+}
+
+/// Non-blocking hide of any visible Explorer taskbar window.
+pub fn cover_taskbar() -> bool {
+    if RETURNED.load(Ordering::SeqCst)
+        || (!TASKBAR_HIDDEN.load(Ordering::SeqCst) && !has_pending_restore())
+    {
+        return false;
+    }
+    let mut any = false;
+    for hwnd in explorer_taskbars() {
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_HIDE);
+                any = true;
+            }
+        }
+    }
+    any
+}
+
+/// Re-asserts `ABS_AUTOHIDE` + `SW_HIDE` on the Explorer worker (after
+/// Explorer restarts or flashes a taskbar back into view).
+pub fn cover_taskbar_again() {
+    cover_taskbar();
+    ask(|| {
+        if !RETURNED.load(Ordering::SeqCst)
+            && (TASKBAR_HIDDEN.load(Ordering::SeqCst) || has_pending_restore())
+        {
+            set_taskbar_state(ABS_AUTOHIDE);
+            cover_taskbar();
+        }
+    });
+}
+
+/// Restores the native taskbar, but only when this process hid it.
 pub fn restore_taskbar() {
-    if TASKBAR_HIDDEN.swap(false, Ordering::Relaxed) {
+    if TASKBAR_HIDDEN.swap(false, Ordering::SeqCst) {
+        RETURNED.store(true, Ordering::SeqCst);
+        let orig = state_path()
+            .and_then(|p| load_state_from(&p))
+            .and_then(|s| s.original_state);
         merge_persisted_state();
         let bars = explorer_taskbars();
-        show_taskbar_windows(&bars, false);
+        show_taskbar_windows(&bars, orig, false);
         remove_state_file();
     }
 }
@@ -201,16 +412,29 @@ pub fn restore_taskbar_force() -> bool {
     if bars.is_empty() {
         return false;
     }
+    RETURNED.store(true, Ordering::SeqCst);
+    let saved = state_path().and_then(|p| load_state_from(&p));
+    let orig = saved.as_ref().and_then(|s| s.original_state);
     let had_reclaimed = !RECLAIMED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_empty();
-    show_taskbar_windows(&bars, !had_reclaimed);
+    show_taskbar_windows(&bars, orig, !had_reclaimed && orig.is_none());
     remove_state_file();
     true
 }
 
-fn show_taskbar_windows(bars: &[HWND], infer_missing_work_area: bool) {
+fn show_taskbar_windows(bars: &[HWND], original_state: Option<u32>, infer_missing_work_area: bool) {
+    for &hwnd in bars {
+        if !hwnd.is_invalid() {
+            let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNA) };
+        }
+    }
+    if let Some(state) = original_state {
+        set_taskbar_state(state);
+    } else {
+        set_taskbar_state(ABS_ALWAYSONTOP);
+    }
     give_back_taskbar_space();
     if infer_missing_work_area && !taskbar_is_autohide() {
         let _dpi = crate::win_util::PhysicalDpi::enter();
@@ -220,34 +444,101 @@ fn show_taskbar_windows(bars: &[HWND], infer_missing_work_area: bool) {
     }
     for &hwnd in bars {
         if !hwnd.is_invalid() {
-            let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+            let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNA) };
         }
     }
 }
 
-fn hide_taskbar_windows() -> bool {
-    let mut widened = false;
-    for hwnd in explorer_taskbars() {
-        if !hwnd.is_invalid() {
-            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-            widened |= reclaim_taskbar_space(hwnd);
+/// Fixes the Windows bug where an auto-hidden taskbar stays stuck visible
+/// after restore until the pointer passes over it (ported from Smooth).
+pub fn settle_taskbar() {
+    if has_pending_restore() {
+        return;
+    }
+    let state = get_taskbar_state();
+    if state & ABS_AUTOHIDE == 0 {
+        return;
+    }
+    let mut pt = POINT::default();
+    let _ = unsafe { GetCursorPos(&raw mut pt) };
+    let stuck = explorer_taskbars().into_iter().any(|h| unsafe {
+        let mut r = RECT::default();
+        let mut m = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let ok = IsWindowVisible(h).as_bool()
+            && GetWindowRect(h, &raw mut r).is_ok()
+            && GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &raw mut m)
+                .as_bool();
+        if !ok {
+            return false;
+        }
+        let s = m.rcMonitor;
+        let inside = (r.right.min(s.right) - r.left.max(s.left)).max(0)
+            * (r.bottom.min(s.bottom) - r.top.max(s.top)).max(0);
+        let area = (r.right - r.left).max(1) * (r.bottom - r.top).max(1);
+        inside * 2 > area && !PtInRect(&raw const r, pt).as_bool()
+    });
+    if stuck {
+        set_taskbar_state(ABS_ALWAYSONTOP);
+        set_taskbar_state(state);
+    }
+}
+
+/// Toggles showing the desktop via Explorer's real `Shell_TrayWnd` `WM_COMMAND`.
+pub fn toggle_desktop() -> bool {
+    explorer_taskbars().first().is_some_and(|&bar| unsafe {
+        PostMessageW(Some(bar), WM_COMMAND, WPARAM(CMD_SHOW_DESKTOP), LPARAM(0)).is_ok()
+    })
+}
+
+/// Opens the Windows Run dialog (`Win+R`) via Explorer's real `Shell_TrayWnd`.
+/// Polls briefly for the dialog and focuses it — call off the UI thread.
+pub fn run_dialog() -> bool {
+    let Some(&bar) = explorer_taskbars().first() else {
+        return false;
+    };
+    let mut explorer_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(bar, Some(&mut explorer_pid)) };
+    let list_dialogs = || {
+        let mut out = Vec::new();
+        let mut after: Option<HWND> = None;
+        while let Ok(h) = unsafe { FindWindowExW(None, after, w!("#32770"), PCWSTR::null()) } {
+            if h.is_invalid() {
+                break;
+            }
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+            if pid == explorer_pid && unsafe { IsWindowVisible(h).as_bool() } {
+                out.push(h);
+            }
+            after = Some(h);
+        }
+        out
+    };
+    let before = list_dialogs();
+    if unsafe { PostMessageW(Some(bar), WM_COMMAND, WPARAM(CMD_RUN_DIALOG), LPARAM(0)) }.is_err() {
+        return false;
+    }
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(20));
+        if let Some(dialog) = list_dialogs().into_iter().find(|h| !before.contains(h)) {
+            let _ = unsafe { SetForegroundWindow(dialog) };
+            return true;
         }
     }
-    widened
+    false
 }
 
 fn taskbar_is_autohide() -> bool {
-    let mut data = APPBARDATA {
-        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-        ..Default::default()
-    };
-    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &raw mut data) } as u32;
-    state & ABS_AUTOHIDE != 0
+    get_taskbar_state() & ABS_AUTOHIDE != 0
 }
 
 /// The side `taskbar` holds back from `work`, and `work` with that strip
 /// given back up to the monitor edge. `None` when the work area doesn't stop
 /// at the taskbar (auto-hide, or other bars in between).
+#[cfg(test)]
 fn widened(work: RECT, monitor: RECT, taskbar: RECT) -> Option<(RECT, Side)> {
     let mut out = work;
     let side = if work.bottom == taskbar.top && taskbar.bottom >= monitor.bottom {
@@ -334,43 +625,7 @@ fn infer_and_restore_work_area(taskbar: HWND) {
     }
 }
 
-/// Windows keeps a hidden taskbar's strip reserved, so maximized and tiled
-/// windows would stop short of the screen edge. Hands the strip back for
-/// this session (never saved; Explorer recomputes it when it next lays out
-/// its bars, and the caller re-asserts this on its re-hide tick). True when
-/// it changed the work area.
-fn reclaim_taskbar_space(taskbar: HWND) -> bool {
-    // Physical pixels: on a scaled monitor, other DPI modes report rounded
-    // rectangles, and the taskbar no longer lines up with the work area.
-    let _dpi = crate::win_util::PhysicalDpi::enter();
-    let mut rect = RECT::default();
-    if unsafe { GetWindowRect(taskbar, &raw mut rect) }.is_err() {
-        return false;
-    }
-    let monitor = unsafe { MonitorFromRect(&raw const rect, MONITOR_DEFAULTTONULL) };
-    if monitor.is_invalid() {
-        return false;
-    }
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
-        return false;
-    }
-    let Some((work, side)) = widened(info.rcWork, info.rcMonitor, rect) else {
-        return false;
-    };
-    if !set_work_area(work) {
-        return false;
-    }
-    let mut reclaimed = RECLAIMED.lock().unwrap_or_else(|e| e.into_inner());
-    reclaimed.retain(|(m, _)| *m != info.rcMonitor);
-    reclaimed.push((info.rcMonitor, side));
-    true
-}
-
-/// Puts the taskbars' strips back out of the work areas widened above.
+/// Puts the taskbars' strips back out of any legacy work areas widened by older versions.
 fn give_back_taskbar_space() {
     let _dpi = crate::win_util::PhysicalDpi::enter();
     let reclaimed = std::mem::take(&mut *RECLAIMED.lock().unwrap_or_else(|e| e.into_inner()));
@@ -453,6 +708,7 @@ mod taskbar_space_tests {
         let path = dir.join(STATE_FILE);
         let state = TaskbarState {
             owner_pid: 4242,
+            original_state: Some(ABS_ALWAYSONTOP),
             reclaimed: vec![
                 ReclaimedEntry {
                     monitor: [0, 0, 1920, 1080],
@@ -467,6 +723,14 @@ mod taskbar_space_tests {
         save_state_to(&path, &state).unwrap();
         let loaded = load_state_from(&path).unwrap();
         assert_eq!(loaded, state);
+
+        // Legacy state file without `original_state` continues to parse cleanly.
+        let legacy: TaskbarState = serde_json::from_str(
+            r#"{"owner_pid":99,"reclaimed":[{"monitor":[0,0,1920,1080],"side":{"Bottom":1032}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.original_state, None);
+        assert_eq!(legacy.reclaimed.len(), 1);
 
         let mut dst = vec![(r(0, 0, 1920, 1080), Side::Bottom(1020))];
         merge_reclaimed(&mut dst, &loaded.reclaimed);

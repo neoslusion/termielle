@@ -143,6 +143,19 @@ impl HotkeyTable {
                     WmCommand::ToggleLauncher,
                 );
             }
+            // Add Overview / Clipboard defaults ONLY when the user's Hyprland binds leave them free.
+            binds
+                .entry(ChordKey {
+                    mods: base,
+                    vk: u32::from(VK_TAB.0),
+                })
+                .or_insert(WmCommand::ToggleOverview);
+            binds
+                .entry(ChordKey {
+                    mods: base.union(ModMask::SHIFT),
+                    vk: u32::from(b'V'),
+                })
+                .or_insert(WmCommand::OpenClipboard);
             return Self {
                 binds,
                 repeating,
@@ -210,6 +223,8 @@ impl HotkeyTable {
             (base, u32::from(VK_OEM_PLUS.0), WmCommand::Resize(0.05)),
             (shift, u32::from(b'R'), WmCommand::Retile),
             (base, u32::from(VK_SPACE.0), WmCommand::ToggleLauncher),
+            (base, u32::from(VK_TAB.0), WmCommand::ToggleOverview),
+            (shift, u32::from(b'V'), WmCommand::OpenClipboard),
         ];
         for (mods, vk, cmd) in defaults {
             binds.insert(
@@ -884,6 +899,47 @@ mod tests {
         assert!(matches!(
             matcher.on_key_event(false, u32::from(VK_LWIN.0), ModMask::NONE, 60, false),
             HookDecision::PassThrough
+        ));
+    }
+
+    #[test]
+    fn overview_and_clipboard_defaults_respect_user_hyprland_binds() {
+        let cfg = WmConfig::default();
+        let table = HotkeyTable::from_config(&cfg);
+        assert!(matches!(
+            table.get(ModMask::WIN, u32::from(VK_TAB.0)),
+            Some(WmCommand::ToggleOverview)
+        ));
+        assert!(matches!(
+            table.get(ModMask::WIN.union(ModMask::SHIFT), u32::from(b'V')),
+            Some(WmCommand::OpenClipboard)
+        ));
+        // Super+V remains ToggleSplit.
+        assert!(matches!(
+            table.get(ModMask::WIN, u32::from(b'V')),
+            Some(WmCommand::ToggleSplit)
+        ));
+
+        let custom = WmConfig {
+            keybinds: vec![Keybind {
+                modifiers: "Win".into(),
+                key: "Tab".into(),
+                action: termielle_wm::dotfiles::BindAction::CycleWindow(1),
+                repeat: false,
+            }],
+            ..WmConfig::default()
+        };
+        let custom_table = HotkeyTable::from_config(&custom);
+        assert!(
+            matches!(
+                custom_table.get(ModMask::WIN, u32::from(VK_TAB.0)),
+                Some(WmCommand::CycleWindow(1))
+            ),
+            "user Hyprland Super+Tab bind must take precedence"
+        );
+        assert!(matches!(
+            custom_table.get(ModMask::WIN.union(ModMask::SHIFT), u32::from(b'V')),
+            Some(WmCommand::OpenClipboard)
         ));
     }
 }

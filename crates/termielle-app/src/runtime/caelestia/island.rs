@@ -103,9 +103,22 @@ pub(crate) fn changed_level(before: Levels, now: Levels) -> Option<Level> {
 enum View {
     Clock(String),
     Media(Track),
+    Timer {
+        label: String,
+        remaining_secs: u64,
+        progress: f32,
+    },
     Level(Level),
-    Alert { title: String, body: String },
+    Alert {
+        title: String,
+        body: String,
+    },
     Player(Track),
+    Swatch {
+        bgra: [u8; 4],
+        hex: String,
+        live: bool,
+    },
 }
 
 impl View {
@@ -115,6 +128,8 @@ impl View {
             Self::Clock(_) if character => (62 + CHARACTER_ROOM_DP, 36, 18),
             Self::Media(_) if character => (240 + CHARACTER_ROOM_DP, 36, 18),
             Self::Clock(_) => (88, 30, 15),
+            Self::Timer { .. } => (188, 32, 16),
+            Self::Swatch { .. } => (168, 34, 17),
             Self::Media(_) | Self::Level(_) => (240, 30, 15),
             Self::Alert { .. } => (360, 58, 22),
             Self::Player(_) => (360, 104, 26),
@@ -242,6 +257,12 @@ pub(crate) struct Island {
     shown: bool,
     clock: String,
     track: Option<Track>,
+    art_color: Option<[u8; 4]>,
+    audio_energy: f32,
+    timer: Option<(String, u64, f32)>,
+    swatch: Option<([u8; 4], String, bool)>,
+    privacy_dots: (bool, bool),
+    rendered_privacy_dots: (bool, bool),
     level: Option<Level>,
     alert: Option<(u64, String, String)>,
     /// The notification clicked away: it stays hidden until a newer one.
@@ -325,6 +346,12 @@ impl Island {
             shown: false,
             clock: String::new(),
             track: None,
+            art_color: None,
+            audio_energy: 0.0,
+            timer: None,
+            swatch: None,
+            privacy_dots: (false, false),
+            rendered_privacy_dots: (false, false),
             level: None,
             alert: None,
             dismissed_alert: 0,
@@ -356,8 +383,59 @@ impl Island {
     pub(crate) fn set_track(&mut self, track: Option<Track>) {
         if track.is_none() {
             self.expanded = false;
+            self.art_color = None;
+            self.audio_energy = 0.0;
+        } else if track.as_ref().and_then(|t| t.art.as_ref())
+            != self.track.as_ref().and_then(|t| t.art.as_ref())
+        {
+            self.art_color = track
+                .as_ref()
+                .and_then(|t| t.art.as_ref())
+                .and_then(dominant_art_color);
         }
         self.track = track;
+    }
+
+    pub(crate) fn set_audio_energy(&mut self, energy: f32) {
+        self.audio_energy = energy.clamp(0.0, 1.0);
+        if let Some(panel) = self.composed.as_mut() {
+            let active = self.shown && self.track.as_ref().is_some_and(|t| t.playing);
+            if active {
+                let col = self.art_color.unwrap_or(self.scheme.accent);
+                let intensity = 0.14 + self.audio_energy * 0.34;
+                panel.set_ambient_glow(Some(col), intensity);
+            } else {
+                panel.set_ambient_glow(None, 0.0);
+            }
+        }
+    }
+
+    pub(crate) fn set_timer(&mut self, timer: Option<(String, u64, f32)>) {
+        self.timer = timer;
+    }
+
+    pub(crate) fn set_swatch(&mut self, swatch: Option<([u8; 4], String, bool)>) {
+        let should_hop = match (&self.swatch, &swatch) {
+            (None, Some(_)) => true,
+            (Some((_, _, was_live)), Some((_, _, is_live))) => *was_live && !*is_live,
+            _ => false,
+        };
+        if should_hop {
+            self.pending_hop = true;
+        }
+        self.swatch = swatch;
+    }
+
+    pub(crate) fn set_privacy_dots(&mut self, mic: bool, cam: bool) {
+        self.privacy_dots = (mic, cam);
+    }
+
+    pub(crate) fn hop(&mut self) {
+        self.pending_hop = true;
+    }
+
+    pub(crate) fn is_playing(&self) -> bool {
+        self.shown && self.track.as_ref().is_some_and(|t| t.playing)
     }
 
     pub(crate) fn set_level(&mut self, level: Option<Level>) {
@@ -377,9 +455,16 @@ impl Island {
         self.alert = alert;
     }
 
-    /// What to show now: a notification, a level change, the opened player,
-    /// the playing track, else the clock.
+    /// What to show now: color swatch, notification, level change, opened
+    /// player, active timer, playing track, else the clock.
     fn current_view(&self) -> View {
+        if let Some((bgra, hex, live)) = &self.swatch {
+            return View::Swatch {
+                bgra: *bgra,
+                hex: hex.clone(),
+                live: *live,
+            };
+        }
         if let Some((id, title, body)) = &self.alert {
             if *id > self.dismissed_alert {
                 return View::Alert {
@@ -393,6 +478,14 @@ impl Island {
         }
         match &self.track {
             Some(track) if self.expanded => View::Player(track.clone()),
+            _ if self.timer.is_some() => {
+                let (label, remaining_secs, progress) = self.timer.as_ref().unwrap();
+                View::Timer {
+                    label: label.clone(),
+                    remaining_secs: *remaining_secs,
+                    progress: *progress,
+                }
+            }
             Some(track) if track.playing => View::Media(track.clone()),
             _ => View::Clock(self.clock.clone()),
         }
@@ -418,7 +511,8 @@ impl Island {
         let moved = self.placement != Some(placement)
             || self.scheme != scheme
             || self.backdrop != backdrop::island_generation()
-            || self.with_character != with_character;
+            || self.with_character != with_character
+            || self.rendered_privacy_dots != self.privacy_dots;
         if view == self.view && !moved && self.shown {
             return self.is_animating();
         }
@@ -458,6 +552,7 @@ impl Island {
         self.placement = Some(placement);
         self.scheme = scheme;
         self.backdrop = backdrop::island_generation();
+        self.rendered_privacy_dots = self.privacy_dots;
         self.present();
         self.is_animating()
     }
@@ -596,7 +691,7 @@ impl Island {
                         IslandAction::Redraw
                     }
                     View::Clock(_) => IslandAction::OpenDashboard,
-                    View::Level(_) => IslandAction::None,
+                    View::Level(_) | View::Timer { .. } | View::Swatch { .. } => IslandAction::None,
                 }
             }
         }
@@ -673,6 +768,37 @@ impl Island {
             &mut self.hits,
             use_marquee.then_some(&mut marquee_out),
         );
+        if matches!(self.view, View::Clock(_) | View::Media(_))
+            && (self.privacy_dots.0 || self.privacy_dots.1)
+        {
+            let mut dot_x = (tw - room) as i32 - 12;
+            let dot_y = (th as i32 - 6) / 2;
+            if self.privacy_dots.1 {
+                draw_rounded_rect(
+                    &mut content,
+                    dot_x,
+                    dot_y,
+                    6,
+                    6,
+                    3,
+                    [95, 210, 65, 255],
+                    ui::CLEAR,
+                );
+                dot_x -= 9;
+            }
+            if self.privacy_dots.0 {
+                draw_rounded_rect(
+                    &mut content,
+                    dot_x,
+                    dot_y,
+                    6,
+                    6,
+                    3,
+                    [20, 140, 255, 255],
+                    ui::CLEAR,
+                );
+            }
+        }
         // Content is centred on the shape while it morphs.
         let (dx, dy) = (
             fillet as i32 + (w as i32 - tw as i32) / 2 + room as i32,
@@ -794,6 +920,12 @@ impl Island {
                 panel.dip(3.0 * placement.scale);
             }
             self.shown = true;
+            if self.track.as_ref().is_some_and(|t| t.playing) {
+                let col = self.art_color.unwrap_or(self.scheme.accent);
+                panel.set_ambient_glow(Some(col), 0.14 + self.audio_energy * 0.34);
+            } else {
+                panel.set_ambient_glow(None, 0.0);
+            }
             return;
         }
         let _ = present_layered(self.hwnd, &self.frame, origin, 255);
@@ -813,6 +945,39 @@ impl Island {
             self.shown = true;
         }
     }
+}
+
+/// Fast stride sample picking the highest-chroma vivid pixel from album art
+/// to tint the Dynamic Island's ambient glow.
+fn dominant_art_color(art: &ThumbBitmap) -> Option<[u8; 4]> {
+    if art.width == 0 || art.height == 0 || art.pixels_pbgra.len() < 4 {
+        return None;
+    }
+    let total = (art.width as usize).saturating_mul(art.height as usize);
+    let step = (total / 128).max(1);
+    let mut best: Option<(f32, [u8; 4])> = None;
+    let mut idx = 0usize;
+    while idx < total {
+        let o = idx * 4;
+        if o + 3 < art.pixels_pbgra.len() {
+            let b = art.pixels_pbgra[o];
+            let g = art.pixels_pbgra[o + 1];
+            let r = art.pixels_pbgra[o + 2];
+            let a = art.pixels_pbgra[o + 3];
+            if a >= 180 {
+                let max = r.max(g).max(b) as f32 / 255.0;
+                let min = r.min(g).min(b) as f32 / 255.0;
+                let chroma = max - min;
+                let lum = (max + min) * 0.5;
+                let score = chroma * (1.0 - (lum - 0.5).abs() * 1.4).max(0.1);
+                if best.is_none_or(|(s, _)| score > s) {
+                    best = Some((score, [b, g, r, 255]));
+                }
+            }
+        }
+        idx += step;
+    }
+    best.filter(|(s, _)| *s > 0.08).map(|(_, c)| c)
 }
 
 /// Builds a pre-rendered double-copy strip for a GPU scrolling marquee if
@@ -884,6 +1049,82 @@ fn draw_view(
     match view {
         View::Clock(text) => {
             ui::centred(frame, text, (0, 0, w, h), ui::TITLE, true, scheme.primary);
+        }
+        View::Timer {
+            label,
+            remaining_secs,
+            progress,
+        } => {
+            let time_str = super::launcher::format_timer_secs(*remaining_secs);
+            ui::centred(
+                frame,
+                "\u{E916}",
+                (10, 0, 18, h),
+                ui::ICON,
+                false,
+                scheme.accent,
+            );
+            ui::text(
+                frame,
+                label,
+                (30, 0, w.saturating_sub(92), h),
+                ui::CAPTION,
+                false,
+                scheme.secondary,
+            );
+            ui::right(
+                frame,
+                &time_str,
+                (w as i32 - 64, 0, 52, h),
+                ui::BODY,
+                true,
+                scheme.primary,
+            );
+            let bar_w = w.saturating_sub(24);
+            draw_rounded_rect(
+                frame,
+                12,
+                h as i32 - 4,
+                bar_w,
+                2,
+                1,
+                scheme.raised,
+                ui::CLEAR,
+            );
+            let fill = (bar_w as f32 * progress.clamp(0.0, 1.0)).round() as u32;
+            if fill > 0 {
+                draw_rounded_rect(
+                    frame,
+                    12,
+                    h as i32 - 4,
+                    fill,
+                    2,
+                    1,
+                    scheme.accent,
+                    ui::CLEAR,
+                );
+            }
+        }
+        View::Swatch { bgra, hex, live } => {
+            draw_rounded_rect(
+                frame,
+                10,
+                (h as i32 - 18) / 2,
+                18,
+                18,
+                9,
+                *bgra,
+                scheme.secondary,
+            );
+            ui::text(frame, hex, (36, 0, 74, h), ui::BODY, true, scheme.primary);
+            ui::right(
+                frame,
+                if *live { "Click" } else { "Copied" },
+                (w as i32 - 58, 0, 46, h),
+                ui::CAPTION,
+                false,
+                scheme.accent,
+            );
         }
         View::Media(track) => {
             if let Some(art) = &track.art {
@@ -1187,6 +1428,12 @@ mod tests {
             shown: false,
             clock: "09:41".into(),
             track: None,
+            art_color: None,
+            audio_energy: 0.0,
+            timer: None,
+            swatch: None,
+            privacy_dots: (false, false),
+            rendered_privacy_dots: (false, false),
             level: None,
             alert: None,
             dismissed_alert: 0,
@@ -1307,6 +1554,18 @@ mod tests {
         assert_eq!(i.current_view(), View::Level(level));
         i.set_alert(Some((3, "Mail".into(), "Hi".into())));
         assert!(matches!(i.current_view(), View::Alert { .. }));
+    }
+
+    #[test]
+    fn timer_and_swatch_respect_priority_order() {
+        let mut i = island();
+        i.set_track(Some(track(true)));
+        i.set_timer(Some(("Focus".into(), 120, 0.5)));
+        assert!(matches!(i.current_view(), View::Timer { .. }));
+        i.set_alert(Some((1, "Alert".into(), "Body".into())));
+        assert!(matches!(i.current_view(), View::Alert { .. }));
+        i.set_swatch(Some(([0x10, 0x20, 0xF0, 255], "#F02010".into(), true)));
+        assert!(matches!(i.current_view(), View::Swatch { .. }));
     }
 
     #[test]

@@ -121,6 +121,29 @@ enum LauncherAction {
     OpenFile(PathBuf),
     /// Switches Windows to light (`true`) or dark mode.
     SetLightMode(bool),
+    /// Switches workspace & focuses an already-open window.
+    FocusWindow(termielle_wm::snapshot::WindowId),
+    /// Copies a previous clipboard history entry back to the clipboard.
+    CopyClipboard(u64),
+    /// Clears the in-memory clipboard history.
+    ClearClipboard,
+    /// Launches the non-blocking screen color picker.
+    StartColorPicker,
+    /// Starts a countdown timer in the Dynamic Island.
+    StartTimer {
+        seconds: u64,
+        label: String,
+    },
+    /// Stops any active countdown timer.
+    StopTimer,
+    /// Opens the live workspace overview (`Super+Tab`).
+    ToggleOverview,
+    /// Toggles automatic Windows Light/Dark theme tracking.
+    ToggleAutoLightDark,
+    /// Toggles showing the desktop via Explorer's `Shell_TrayWnd`.
+    ToggleDesktop,
+    /// Opens Windows' Run dialog via Explorer's `Shell_TrayWnd`.
+    RunDialog,
 }
 
 /// What a `shell.json` launcher action's `command` does here: Caelestia's
@@ -729,13 +752,17 @@ impl CaelestiaLauncher {
     }
 
     pub(crate) fn open(&mut self) {
+        self.open_with_query("");
+    }
+
+    pub(crate) fn open_with_query(&mut self, initial: &str) {
         let fg = unsafe { GetForegroundWindow() };
         self.previous_fg = if !fg.0.is_null() && fg != self.hwnd {
             Some(fg)
         } else {
             None
         };
-        self.query.clear();
+        self.query = initial.to_owned();
         self.selected = 0;
         self.hovered = None;
         self.walls = None;
@@ -1066,6 +1093,12 @@ impl CaelestiaLauncher {
                 | LauncherAction::Retile
                 | LauncherAction::CycleLayout
                 | LauncherAction::SyncDotfiles
+                | LauncherAction::CopyClipboard(_)
+                | LauncherAction::ClearClipboard
+                | LauncherAction::StartColorPicker
+                | LauncherAction::StartTimer { .. }
+                | LauncherAction::StopTimer
+                | LauncherAction::ToggleAutoLightDark
         );
         if matches!(
             entry.action,
@@ -1152,6 +1185,33 @@ impl CaelestiaLauncher {
                 }
             }
             LauncherAction::SetLightMode(light) => set_light_mode(light),
+            LauncherAction::FocusWindow(win) => {
+                let _ = wm::dispatch(WmCommand::FocusWindow(win));
+            }
+            LauncherAction::CopyClipboard(id) => {
+                if termielle_platform::clipboard::ClipboardHistory::copy_entry(id) {
+                    super::push_notification("Clipboard", "Copied entry to clipboard");
+                }
+            }
+            LauncherAction::ClearClipboard => {
+                termielle_platform::clipboard::ClipboardHistory::clear();
+                super::push_notification("Clipboard", "History cleared");
+            }
+            LauncherAction::StartColorPicker => super::start_color_picker(),
+            LauncherAction::StartTimer { seconds, label } => super::start_timer(seconds, label),
+            LauncherAction::StopTimer => super::stop_timer(),
+            LauncherAction::ToggleOverview => {
+                let _ = super::toggle_overview();
+            }
+            LauncherAction::ToggleAutoLightDark => super::toggle_auto_light_dark(),
+            LauncherAction::ToggleDesktop => {
+                let _ = crate::bar::appbar::toggle_desktop();
+            }
+            LauncherAction::RunDialog => {
+                std::thread::spawn(|| {
+                    let _ = crate::bar::appbar::run_dialog();
+                });
+            }
             LauncherAction::Run(command) => {
                 if let Some((program, args)) = command.split_first() {
                     if let Err(err) = std::process::Command::new(program).args(args).spawn() {
@@ -1203,12 +1263,175 @@ impl CaelestiaLauncher {
                 badge: "Result",
                 action: LauncherAction::CalcCopy(formatted),
             });
+        } else if let Some(conv) = calc::convert(calc_expr) {
+            out.push(LauncherEntry {
+                title: conv.display,
+                subtitle: conv.subtitle,
+                badge: "Convert",
+                action: LauncherAction::CalcCopy(conv.copy_value),
+            });
         }
 
         // 2. Shell / Hyprland commands (`>cmd` mode or explicit command prefix).
         let cmd_mode = raw.starts_with('>');
         let cmd_query = raw.strip_prefix('>').unwrap_or(raw).trim().to_lowercase();
         if cmd_mode {
+            // `>clip [filter]` searches live clipboard history.
+            if let Some(filter_raw) = cmd_query.strip_prefix("clip") {
+                if filter_raw.is_empty() || filter_raw.starts_with(' ') {
+                    let filter = filter_raw.trim();
+                    if filter == "clear" {
+                        out.push(LauncherEntry {
+                            title: "Clear Clipboard History".to_owned(),
+                            subtitle: "Remove all saved clipboard entries".to_owned(),
+                            badge: "Clip",
+                            action: LauncherAction::ClearClipboard,
+                        });
+                    } else {
+                        for entry in termielle_platform::clipboard::ClipboardHistory::entries() {
+                            if filter.is_empty()
+                                || fuzzy_score(filter, &entry.preview.to_lowercase()).is_some()
+                            {
+                                out.push(LauncherEntry {
+                                    title: entry.preview,
+                                    subtitle: if entry.is_image {
+                                        "Image snapshot (text paste unavailable)".to_owned()
+                                    } else {
+                                        "Press Enter to copy".to_owned()
+                                    },
+                                    badge: "Clip",
+                                    action: LauncherAction::CopyClipboard(entry.id),
+                                });
+                                if out.len() >= max_rows {
+                                    break;
+                                }
+                            }
+                        }
+                        if out.is_empty() {
+                            out.push(LauncherEntry {
+                                title: "Clipboard history is empty".to_owned(),
+                                subtitle: "Copy text to save it (secrets are ignored)".to_owned(),
+                                badge: "Clip",
+                                action: LauncherAction::Query(">clip "),
+                            });
+                        }
+                    }
+                    self.results = out;
+                    self.selected = self.selected.min(self.results.len().saturating_sub(1));
+                    return;
+                }
+            }
+            // `>timer [spec]` starts/stops a countdown timer in the Dynamic Island.
+            if let Some(spec_raw) = cmd_query.strip_prefix("timer") {
+                if spec_raw.is_empty() || spec_raw.starts_with(' ') {
+                    let spec = raw
+                        .strip_prefix('>')
+                        .unwrap_or(raw)
+                        .trim()
+                        .get(5..)
+                        .unwrap_or("")
+                        .trim();
+                    if spec.eq_ignore_ascii_case("stop") {
+                        out.push(LauncherEntry {
+                            title: "Stop Active Timer".to_owned(),
+                            subtitle: "Dismiss countdown from Dynamic Island".to_owned(),
+                            badge: "Timer",
+                            action: LauncherAction::StopTimer,
+                        });
+                    } else if let Some((secs, label)) = parse_timer_duration(spec) {
+                        out.push(LauncherEntry {
+                            title: format!("Start {} — {label}", format_timer_secs(secs)),
+                            subtitle: "Shows live countdown in Dynamic Island".to_owned(),
+                            badge: "Timer",
+                            action: LauncherAction::StartTimer {
+                                seconds: secs,
+                                label,
+                            },
+                        });
+                    } else {
+                        for (secs, label) in
+                            [(25 * 60, "Pomodoro"), (10 * 60, "Focus"), (5 * 60, "Break")]
+                        {
+                            out.push(LauncherEntry {
+                                title: format!("{} — {label}", format_timer_secs(secs)),
+                                subtitle: "Or type >timer 15m / >timer 5m30s Tea".to_owned(),
+                                badge: "Timer",
+                                action: LauncherAction::StartTimer {
+                                    seconds: secs,
+                                    label: label.to_owned(),
+                                },
+                            });
+                        }
+                        if super::has_active_timer() {
+                            out.push(LauncherEntry {
+                                title: "Stop Active Timer".to_owned(),
+                                subtitle: "Dismiss countdown from Dynamic Island".to_owned(),
+                                badge: "Timer",
+                                action: LauncherAction::StopTimer,
+                            });
+                        }
+                    }
+                    self.results = out;
+                    self.selected = self.selected.min(self.results.len().saturating_sub(1));
+                    return;
+                }
+            }
+            if cmd_query == "pick" {
+                out.push(LauncherEntry {
+                    title: "Pick Color From Screen".to_owned(),
+                    subtitle: "Click any pixel to copy #RRGGBB (Esc/right-click cancels)"
+                        .to_owned(),
+                    badge: "Color",
+                    action: LauncherAction::StartColorPicker,
+                });
+                self.results = out;
+                self.selected = 0;
+                return;
+            }
+            if cmd_query == "overview" {
+                out.push(LauncherEntry {
+                    title: "Open Workspace Overview".to_owned(),
+                    subtitle: "Live thumbnails across workspaces (Super+Tab)".to_owned(),
+                    badge: "Command",
+                    action: LauncherAction::ToggleOverview,
+                });
+                self.results = out;
+                self.selected = 0;
+                return;
+            }
+            if cmd_query == "theme auto" {
+                out.push(LauncherEntry {
+                    title: "Toggle Auto Light/Dark Theme".to_owned(),
+                    subtitle: "Follow Windows AppsUseLightTheme setting automatically".to_owned(),
+                    badge: "Theme",
+                    action: LauncherAction::ToggleAutoLightDark,
+                });
+                self.results = out;
+                self.selected = 0;
+                return;
+            }
+            if cmd_query == "desktop" {
+                out.push(LauncherEntry {
+                    title: "Show Desktop".to_owned(),
+                    subtitle: "Toggle desktop via Explorer (works with hidden taskbar)".to_owned(),
+                    badge: "Command",
+                    action: LauncherAction::ToggleDesktop,
+                });
+                self.results = out;
+                self.selected = 0;
+                return;
+            }
+            if cmd_query == "run" {
+                out.push(LauncherEntry {
+                    title: "Run Dialog".to_owned(),
+                    subtitle: "Open Windows Run dialog via Explorer".to_owned(),
+                    badge: "Command",
+                    action: LauncherAction::RunDialog,
+                });
+                self.results = out;
+                self.selected = 0;
+                return;
+            }
             // `>wallpaper [filter]` lists wallpaper images, as in Caelestia.
             if let Some(filter) = cmd_query.strip_prefix("wallpaper") {
                 let filter = filter.trim();
@@ -1296,6 +1519,37 @@ impl CaelestiaLauncher {
             });
         }
         drop(apps_guard);
+
+        // If user typed a query, surface matching open windows for instant jump.
+        if !q_lower.is_empty() && out.len() < max_rows {
+            let mut win_matches: Vec<(i32, termielle_wm::snapshot::ClientInfo)> =
+                wm::latest_clients()
+                    .into_iter()
+                    .filter_map(|c| {
+                        let s_title = fuzzy_score(&q_lower, &c.title.to_lowercase());
+                        let s_proc = fuzzy_score(&q_lower, &c.class.to_lowercase());
+                        let best = s_title.into_iter().chain(s_proc).max()?;
+                        Some((best, c))
+                    })
+                    .collect();
+            win_matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+            for (_, c) in win_matches.into_iter().take(2) {
+                if out.len() >= app_rows {
+                    break;
+                }
+                let title = if c.title.is_empty() {
+                    c.class.clone()
+                } else {
+                    c.title.clone()
+                };
+                out.push(LauncherEntry {
+                    title,
+                    subtitle: format!("Workspace {} · {}", c.workspace_id, c.class),
+                    badge: "Window",
+                    action: LauncherAction::FocusWindow(c.window),
+                });
+            }
+        }
 
         // If user typed something matching a shell command when apps are sparse, append commands.
         if !q_lower.is_empty() && out.len() < max_rows {
@@ -1645,10 +1899,10 @@ fn paint_launcher_surface(
 /// The icon a row without an image of its own leads with.
 fn badge_icon(badge: &str) -> &'static str {
     match badge {
-        "App" => icon::WINDOW,
-        "Result" => icon::CALCULATOR,
-        "File" => icon::FILE,
-        "Theme" | "Wallpaper" => icon::PALETTE,
+        "App" | "Window" => icon::WINDOW,
+        "Result" | "Convert" => icon::CALCULATOR,
+        "File" | "Clip" => icon::FILE,
+        "Theme" | "Wallpaper" | "Color" => icon::PALETTE,
         "Session" => icon::POWER,
         _ => icon::COMMAND,
     }
@@ -1873,6 +2127,48 @@ fn set_light_mode(light: bool) {
 
 fn builtin_commands() -> Vec<LauncherEntry> {
     let mut list = vec![
+        LauncherEntry {
+            title: "Clipboard History (>clip)".to_string(),
+            subtitle: "Search and paste recent copied items (Super+Shift+V)".to_string(),
+            badge: "Clip",
+            action: LauncherAction::Query(">clip "),
+        },
+        LauncherEntry {
+            title: "Color Picker (>pick)".to_string(),
+            subtitle: "Sample any screen pixel and copy #RRGGBB".to_string(),
+            badge: "Color",
+            action: LauncherAction::StartColorPicker,
+        },
+        LauncherEntry {
+            title: "Quick Timer / Pomodoro (>timer)".to_string(),
+            subtitle: "Start a countdown in the Dynamic Island (e.g. >timer 25m)".to_string(),
+            badge: "Timer",
+            action: LauncherAction::Query(">timer "),
+        },
+        LauncherEntry {
+            title: "Workspace Overview (Super+Tab)".to_string(),
+            subtitle: "Live rounded window thumbnails across workspaces".to_string(),
+            badge: "Command",
+            action: LauncherAction::ToggleOverview,
+        },
+        LauncherEntry {
+            title: "Theme: Auto Follow Windows Light/Dark (>theme auto)".to_string(),
+            subtitle: "Toggle following Windows AppsUseLightTheme".to_string(),
+            badge: "Theme",
+            action: LauncherAction::ToggleAutoLightDark,
+        },
+        LauncherEntry {
+            title: "Show Desktop (>desktop)".to_string(),
+            subtitle: "Minimize/restore windows via Explorer".to_string(),
+            badge: "Command",
+            action: LauncherAction::ToggleDesktop,
+        },
+        LauncherEntry {
+            title: "Run Dialog (>run)".to_string(),
+            subtitle: "Open Windows Run dialog via Explorer".to_string(),
+            badge: "Command",
+            action: LauncherAction::RunDialog,
+        },
         LauncherEntry {
             title: "Retile Windows".to_string(),
             subtitle: "Recompute Hyprland layout on all monitors".to_string(),
@@ -2158,6 +2454,69 @@ pub(super) fn sample_frame(scheme: CaelestiaScheme, scale: f32, query: &str) -> 
     frame
 }
 
+/// Parses specs like `25m`, `5m30s`, `1h15m`, `90s`, or bare minutes `15`
+/// with an optional trailing label.
+pub(crate) fn parse_timer_duration(raw: &str) -> Option<(u64, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (dur_tok, label_raw) = match trimmed.split_once(char::is_whitespace) {
+        Some((d, l)) => (d.trim(), l.trim()),
+        None => (trimmed, ""),
+    };
+    let lower = dur_tok.to_ascii_lowercase();
+    let mut total: u64 = 0;
+    let mut num = 0u64;
+    let mut has_digit = false;
+    let mut has_unit = false;
+    for ch in lower.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            num = num.checked_mul(10)?.checked_add(u64::from(d))?;
+            has_digit = true;
+        } else {
+            if !has_digit {
+                return None;
+            }
+            let mult = match ch {
+                'h' => 3600,
+                'm' => 60,
+                's' => 1,
+                _ => return None,
+            };
+            total = total.checked_add(num.checked_mul(mult)?)?;
+            num = 0;
+            has_digit = false;
+            has_unit = true;
+        }
+    }
+    if has_digit {
+        // Bare number defaults to minutes (or trailing seconds after `m`/`h`).
+        let mult = if has_unit { 1 } else { 60 };
+        total = total.checked_add(num.checked_mul(mult)?)?;
+    }
+    if total == 0 || total > 24 * 3600 {
+        return None;
+    }
+    let label = if label_raw.is_empty() {
+        "Timer".to_owned()
+    } else {
+        label_raw.to_owned()
+    };
+    Some((total, label))
+}
+
+pub(crate) fn format_timer_secs(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// A launcher with no window, showing `apps`, with `files` as the file
@@ -2432,5 +2791,31 @@ mod tests {
         assert!(l.handle_event(LauncherEvent::ImePreedit("x".into())));
         assert!(l.handle_event(LauncherEvent::ImeEnd));
         assert_eq!(l.ime_preedit, "");
+    }
+
+    #[test]
+    fn parse_timer_duration_supports_hms_and_labels() {
+        assert_eq!(
+            super::parse_timer_duration("25m"),
+            Some((1500, "Timer".to_owned()))
+        );
+        assert_eq!(
+            super::parse_timer_duration("5m30s Tea"),
+            Some((330, "Tea".to_owned()))
+        );
+        assert_eq!(
+            super::parse_timer_duration("1h15m Build"),
+            Some((4500, "Build".to_owned()))
+        );
+        assert_eq!(
+            super::parse_timer_duration("90s"),
+            Some((90, "Timer".to_owned()))
+        );
+        assert_eq!(
+            super::parse_timer_duration("15"),
+            Some((900, "Timer".to_owned()))
+        );
+        assert_eq!(super::parse_timer_duration(""), None);
+        assert_eq!(super::parse_timer_duration("0s"), None);
     }
 }

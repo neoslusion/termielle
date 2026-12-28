@@ -27,9 +27,6 @@ use crate::theme::wallpaper::CaelestiaScheme;
 use termielle_wm::snapshot::{MonitorId, WmSnapshot};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Shell::{
-    ABE_LEFT, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, SHAppBarMessage,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_HAND, LoadCursorW,
     MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -143,6 +140,7 @@ pub(crate) enum HitTarget {
     Title,
     Sound,
     Network,
+    Privacy,
     Clock,
     System,
     Power,
@@ -217,6 +215,7 @@ struct BarKey {
     tray: u64,
     icons: StatusIcons,
     locks: (bool, bool),
+    privacy: termielle_platform::privacy::PrivacyState,
     window_icons: u64,
     backdrop: u64,
 }
@@ -240,6 +239,7 @@ pub(crate) struct VerticalBar {
     scroll: termielle_wm::dotfiles::BarScroll,
     /// Caps Lock and Num Lock.
     locks: (bool, bool),
+    privacy: termielle_platform::privacy::PrivacyState,
     /// App icons under the workspace numbers (`bar.workspaces.showWindows`).
     ws_windows: termielle_wm::dotfiles::WorkspaceWindows,
     monitor: Option<MonitorId>,
@@ -329,6 +329,10 @@ impl VerticalBar {
         self.locks = (caps, num);
     }
 
+    pub(crate) fn set_privacy(&mut self, state: termielle_platform::privacy::PrivacyState) {
+        self.privacy = state;
+    }
+
     pub(crate) fn hwnd(&self) -> HWND {
         self.hwnd
     }
@@ -404,6 +408,7 @@ impl VerticalBar {
             last_key: None,
             scroll: termielle_wm::dotfiles::BarScroll::default(),
             locks: (false, false),
+            privacy: termielle_platform::privacy::PrivacyState::default(),
             ws_windows: termielle_wm::dotfiles::WorkspaceWindows::default(),
             monitor: None,
             composed,
@@ -435,41 +440,16 @@ impl VerticalBar {
             return;
         }
         self.unregister_appbar();
-        let mut data = APPBARDATA {
-            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-            hWnd: self.hwnd,
-            uCallbackMessage: 0,
-            uEdge: ABE_LEFT,
-            rc: RECT {
-                left: monitor.left,
-                top: monitor.top,
-                right: monitor.left + width_px as i32,
-                bottom: monitor.bottom,
-            },
-            lParam: LPARAM(0),
-        };
-        if unsafe { SHAppBarMessage(ABM_NEW, &raw mut data) } != 0 {
-            unsafe {
-                let _ = SHAppBarMessage(ABM_QUERYPOS, &raw mut data);
-                let _ = SHAppBarMessage(ABM_SETPOS, &raw mut data);
-            }
-            self.appbar_registered = true;
-            self.last_appbar = Some((monitor, width_px));
-        }
+        crate::bar::appbar::register_left_strip(self.hwnd, monitor, width_px);
+        self.appbar_registered = true;
+        self.last_appbar = Some((monitor, width_px));
     }
 
     fn unregister_appbar(&mut self) {
         if !self.appbar_registered {
             return;
         }
-        let mut data = APPBARDATA {
-            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-            hWnd: self.hwnd,
-            ..Default::default()
-        };
-        unsafe {
-            let _ = SHAppBarMessage(ABM_REMOVE, &raw mut data);
-        }
+        crate::bar::appbar::unregister_strip(self.hwnd);
         self.appbar_registered = false;
         self.last_appbar = None;
     }
@@ -687,6 +667,7 @@ impl VerticalBar {
             tray: super::tray::generation(),
             icons,
             locks: self.locks,
+            privacy: self.privacy.clone(),
             window_icons: super::window_icons::generation(),
             backdrop: backdrop::generation(),
         };
@@ -1014,17 +995,38 @@ impl VerticalBar {
             bot_y -= 10;
         }
 
-        // 4b. Status icons (sound, network) that `bar.statusIcons` turns on;
-        // hovering one opens its pop-out.
+        // 4b. Status icons (privacy dot, lock keys, sound, network)
         let (caps, num) = self.locks;
-        let rows: Vec<(Option<HitTarget>, &str)> = [
-            (icons.lock_status && caps, None, "\u{21EA}"),
-            (icons.lock_status && num, None, "\u{2460}"),
-            (icons.audio, Some(HitTarget::Sound), icon::VOLUME),
-            (icons.network, Some(HitTarget::Network), icon::WIFI),
+        let has_mic = !self.privacy.microphone.is_empty();
+        let has_cam = !self.privacy.camera.is_empty();
+        let rows: Vec<(Option<HitTarget>, &str, [u8; 4])> = [
+            (
+                has_mic || has_cam,
+                Some(HitTarget::Privacy),
+                "\u{25CF}",
+                if has_mic {
+                    [20, 140, 255, 255]
+                } else {
+                    [95, 210, 65, 255]
+                },
+            ),
+            (icons.lock_status && caps, None, "\u{21EA}", scheme.primary),
+            (icons.lock_status && num, None, "\u{2460}", scheme.primary),
+            (
+                icons.audio,
+                Some(HitTarget::Sound),
+                icon::VOLUME,
+                scheme.primary,
+            ),
+            (
+                icons.network,
+                Some(HitTarget::Network),
+                icon::WIFI,
+                scheme.primary,
+            ),
         ]
         .into_iter()
-        .filter_map(|(on, target, glyph)| on.then_some((target, glyph)))
+        .filter_map(|(on, target, glyph, ink)| on.then_some((target, glyph, ink)))
         .collect();
         if !rows.is_empty() {
             let row_h = 24i32;
@@ -1040,7 +1042,7 @@ impl VerticalBar {
                 scheme.surface,
                 ui::CLEAR,
             );
-            for (i, (target, glyph)) in rows.into_iter().enumerate() {
+            for (i, (target, glyph, ink)) in rows.into_iter().enumerate() {
                 let y = bot_y + 4 + i as i32 * row_h;
                 if target.is_some() && self.hovered == target {
                     draw_rounded_rect(
@@ -1060,7 +1062,7 @@ impl VerticalBar {
                     (pad_x, y, pill_w, row_h as u32),
                     ui::ICON,
                     false,
-                    scheme.primary,
+                    ink,
                 );
                 if let Some(target) = target {
                     self.hits.push(HitZone {
@@ -1355,6 +1357,57 @@ impl VerticalBar {
             self.last_top + (centre_dp * self.last_scale).round() as i32,
         ))
     }
+
+    /// Tooltip text and vertical centre (device pixels) for hovered bar items
+    /// that do not open a full popout card.
+    pub(crate) fn tooltip_anchor(
+        &self,
+        wm_snap: &WmSnapshot,
+        clock_date: &str,
+    ) -> Option<(String, i32)> {
+        let hovered = self.hovered?;
+        let text = match hovered {
+            HitTarget::Launcher => "Launcher (Super)".to_owned(),
+            HitTarget::Workspace(id) => {
+                let count = wm_snap
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == id)
+                    .map_or(0, |w| w.window_count);
+                if count == 0 {
+                    format!("Workspace {id}")
+                } else if count == 1 {
+                    format!("Workspace {id} · 1 window")
+                } else {
+                    format!("Workspace {id} · {count} windows")
+                }
+            }
+            HitTarget::Layout => format!("Layout: {}", wm_snap.active_layout.badge()),
+            HitTarget::Clock if !clock_date.is_empty() => clock_date.to_owned(),
+            HitTarget::Power => "Session / Power".to_owned(),
+            HitTarget::Tray(idx) => super::tray::tip_for(usize::from(idx))?,
+            HitTarget::Privacy => {
+                let mut parts = Vec::new();
+                if !self.privacy.microphone.is_empty() {
+                    parts.push(format!("Mic: {}", self.privacy.microphone.join(", ")));
+                }
+                if !self.privacy.camera.is_empty() {
+                    parts.push(format!("Cam: {}", self.privacy.camera.join(", ")));
+                }
+                if parts.is_empty() {
+                    return None;
+                }
+                parts.join(" · ")
+            }
+            _ => return None,
+        };
+        let zone = self.hits.iter().find(|z| z.target == hovered)?;
+        let centre_dp = zone.y as f32 + zone.h as f32 / 2.0;
+        Some((
+            text,
+            self.last_top + (centre_dp * self.last_scale).round() as i32,
+        ))
+    }
 }
 
 /// Height of the title's text line, which runs down the bar.
@@ -1465,6 +1518,11 @@ fn dispatch_hit(target: HitTarget, right_click: bool, place: RECT) {
         }
         HitTarget::Network => {
             crate::bar::shell::activate(crate::bar::shell::ShellAction::Network);
+        }
+        HitTarget::Privacy => {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg("ms-settings:privacy-microphone")
+                .spawn();
         }
         HitTarget::Title => {
             let _ = super::toggle_window_info();

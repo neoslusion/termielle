@@ -22,6 +22,7 @@ mod lyrics;
 mod notifications;
 mod now_playing;
 mod osd;
+mod overview;
 mod popout;
 mod preview;
 #[cfg(test)]
@@ -33,6 +34,7 @@ mod settings;
 mod sidebar;
 mod standalone;
 pub(crate) mod theming;
+mod tooltip;
 mod tray;
 mod ui;
 mod visualiser;
@@ -56,6 +58,7 @@ use island::{Island, IslandAction, MSG_ISLAND_INPUT};
 use launcher::{CaelestiaLauncher, MSG_LAUNCHER_INPUT, drain_launcher_events};
 use notifications::{MSG_NOTIF_INPUT, NotificationStack, drain_notif_events};
 use osd::VolumeOsd;
+use overview::{MSG_OVERVIEW_INPUT, WorkspaceOverview, drain_overview_events};
 use popout::{MSG_POPOUT_DATA, MSG_POPOUT_INPUT, Popout, drain_popout_events};
 use quick_settings::{MSG_QS_INPUT, QuickSettingsDrawer, drain_qs_events};
 use services::{Changes, Services};
@@ -63,7 +66,11 @@ use session::{MSG_SESSION_INPUT, SessionDrawer, drain_session_events};
 use settings::{MSG_SETTINGS_INPUT, SettingsDrawer, drain_settings_events};
 use sidebar::{MSG_SIDEBAR_INPUT, SidebarDrawer, drain_sidebar_events};
 use termielle_core::{IslandConfig, WmConfig, load_config, save_config_atomic};
+use termielle_platform::clipboard::ClipboardHistory;
+use termielle_platform::picker::{ColorPicker, PickerEvent, format_hex};
+use termielle_platform::privacy::{PrivacyMonitor, PrivacyState};
 use termielle_wm::snapshot::{MonitorId, MonitorSnapshot, WmSnapshot};
+use tooltip::Tooltip;
 use watcher::DotfileWatcher;
 use window_info::{MSG_WININFO_INPUT, WindowInfoDrawer, drain_window_info_events};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -104,6 +111,18 @@ const MSG_BUBBLE_SHOWN: u32 = WM_APP + 64;
 const MSG_LAUNCH_WINDOW: u32 = WM_APP + 65;
 /// A watched dotfile directory signaled a change via `FindFirstChangeNotificationW`.
 const MSG_DOTFILES_CHANGED: u32 = WM_APP + 66;
+/// Privacy monitor (mic/camera) reported a change.
+const MSG_PRIVACY_CHANGED: u32 = WM_APP + 68;
+/// Color picker reported a hover/pick/cancel event.
+const MSG_PICKER_EVENT: u32 = WM_APP + 69;
+/// Explorer showed a taskbar window while it is supposed to be hidden.
+const MSG_TASKBAR_SHOWN: u32 = WM_APP + 70;
+/// Follow-up delay to re-assert `ABS_AUTOHIDE` after Explorer flashes a taskbar.
+const TASKBAR_COVER_MS: u32 = 300;
+/// Delay before showing a hover tooltip beside a bar item.
+const TOOLTIP_DELAY_MS: u32 = 220;
+/// Audio meter sample period while media plays on the Dynamic Island.
+const GLOW_TICK_MS: u32 = 120;
 /// How long after launching from the launcher we wait to hand focus to the new window.
 const LAUNCH_HANDOFF_MS: u32 = 2_500;
 /// Lets `on_object_show` skip window inspection whenever no launch is pending.
@@ -144,6 +163,7 @@ struct ShellParams {
     watch_dotfiles: bool,
     dotfiles: termielle_core::DotfilesConfig,
     scheme_name: Option<String>,
+    auto_light_dark: bool,
     desktop_clock: termielle_wm::dotfiles::DesktopClock,
     visualiser: termielle_wm::dotfiles::Visualiser,
     status_icons: bar::StatusIcons,
@@ -177,6 +197,7 @@ impl ShellParams {
             watch_dotfiles: cfg.wm.watch_dotfiles && cfg.wm.dotfiles.enabled,
             dotfiles: cfg.wm.dotfiles.clone(),
             scheme_name: cfg.wm.scheme.clone(),
+            auto_light_dark: cfg.wm.auto_light_dark,
             desktop_clock: cfg.wm.desktop_clock.clone(),
             visualiser: cfg.wm.visualiser,
             status_icons: bar::StatusIcons::from_ids(&cfg.wm.status_icons),
@@ -199,12 +220,27 @@ impl ShellParams {
 enum ShellMsg {
     Reconfigure(Box<ShellParams>),
     ToggleLauncher,
+    OpenClipboard,
+    ToggleOverview,
     ToggleDashboard,
     ToggleSession,
     ToggleQuickSettings,
     ToggleWindowInfo,
     ToggleSidebar,
     ToggleSettings,
+    StartColorPicker,
+    StartTimer {
+        seconds: u64,
+        label: String,
+    },
+    StopTimer,
+    ToggleAutoLightDark,
+    FocusGlide {
+        from: RECT,
+        to: RECT,
+        radius_dp: u32,
+        thickness_dp: u32,
+    },
     /// Brightness was just set to this percent.
     Brightness(u8),
     /// Caps or Num Lock was just pressed.
@@ -219,6 +255,7 @@ enum ShellMsg {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Drawer {
     Launcher,
+    Overview,
     Dashboard,
     Session,
     QuickSettings,
@@ -275,6 +312,68 @@ pub(crate) fn toggle_launcher() -> bool {
         .and_then(|g| g.clone())
         .is_some_and(|h| h.send(ShellMsg::ToggleLauncher))
 }
+
+/// Opens the Launcher prefilled with `>clip ` for clipboard history search.
+pub(crate) fn open_clipboard_launcher() -> bool {
+    handle_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .is_some_and(|h| h.send(ShellMsg::OpenClipboard))
+}
+
+/// Toggles the live rounded Workspace Overview (`Super+Tab`).
+pub(crate) fn toggle_overview() -> bool {
+    handle_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .is_some_and(|h| h.send(ShellMsg::ToggleOverview))
+}
+
+/// Triggers the GPU gliding focus border ring between two window rects.
+pub(crate) fn glide_focus_border(from: RECT, to: RECT, radius_dp: u32, thickness_dp: u32) {
+    if let Some(h) = handle_slot().lock().ok().and_then(|g| g.clone()) {
+        h.send(ShellMsg::FocusGlide {
+            from,
+            to,
+            radius_dp,
+            thickness_dp,
+        });
+    }
+}
+
+pub(super) fn start_color_picker() {
+    if let Some(h) = handle_slot().lock().ok().and_then(|g| g.clone()) {
+        h.send(ShellMsg::StartColorPicker);
+    }
+}
+
+pub(super) fn start_timer(seconds: u64, label: String) {
+    if let Some(h) = handle_slot().lock().ok().and_then(|g| g.clone()) {
+        h.send(ShellMsg::StartTimer { seconds, label });
+    }
+}
+
+pub(super) fn stop_timer() {
+    if let Some(h) = handle_slot().lock().ok().and_then(|g| g.clone()) {
+        h.send(ShellMsg::StopTimer);
+    }
+}
+
+pub(super) fn has_active_timer() -> bool {
+    TIMER_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub(super) fn toggle_auto_light_dark() {
+    if let Some(h) = handle_slot().lock().ok().and_then(|g| g.clone()) {
+        h.send(ShellMsg::ToggleAutoLightDark);
+    }
+}
+
+static TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PRIVACY_LATEST: Mutex<Option<PrivacyState>> = Mutex::new(None);
+static PICKER_QUEUE: Mutex<Vec<PickerEvent>> = Mutex::new(Vec::new());
 
 /// Toggles the Caelestia top-edge Dashboard drawer.
 pub(crate) fn toggle_dashboard() -> bool {
@@ -610,6 +709,8 @@ struct Shell {
     quick_settings: Option<QuickSettingsDrawer>,
     window_info: Option<WindowInfoDrawer>,
     popout: Option<Popout>,
+    tooltip: Option<Tooltip>,
+    overview: Option<WorkspaceOverview>,
     sidebar: Option<SidebarDrawer>,
     settings: Option<SettingsDrawer>,
     notifs: Option<NotificationStack>,
@@ -647,6 +748,9 @@ struct Shell {
     anim_timer: usize,
     osd_timer: usize,
     popout_timer: usize,
+    tooltip_timer: usize,
+    glow_timer: usize,
+    taskbar_cover_timer: usize,
     hover_timer: usize,
     /// Moves the notch's character; runs only while it shows.
     character_timer: usize,
@@ -675,6 +779,15 @@ struct Shell {
     mic: Option<VolumeSnapshot>,
     /// False while the display is off or the session is locked.
     session_visible: bool,
+    privacy_monitor: Option<PrivacyMonitor>,
+    privacy_state: PrivacyState,
+    clipboard_history: Option<ClipboardHistory>,
+    active_timer: Option<(Instant, u64, String)>,
+    color_picker: Option<ColorPicker>,
+    swatch_clear_at: Option<Instant>,
+    last_light_theme: bool,
+    /// Click-through GPU focus ring gliding between focused windows.
+    focus_glide: Option<compose::FocusGlide>,
     /// Click-through radial glow pulsed when the pointer touches a hover edge.
     /// Declared before `_compose` so its visuals drop before the compositor.
     edge_touch: Option<compose::EdgeTouchGlow>,
@@ -706,6 +819,18 @@ impl Shell {
         sync_motion_config(params.minimal_animations);
         let compose = compose::ComposeThreadGuard::new();
         let edge_touch = compose::EdgeTouchGlow::new().ok();
+        let focus_glide = compose::FocusGlide::new().ok();
+        let privacy_monitor = PrivacyMonitor::start(move |state| {
+            if let Ok(mut slot) = PRIVACY_LATEST.lock() {
+                *slot = Some(state);
+            }
+            unsafe {
+                let _ = PostThreadMessageW(thread_id, MSG_PRIVACY_CHANGED, WPARAM(0), LPARAM(0));
+            }
+        })
+        .ok();
+        let clipboard_history = ClipboardHistory::start().ok();
+        let last_light_theme = termielle_platform::win_util::apps_use_light_theme();
         let volume_notify: VolumeNotify = Arc::new(move || unsafe {
             let _ = PostThreadMessageW(thread_id, MSG_VOLUME_CHANGED, WPARAM(0), LPARAM(0));
         });
@@ -728,6 +853,8 @@ impl Shell {
             quick_settings: QuickSettingsDrawer::new().ok(),
             window_info: WindowInfoDrawer::new().ok(),
             popout: Popout::new().ok(),
+            tooltip: Tooltip::new().ok(),
+            overview: WorkspaceOverview::new().ok(),
             sidebar: SidebarDrawer::new().ok(),
             settings: SettingsDrawer::new().ok(),
             notifs: NotificationStack::new().ok(),
@@ -755,6 +882,9 @@ impl Shell {
             anim_timer: 0,
             osd_timer: 0,
             popout_timer: 0,
+            tooltip_timer: 0,
+            glow_timer: 0,
+            taskbar_cover_timer: 0,
             hover_timer: 0,
             character_timer: 0,
             thread_id,
@@ -774,6 +904,14 @@ impl Shell {
             }),
             mic: None,
             session_visible: true,
+            privacy_monitor,
+            privacy_state: PrivacyState::default(),
+            clipboard_history,
+            active_timer: None,
+            color_picker: None,
+            swatch_clear_at: None,
+            last_light_theme,
+            focus_glide,
             edge_touch,
             _compose: compose,
         }
@@ -833,6 +971,10 @@ impl Shell {
                 .launcher
                 .as_ref()
                 .is_some_and(CaelestiaLauncher::is_visible)
+            || self
+                .overview
+                .as_ref()
+                .is_some_and(WorkspaceOverview::is_visible)
     }
 
     /// Gives every monitor besides the primary its own bar and frame, as
@@ -949,12 +1091,32 @@ impl Shell {
         };
         i.set_clock(clock);
         i.set_track(track);
+        i.set_privacy_dots(
+            !self.privacy_state.microphone.is_empty(),
+            !self.privacy_state.camera.is_empty(),
+        );
+        let timer_view = self.active_timer.as_ref().map(|(started, total, label)| {
+            let elapsed = started.elapsed().as_secs();
+            let rem = total.saturating_sub(elapsed);
+            let prog = (elapsed as f32 / (*total).max(1) as f32).clamp(0.0, 1.0);
+            (label.clone(), rem, prog)
+        });
+        i.set_timer(timer_view);
         i.set_alert(if on {
             notifications::newest_toast()
         } else {
             None
         });
         i.sync(placement, scheme, hidden);
+        let playing = i.is_playing();
+        if playing && self.glow_timer == 0 {
+            self.glow_timer = unsafe { SetTimer(None, 0, GLOW_TICK_MS, None) };
+        } else if !playing && self.glow_timer != 0 {
+            unsafe {
+                let _ = KillTimer(None, self.glow_timer);
+            }
+            self.glow_timer = 0;
+        }
         let moves = i.character_moves();
         if moves && self.character_timer == 0 {
             self.character_timer = unsafe { SetTimer(None, 0, character::TICK_MS, None) };
@@ -1090,6 +1252,14 @@ impl Shell {
                 }
                 edges::MSG_EDGE_HOVER => self.on_edge_hover(msg.wParam.0),
                 MSG_DOTFILES_CHANGED => self.check_dotfiles(),
+                MSG_PRIVACY_CHANGED => self.on_privacy_changed(),
+                MSG_PICKER_EVENT => self.on_picker_events(),
+                MSG_TASKBAR_SHOWN => {
+                    crate::bar::appbar::cover_taskbar();
+                    self.taskbar_cover_timer =
+                        unsafe { SetTimer(None, self.taskbar_cover_timer, TASKBAR_COVER_MS, None) };
+                }
+                MSG_OVERVIEW_INPUT => self.on_overview_input(),
                 MSG_TOASTS => self.on_toasts(),
                 MSG_BAR_INPUT => {
                     let mut dirty = false;
@@ -1108,6 +1278,7 @@ impl Shell {
                         self.repaint(Changes::ALL);
                     }
                     self.sync_popout();
+                    self.sync_tooltip();
                 }
                 MSG_POPOUT_INPUT => {
                     let mut dirty = false;
@@ -1209,6 +1380,16 @@ impl Shell {
                         self.on_anim_tick();
                     } else if self.popout_timer != 0 && id == self.popout_timer {
                         self.on_popout_timer();
+                    } else if self.tooltip_timer != 0 && id == self.tooltip_timer {
+                        self.on_tooltip_timer();
+                    } else if self.glow_timer != 0 && id == self.glow_timer {
+                        self.on_glow_timer();
+                    } else if self.taskbar_cover_timer != 0 && id == self.taskbar_cover_timer {
+                        unsafe {
+                            let _ = KillTimer(None, self.taskbar_cover_timer);
+                        }
+                        self.taskbar_cover_timer = 0;
+                        crate::bar::appbar::cover_taskbar_again();
                     } else if self.hover_timer != 0 && id == self.hover_timer {
                         self.on_hover_timer();
                     } else if self.character_timer != 0 && id == self.character_timer {
@@ -1355,6 +1536,16 @@ impl Shell {
                 }
             }
         }
+        let hide_tt = suppressed || self.any_panel_open();
+        if let Some(tt) = self.tooltip.as_mut() {
+            if tt.is_open() && changes.any(drawer) {
+                if hide_tt {
+                    tt.hide();
+                } else {
+                    tt.render(s.panel.0, s.panel.1, left, s.scheme);
+                }
+            }
+        }
         if let Some(sb) = self.sidebar.as_mut() {
             if sb.is_open() && changes.any(drawer | Changes::NOTIFS) {
                 if suppressed {
@@ -1370,6 +1561,15 @@ impl Shell {
                     st.hide();
                 } else {
                     st.render(s.panel.0, s.panel.1, edge, s.scheme);
+                }
+            }
+        }
+        if let Some(ov) = self.overview.as_mut() {
+            if ov.is_visible() && changes.any(drawer | Changes::WM) {
+                if suppressed {
+                    ov.hide_immediate();
+                } else {
+                    ov.present(s.panel.0, s.panel.1, left, s.scheme, false);
                 }
             }
         }
@@ -1594,6 +1794,15 @@ impl Shell {
                 .as_ref()
                 .is_some_and(WindowInfoDrawer::is_animating)
             || self.popout.as_ref().is_some_and(Popout::is_animating)
+            || self.tooltip.as_ref().is_some_and(Tooltip::is_animating)
+            || self
+                .overview
+                .as_ref()
+                .is_some_and(WorkspaceOverview::is_animating)
+            || self
+                .focus_glide
+                .as_ref()
+                .is_some_and(compose::FocusGlide::is_animating)
             || self
                 .sidebar
                 .as_ref()
@@ -1659,6 +1868,97 @@ impl Shell {
                         if l.toggle() {
                             l.present(s.panel.0, s.panel.1, left, bottom, s.scheme, true);
                         }
+                    }
+                }
+                ShellMsg::OpenClipboard => {
+                    self.hide_drawers_except(Drawer::Launcher);
+                    self.services.follow_pointer();
+                    let (left, bottom) = (self.left_inset_dp(), self.launcher_bottom_dp());
+                    let s = &self.services;
+                    if let Some(l) = self.launcher.as_mut() {
+                        l.set_user_actions(&self.params.launcher_actions);
+                        l.set_folders(&self.params.launcher_folders);
+                        l.set_size(self.params.launcher_size);
+                        l.open_with_query(">clip ");
+                        l.present(s.panel.0, s.panel.1, left, bottom, s.scheme, true);
+                    }
+                }
+                ShellMsg::ToggleOverview => {
+                    self.hide_drawers_except(Drawer::Overview);
+                    self.services.follow_pointer();
+                    let left = self.left_inset_dp();
+                    let s = &self.services;
+                    if let Some(ov) = self.overview.as_mut() {
+                        if ov.toggle() {
+                            ov.present(s.panel.0, s.panel.1, left, s.scheme, true);
+                        }
+                    }
+                }
+                ShellMsg::StartColorPicker => {
+                    let tid = self.thread_id;
+                    self.color_picker = ColorPicker::start(move |ev| {
+                        if let Ok(mut q) = PICKER_QUEUE.lock() {
+                            q.push(ev);
+                        }
+                        unsafe {
+                            let _ = PostThreadMessageW(tid, MSG_PICKER_EVENT, WPARAM(0), LPARAM(0));
+                        }
+                    });
+                }
+                ShellMsg::StartTimer { seconds, label } => {
+                    self.active_timer = Some((Instant::now(), seconds, label.clone()));
+                    TIMER_ACTIVE.store(true, Ordering::Relaxed);
+                    self.sync_island();
+                    self.sync_anim_timer(false);
+                }
+                ShellMsg::StopTimer => {
+                    self.active_timer = None;
+                    TIMER_ACTIVE.store(false, Ordering::Relaxed);
+                    self.sync_island();
+                    self.sync_anim_timer(false);
+                }
+                ShellMsg::ToggleAutoLightDark => {
+                    let paths = crate::paths::RuntimePaths::current();
+                    if let Some(cfg_path) = paths.config_path()
+                        && let Ok(mut cfg) = load_config(&cfg_path)
+                    {
+                        cfg.island.wm.auto_light_dark = !cfg.island.wm.auto_light_dark;
+                        let on = cfg.island.wm.auto_light_dark;
+                        self.params.auto_light_dark = on;
+                        let _ = save_config_atomic(&cfg_path, &cfg);
+                        if on {
+                            let light = termielle_platform::win_util::apps_use_light_theme();
+                            self.last_light_theme = light;
+                            std::thread::spawn(move || theming::sync_system_light_dark(light));
+                        }
+                        push_notification(
+                            "Auto Light/Dark",
+                            if on {
+                                "Following Windows theme"
+                            } else {
+                                "Disabled (manual theme)"
+                            },
+                        );
+                    }
+                }
+                ShellMsg::FocusGlide {
+                    from,
+                    to,
+                    radius_dp,
+                    thickness_dp,
+                } => {
+                    if !self.suppressed()
+                        && let Some(glide) = self.focus_glide.as_mut()
+                    {
+                        let scale = self.services.scale.max(1.0);
+                        glide.glide(
+                            from,
+                            to,
+                            radius_dp as f32 * scale,
+                            (thickness_dp.max(2) as f32) * scale,
+                            self.services.scheme.accent,
+                        );
+                        self.sync_anim_timer(false);
                     }
                 }
                 ShellMsg::ToggleDashboard => {
@@ -1727,6 +2027,11 @@ impl Shell {
                         }
                     }
                     let _ = backdrop::refresh_wallpaper();
+                    let light = termielle_platform::win_util::apps_use_light_theme();
+                    if self.params.auto_light_dark && light != self.last_light_theme {
+                        self.last_light_theme = light;
+                        std::thread::spawn(move || theming::sync_system_light_dark(light));
+                    }
                     changes |= Changes::SCHEME;
                 }
                 ShellMsg::ToggleSettings => {
@@ -1806,8 +2111,17 @@ impl Shell {
         if let Some(p) = self.popout.as_mut() {
             p.hide();
         }
+        self.stop_tooltip_timer();
+        if let Some(tt) = self.tooltip.as_mut() {
+            tt.hide();
+        }
         if keep != Drawer::Launcher {
             self.hide_launcher();
+        }
+        if keep != Drawer::Overview
+            && let Some(ov) = self.overview.as_mut()
+        {
+            ov.hide_immediate();
         }
         if keep != Drawer::Dashboard {
             if let Some(d) = self.dash.as_mut() {
@@ -2160,8 +2474,169 @@ impl Shell {
             }
             self.live.check_files(self.services.clock.hour);
         }
+        if let Some(clear_at) = self.swatch_clear_at
+            && Instant::now() >= clear_at
+        {
+            self.swatch_clear_at = None;
+            if let Some(i) = self.island.as_mut() {
+                i.set_swatch(None);
+            }
+        }
+        if let Some((started, total, ref label)) = self.active_timer {
+            let elapsed = started.elapsed().as_secs();
+            if elapsed >= total {
+                let done_label = label.clone();
+                self.active_timer = None;
+                TIMER_ACTIVE.store(false, Ordering::Relaxed);
+                if let Some(i) = self.island.as_mut() {
+                    i.set_timer(None);
+                    i.hop();
+                }
+                push_notification("Timer Finished", done_label);
+            }
+        }
         self.repaint(Changes::TICK);
         self.check_status();
+    }
+
+    fn bar_tooltip_anchor(&self) -> Option<(String, i32)> {
+        if self.suppressed() || self.any_panel_open() || self.bar_popout_anchor().is_some() {
+            return None;
+        }
+        let c = self.services.clock;
+        let date = format!("{:04}-{:02}-{:02}", c.year, c.month, c.day);
+        self.vbar
+            .iter()
+            .chain(self.others.iter().map(|m| &m.bar))
+            .find_map(|b| b.tooltip_anchor(&self.services.wm, &date))
+    }
+
+    fn stop_tooltip_timer(&mut self) {
+        if self.tooltip_timer != 0 {
+            unsafe {
+                let _ = KillTimer(None, self.tooltip_timer);
+            }
+            self.tooltip_timer = 0;
+        }
+    }
+
+    fn sync_tooltip(&mut self) {
+        if self.bar_tooltip_anchor().is_some() {
+            if self.tooltip_timer == 0 && !self.tooltip.as_ref().is_some_and(Tooltip::is_open) {
+                self.tooltip_timer = unsafe { SetTimer(None, 0, TOOLTIP_DELAY_MS, None) };
+            } else if self.tooltip.as_ref().is_some_and(Tooltip::is_open) {
+                self.on_tooltip_timer();
+            }
+        } else {
+            self.stop_tooltip_timer();
+            if let Some(tt) = self.tooltip.as_mut()
+                && tt.is_open()
+            {
+                tt.close();
+                self.sync_anim_timer(false);
+            }
+        }
+    }
+
+    fn on_tooltip_timer(&mut self) {
+        self.stop_tooltip_timer();
+        let Some((text, anchor_y)) = self.bar_tooltip_anchor() else {
+            if let Some(tt) = self.tooltip.as_mut() {
+                tt.close();
+            }
+            return;
+        };
+        let left = self.left_inset_dp();
+        let s = &self.services;
+        if let Some(tt) = self.tooltip.as_mut() {
+            if tt.show(text, anchor_y) {
+                tt.render(s.panel.0, s.panel.1, left, s.scheme);
+            }
+        }
+        self.sync_anim_timer(false);
+    }
+
+    fn on_glow_timer(&mut self) {
+        let playing = self.island.as_ref().is_some_and(Island::is_playing);
+        if !playing {
+            if self.glow_timer != 0 {
+                unsafe {
+                    let _ = KillTimer(None, self.glow_timer);
+                }
+                self.glow_timer = 0;
+            }
+            if let Some(i) = self.island.as_mut() {
+                i.set_audio_energy(0.0);
+            }
+            return;
+        }
+        let peak = crate::bar::volume::output_peak_level().unwrap_or(0.0);
+        if let Some(i) = self.island.as_mut() {
+            i.set_audio_energy(peak);
+        }
+    }
+
+    fn on_privacy_changed(&mut self) {
+        let Some(state) = PRIVACY_LATEST.lock().ok().and_then(|mut s| s.take()) else {
+            return;
+        };
+        self.privacy_state = state.clone();
+        let others = self.others.iter_mut().map(|c| &mut c.bar);
+        for bar in self.vbar.iter_mut().chain(others) {
+            bar.set_privacy(state.clone());
+        }
+        self.repaint(Changes::ALL);
+    }
+
+    fn on_picker_events(&mut self) {
+        let events: Vec<PickerEvent> = PICKER_QUEUE
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for ev in events {
+            match ev {
+                PickerEvent::Move { bgra, .. } => {
+                    self.swatch_clear_at = None;
+                    if let Some(i) = self.island.as_mut() {
+                        i.set_swatch(Some((bgra, format_hex(bgra), true)));
+                    }
+                }
+                PickerEvent::Picked { bgra, .. } => {
+                    let hex = format_hex(bgra);
+                    let _ = ClipboardHistory::write_text(&hex);
+                    self.color_picker = None;
+                    self.swatch_clear_at = Some(Instant::now() + Duration::from_millis(2200));
+                    if let Some(i) = self.island.as_mut() {
+                        i.set_swatch(Some((bgra, hex.clone(), false)));
+                    }
+                    push_notification("Color Copied", hex);
+                }
+                PickerEvent::Cancelled => {
+                    self.color_picker = None;
+                    self.swatch_clear_at = None;
+                    if let Some(i) = self.island.as_mut() {
+                        i.set_swatch(None);
+                    }
+                }
+            }
+        }
+        self.sync_island();
+        self.sync_anim_timer(false);
+    }
+
+    fn on_overview_input(&mut self) {
+        let left = self.left_inset_dp();
+        let s = &self.services;
+        if let Some(ov) = self.overview.as_mut() {
+            let mut dirty = false;
+            for ev in drain_overview_events() {
+                dirty |= ov.handle_event(ev);
+            }
+            if dirty && ov.is_visible() {
+                ov.present(s.panel.0, s.panel.1, left, s.scheme, false);
+            }
+        }
+        self.sync_anim_timer(false);
     }
 
     /// Starts or refreshes the kernel directory watcher for dotfiles, seeding
@@ -2259,6 +2734,15 @@ impl Shell {
         if let Some(p) = self.popout.as_mut() {
             any_anim |= p.step_anim();
         }
+        if let Some(tt) = self.tooltip.as_mut() {
+            any_anim |= tt.step_anim();
+        }
+        if let Some(ov) = self.overview.as_mut() {
+            any_anim |= ov.step_anim();
+        }
+        if let Some(g) = self.focus_glide.as_mut() {
+            any_anim |= g.step();
+        }
         if let Some(sb) = self.sidebar.as_mut() {
             any_anim |= sb.step_anim();
         }
@@ -2311,11 +2795,27 @@ impl Shell {
     fn shutdown(&mut self) {
         // Hands the tray back to Explorer.
         self.tray = None;
+        self.privacy_monitor = None;
+        self.clipboard_history = None;
+        self.color_picker = None;
         self.net_watcher = None;
         if let Ok(mut slot) = self.now_playing.lock() {
             *slot = None;
         }
         self.end_hover();
+        self.stop_tooltip_timer();
+        if self.glow_timer != 0 {
+            unsafe {
+                let _ = KillTimer(None, self.glow_timer);
+            }
+            self.glow_timer = 0;
+        }
+        if self.taskbar_cover_timer != 0 {
+            unsafe {
+                let _ = KillTimer(None, self.taskbar_cover_timer);
+            }
+            self.taskbar_cover_timer = 0;
+        }
         self.cancel_launch_handoff();
         self.dir_watcher = None;
         self.edges = None;
@@ -2361,6 +2861,12 @@ impl Shell {
         }
         if let Some(mut p) = self.popout.take() {
             p.hide();
+        }
+        if let Some(mut tt) = self.tooltip.take() {
+            tt.hide();
+        }
+        if let Some(mut ov) = self.overview.take() {
+            ov.hide_immediate();
         }
         if let Some(mut sb) = self.sidebar.take() {
             sb.hide();
@@ -2523,6 +3029,17 @@ unsafe extern "system" fn on_object_show(
     _time: u32,
 ) {
     if object != OBJID_WINDOW.0 || child != 0 || hwnd.is_invalid() {
+        return;
+    }
+    if crate::bar::appbar::is_explorer_taskbar_window(hwnd) {
+        unsafe {
+            let _ = PostThreadMessageW(
+                GetCurrentThreadId(),
+                MSG_TASKBAR_SHOWN,
+                WPARAM(hwnd.0 as usize),
+                LPARAM(0),
+            );
+        }
         return;
     }
     if bubble::is_explorer_bubble(hwnd) {
