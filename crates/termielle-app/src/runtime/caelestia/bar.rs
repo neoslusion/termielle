@@ -1258,7 +1258,14 @@ impl VerticalBar {
         let origin = (monitor.left, monitor.top);
         backdrop::under_wallpaper(&mut self.frame, origin, monitor);
         if let Some(panel) = self.composed.as_mut() {
-            let _ = panel.upload_with_backdrop(self.hwnd, &self.frame, origin, 0.0, false, false);
+            crate::runtime::log_draw_result(panel.upload_with_backdrop(
+                self.hwnd,
+                &self.frame,
+                origin,
+                0.0,
+                false,
+                false,
+            ));
             let [b, g, r, _] = scheme.accent;
             let (rect, radius) = match active_pill {
                 Some((x, y, w, h, rad)) => (Some((x, y, w, h)), rad),

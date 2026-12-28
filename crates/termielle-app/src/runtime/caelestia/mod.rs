@@ -817,6 +817,12 @@ impl Shell {
         });
         sync_motion_config(params.minimal_animations);
         let compose = compose::ComposeThreadGuard::new();
+        if let Some(error) = compose.init_error() {
+            crate::runtime::log_window_error(
+                crate::log::LogEvent::CompositionUnavailable,
+                error.code().0,
+            );
+        }
         let edge_touch = compose::EdgeTouchGlow::new().ok();
         let focus_glide = compose::FocusGlide::new().ok();
         let privacy_monitor = PrivacyMonitor::start(move |state| {

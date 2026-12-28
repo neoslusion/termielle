@@ -24,6 +24,12 @@ pub enum LogEvent {
     ReadFailed,
     /// A window could not take keyboard focus.
     FocusFailed,
+    /// GPU composition did not start, so every panel draws the older way.
+    CompositionUnavailable,
+    /// One panel could not use GPU composition and draws the older way.
+    PanelFallback,
+    /// A panel's content could not be drawn.
+    DrawFailed,
 }
 
 /// One log line.

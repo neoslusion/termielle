@@ -835,8 +835,14 @@ impl Island {
             let do_hop = std::mem::take(&mut self.pending_hop);
             let do_dip = std::mem::take(&mut self.pending_dip);
             if attached {
-                let _ =
-                    panel.upload_with_backdrop(self.hwnd, &self.frame, origin, 0.0, false, false);
+                crate::runtime::log_draw_result(panel.upload_with_backdrop(
+                    self.hwnd,
+                    &self.frame,
+                    origin,
+                    0.0,
+                    false,
+                    false,
+                ));
                 if let Some((ow, oh, _)) = morph_from {
                     let old_px = (
                         (ow + 2 * FILLET_DP) as f32 * placement.scale,
@@ -855,14 +861,14 @@ impl Island {
                         or.min(oh / 2) as f32 * placement.scale,
                     )
                 });
-                let _ = panel.upload_morphed_pill(
+                crate::runtime::log_draw_result(panel.upload_morphed_pill(
                     self.hwnd,
                     &self.frame,
                     (placement.centre_x(), placement.top_y()),
                     radius_px,
                     true,
                     animate_from,
-                );
+                ));
             }
             if let Some((dx, dy, ref m)) = self.marquee {
                 let s = placement.scale;

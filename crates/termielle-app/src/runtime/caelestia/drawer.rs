@@ -114,7 +114,13 @@ impl Drawer {
                 return false;
             }
             let radius_px = ui::PANEL_RADIUS as f32 * self.scale;
-            let _ = panel.upload(self.hwnd, &self.frame, origin, radius_px, false);
+            crate::runtime::log_draw_result(panel.upload(
+                self.hwnd,
+                &self.frame,
+                origin,
+                radius_px,
+                false,
+            ));
             panel.sync_animation(&self.anim, self.slide, self.scale);
             return panel.needs_tick(&self.anim);
         }

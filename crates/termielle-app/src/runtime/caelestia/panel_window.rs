@@ -66,7 +66,11 @@ impl PanelWindow {
                     }
                     return Ok((hwnd, Some(panel)));
                 }
-                Err(_) => {
+                Err(error) => {
+                    crate::runtime::log_window_error(
+                        crate::log::LogEvent::PanelFallback,
+                        error.code().0,
+                    );
                     let _ = unsafe { DestroyWindow(hwnd) };
                 }
             }

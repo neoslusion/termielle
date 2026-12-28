@@ -201,6 +201,7 @@ thread_local! {
 pub struct ComposeThreadGuard {
     _apartment: ApartmentKind,
     _queue: Option<DispatcherQueueController>,
+    init_error: Option<windows::core::Error>,
 }
 
 enum ApartmentKind {
@@ -243,17 +244,28 @@ impl ComposeThreadGuard {
                 threadType: DQTYPE_THREAD_CURRENT,
                 apartmentType: DQTAT_COM_NONE,
             })
-            .ok()
         };
-        if queue.is_some() {
-            if let Ok(gfx) = ComposeGfx::new() {
+        let started = match &queue {
+            Ok(_) => ComposeGfx::new(),
+            Err(error) => Err(error.clone()),
+        };
+        let init_error = match started {
+            Ok(gfx) => {
                 COMPOSE_GFX.with(|slot| *slot.borrow_mut() = Some(gfx));
+                None
             }
-        }
+            Err(error) => Some(error),
+        };
         Self {
             _apartment: apartment,
-            _queue: queue,
+            _queue: queue.ok(),
+            init_error,
         }
+    }
+
+    /// Why composition is not available on this thread, if it is not.
+    pub fn init_error(&self) -> Option<&windows::core::Error> {
+        self.init_error.as_ref()
     }
 }
 

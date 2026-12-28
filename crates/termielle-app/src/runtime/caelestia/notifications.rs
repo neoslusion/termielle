@@ -780,14 +780,14 @@ impl NotificationStack {
         let origin_y = monitor.top + edge_px + pad_px;
         self.target_origin = (origin_x, origin_y);
         if let Some(panel) = self.composed.as_mut() {
-            let _ = panel.upload_with_backdrop(
+            crate::runtime::log_draw_result(panel.upload_with_backdrop(
                 self.hwnd,
                 &self.frame,
                 (origin_x, origin_y),
                 0.0,
                 false,
                 false,
-            );
+            ));
             panel.sync_animation(&self.anim, (TOAST_SLIDE_DP, 0.0), scale);
             self.visible = true;
             return;

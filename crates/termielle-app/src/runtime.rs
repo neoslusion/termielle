@@ -6,7 +6,7 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -709,7 +709,6 @@ fn now_ms() -> u64 {
         .map_or(1, |elapsed| elapsed.as_millis() as u64)
 }
 
-/// One bounded error record.
 /// The app's log, for parts that were not handed it.
 static SHARED_LOG: OnceLock<Arc<Mutex<BoundedLog>>> = OnceLock::new();
 
@@ -719,6 +718,19 @@ pub(crate) fn log_window_error(event: LogEvent, code: i32) {
     }
 }
 
+/// Logs a failed panel draw. Panels redraw often, so the same error in a row
+/// is logged once.
+pub(crate) fn log_draw_result(result: windows::core::Result<()>) {
+    static LAST: AtomicI32 = AtomicI32::new(0);
+    if let Err(error) = result {
+        let code = error.code().0;
+        if LAST.swap(code, Ordering::Relaxed) != code {
+            log_window_error(LogEvent::DrawFailed, code);
+        }
+    }
+}
+
+/// One bounded error record.
 fn log_error(log: &Arc<Mutex<BoundedLog>>, component: LogComponent, event: LogEvent, code: i32) {
     let record = LogRecord {
         timestamp_ms: now_ms(),

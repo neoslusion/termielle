@@ -1598,13 +1598,13 @@ impl CaelestiaLauncher {
         self.target_origin = (win_x, win_y);
         if let Some(panel) = self.composed.as_mut() {
             let radius_px = ui::PANEL_RADIUS as f32 * scale;
-            let _ = panel.upload(
+            crate::runtime::log_draw_result(panel.upload(
                 self.hwnd,
                 &self.frame,
                 (win_x, win_y),
                 radius_px,
                 activate_focus,
-            );
+            ));
             panel.sync_animation(&self.anim, (0.0, LAUNCHER_SLIDE_DP), scale);
             let hl_rect = self
                 .row_hits

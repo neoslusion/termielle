@@ -227,14 +227,14 @@ impl VolumeOsd {
         self.target_origin = (origin_x, origin_y);
         if let Some(panel) = self.composed.as_mut() {
             let radius_px = (OSD_W_DP / 2) as f32 * scale;
-            let _ = panel.upload_with_backdrop(
+            crate::runtime::log_draw_result(panel.upload_with_backdrop(
                 self.hwnd,
                 &self.frame,
                 (origin_x, origin_y),
                 radius_px,
                 false,
                 true,
-            );
+            ));
             panel.sync_animation(&self.anim, (OSD_SLIDE_DP, 0.0), scale);
             self.visible = true;
             return;

@@ -728,13 +728,13 @@ impl WorkspaceOverview {
         self.selected = self.selected.min(self.cards.len().saturating_sub(1));
 
         if let Some(panel) = self.composed.as_mut() {
-            let _ = panel.upload(
+            crate::runtime::log_draw_result(panel.upload(
                 self.hwnd,
                 &self.frame,
                 (origin_x, origin_y),
                 ui::PANEL_RADIUS as f32 * scale,
                 activate_focus,
-            );
+            ));
             panel.sync_animation(&self.anim, (0.0, SLIDE_DP), scale);
         } else {
             let s = self.anim.sample();
