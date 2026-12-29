@@ -5,6 +5,7 @@
 //! layouts, wallpaper theme reloads, and live JSON status queries without touching
 //! the strict agent-event pipe (`termielle-v1`).
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -12,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use termielle_core::{load_config, save_config_atomic};
+use termielle_wm::coverage::{Group, SkippedLine};
+use termielle_wm::dotfiles::DotfileImport;
 use termielle_wm::geometry::Direction;
 use termielle_wm::snapshot::LayoutMode;
 use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE};
@@ -378,7 +381,7 @@ pub(crate) fn run_ctl_cli(args: &[String], config_path: &Path) -> i32 {
     };
     if args.is_empty() {
         eprintln!(
-            "Usage: termielle-app --ctl [-j] <status|clients|activewindow|workspaces|monitors|dispatch <verb> [arg]|workspace N|move-to-workspace N [follow]|toggle-special [name]|move-to-special [name]|focus-monitor DIR|focus DIR|swap DIR|toggle-float|toggle-monocle|toggle-split|cycle-layout|layout MODE|resize DELTA|close|retile|scheme NAME|schemes|reload-theme|apply-preset caelestia|import-dotfiles|sync-dotfiles|export-dotfiles DIR>"
+            "Usage: termielle-app --ctl [-j] <status|clients|activewindow|workspaces|monitors|dispatch <verb> [arg]|workspace N|move-to-workspace N [follow]|toggle-special [name]|move-to-special [name]|focus-monitor DIR|focus DIR|swap DIR|toggle-float|toggle-monocle|toggle-split|cycle-layout|layout MODE|resize DELTA|close|retile|scheme NAME|schemes|reload-theme|apply-preset caelestia|import-dotfiles|dotfiles-report|sync-dotfiles|export-dotfiles DIR>"
         );
         return 2;
     }
@@ -387,6 +390,9 @@ pub(crate) fn run_ctl_cli(args: &[String], config_path: &Path) -> i32 {
     }
     if args[0] == "import-dotfiles" {
         return import_dotfiles_cli(&args[1..], config_path);
+    }
+    if args[0] == "dotfiles-report" {
+        return dotfiles_report_cli(config_path);
     }
     if args[0] == "export-dotfiles" {
         return export_dotfiles_cli(args.get(1).map(String::as_str), config_path);
@@ -487,6 +493,12 @@ fn import_dotfiles_cli(args: &[String], config_path: &Path) -> i32 {
                     config.island.wm.rules.len(),
                     config.island.wm.keybinds.len(),
                 );
+                let skipped = report.import.coverage.skipped.len();
+                if skipped > 0 {
+                    println!(
+                        "  {skipped} settings not used; `termielle-app --ctl dotfiles-report` says why"
+                    );
+                }
             }
             // Only poke the live GUI instance when editing the active user config.
             let is_live_cfg = crate::paths::RuntimePaths::current()
@@ -502,6 +514,84 @@ fn import_dotfiles_cli(args: &[String], config_path: &Path) -> i32 {
             1
         }
     }
+}
+
+/// Lists the dotfile lines Termielle doesn't use and why. Changes nothing.
+fn dotfiles_report_cli(config_path: &Path) -> i32 {
+    let config = match load_config(config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("Failed to read {}: {error}", config_path.display());
+            return 1;
+        }
+    };
+    let report = match dotfiles::load_dotfiles(&config.island.wm.dotfiles) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("Failed to read the dotfiles: {error}");
+            return 1;
+        }
+    };
+    if !report.loaded_any() {
+        println!("No dotfiles found.");
+        return 0;
+    }
+    let DotfileImport {
+        coverage, notes, ..
+    } = &report.import;
+    println!(
+        "{} settings used, {} not used.",
+        coverage.used,
+        coverage.skipped.len()
+    );
+    let mut groups: BTreeMap<Group, BTreeMap<&str, Vec<&SkippedLine>>> = BTreeMap::new();
+    for skipped in &coverage.skipped {
+        groups
+            .entry(skipped.group)
+            .or_default()
+            .entry(&skipped.reason)
+            .or_default()
+            .push(skipped);
+    }
+    for (group, reasons) in &groups {
+        let title = match group {
+            Group::Yet => "Could work, but isn't built yet",
+            Group::Windows => "Left to Windows",
+            Group::Cannot => "Can't work on Windows",
+            Group::Unknown => "Not understood",
+        };
+        let count: usize = reasons.values().map(Vec::len).sum();
+        println!("\n== {title} ({count})");
+        for (reason, lines) in reasons {
+            if !reason.is_empty() {
+                println!("  {reason}:");
+            }
+            for l in lines {
+                let place = match l.line {
+                    0 => l.file.clone(),
+                    n => format!("{}:{n}", l.file),
+                };
+                println!("    {place:<20} {}", l.text);
+            }
+        }
+    }
+    // Notes on a single line are already listed with that line.
+    let mut others = notes
+        .iter()
+        .filter(|n| {
+            !coverage
+                .skipped
+                .iter()
+                .any(|s| !s.reason.is_empty() && n.starts_with(&s.reason))
+        })
+        .peekable();
+    if others.peek().is_some() {
+        println!("\n== Other notes");
+        for note in others {
+            println!("  {note}");
+        }
+    }
+    0
 }
 
 fn export_dotfiles_cli(dir: Option<&str>, config_path: &Path) -> i32 {

@@ -5,6 +5,7 @@
 //! rules, and emits deterministic [`LayoutPlan`] diffs for the Win32 runtime.
 
 pub mod animation;
+pub mod coverage;
 pub mod dotfiles;
 pub mod geometry;
 #[cfg(feature = "lua")]

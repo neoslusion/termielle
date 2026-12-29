@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::animation::Animations;
+use crate::coverage::{self, Coverage, Group, Skip};
 use crate::geometry::Direction;
 use crate::rules::{RuleAction, RuleLen, WindowRule};
 use crate::snapshot::{LayoutMode, WindowId};
@@ -366,6 +367,9 @@ pub struct DotfileImport {
     pub scheme: Option<ImportedScheme>,
     /// Human-readable warnings for unmapped or skipped directives.
     pub notes: Vec<String>,
+    /// Which lines are used, and why the others are not.
+    #[serde(default)]
+    pub coverage: Coverage,
 }
 
 /// Options controlling Linux -> Windows translation.
@@ -483,6 +487,8 @@ fn parse_hyprland_recursive(
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     parse_hyprland_into(&text, Some(base_dir), opts, visited, vars, rules, out);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    out.coverage.set_file(&name);
     Ok(())
 }
 
@@ -517,20 +523,19 @@ fn parse_hyprland_into(
 ) {
     let mut sections: Vec<String> = Vec::new();
     // The lines of a `windowrule { ... }` block being read.
-    let mut rule_block: Option<Vec<String>> = None;
-    for raw_line in text.lines() {
+    let mut rule_block: Option<(usize, Vec<String>)> = None;
+    for (number, raw_line) in (1..).zip(text.lines()) {
         let line = strip_hypr_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
-        if let Some(block) = rule_block.as_mut() {
+        if let Some((start, block)) = rule_block.as_mut() {
             if line == "}" {
-                let joined = rule_block.take().unwrap_or_default().join(", ");
-                match parse_window_rule(&joined, true) {
-                    Ok(Some(rule)) => rules.push(rule),
-                    Ok(None) => {}
-                    Err(note) => out.notes.push(note),
-                }
+                let (start, joined) = (*start, block.join(", "));
+                rule_block = None;
+                let skip = add_window_rule(&joined, true, rules, &mut out.notes);
+                out.coverage
+                    .add(start, format!("windowrule {{ {joined} }}"), skip);
             } else if let Some((k, v)) = line.split_once('=') {
                 let k = k.trim();
                 if !k.eq_ignore_ascii_case("name") {
@@ -548,7 +553,7 @@ fn parse_hyprland_into(
                 .strip_suffix('{')
                 .is_some_and(|h| h.trim().eq_ignore_ascii_case("windowrule"))
         {
-            rule_block = Some(Vec::new());
+            rule_block = Some((number, Vec::new()));
             continue;
         }
         if let Some(header) = line.strip_suffix('{') {
@@ -575,6 +580,9 @@ fn parse_hyprland_into(
         }
 
         let Some((raw_key, raw_val)) = line.split_once('=') else {
+            let reason = "the line has no `=`".to_owned();
+            out.coverage
+                .add(number, line.to_owned(), Some((Group::Unknown, reason)));
             continue;
         };
         let key = raw_key.trim().to_ascii_lowercase();
@@ -596,6 +604,15 @@ fn parse_hyprland_into(
             continue;
         }
 
+        let name = if sections.is_empty() {
+            key.clone()
+        } else {
+            format!("{}:{key}", sections.join(":"))
+        };
+        let bad_value = || Some((Group::Unknown, "this value can't be read".to_owned()));
+        // Why the line isn't used, if it isn't.
+        let mut skip: Option<Skip> = None;
+
         // Handle colon-prefixed keys like `general:gaps_in = 5` as well as nested blocks.
         let (eff_sec, eff_key) = if let Some((s, k)) = key.split_once(':') {
             (s.to_owned(), k.to_owned())
@@ -608,21 +625,29 @@ fn parse_hyprland_into(
                 if let Some(v) = parse_first_i32(&val) {
                     // Hyprland gaps_in is half-gap per window edge; double for inter-window gap.
                     out.gaps_in = Some((v * 2).clamp(0, 64));
+                } else {
+                    skip = bad_value();
                 }
             }
             ("general", "gaps_out") => {
                 if let Some(v) = parse_first_i32(&val) {
                     out.gaps_out = Some(v.clamp(0, 96));
+                } else {
+                    skip = bad_value();
                 }
             }
             ("general", "border_size") => {
                 if let Some(v) = parse_first_i32(&val) {
                     out.border_width = Some(v.clamp(0, 8) as u32);
+                } else {
+                    skip = bad_value();
                 }
             }
             ("general", "layout") => {
                 if let Some(mode) = LayoutMode::parse(&val) {
                     out.default_layout = Some(mode);
+                } else {
+                    skip = Some((Group::Yet, "this layout isn't built yet".to_owned()));
                 }
             }
             ("general", "col.active_border") => {
@@ -634,70 +659,148 @@ fn parse_hyprland_into(
                     out.active_border_colors = Some((colors[0], colors[1]));
                 } else if colors.len() == 1 {
                     out.active_border_colors = Some((colors[0], colors[0]));
+                } else {
+                    skip = bad_value();
                 }
             }
             ("decoration", "rounding") => {
                 if let Some(v) = parse_first_i32(&val) {
                     out.border_radius = Some(v.clamp(0, 24) as u32);
+                } else {
+                    skip = bad_value();
                 }
             }
             ("animations", "enabled") => {
                 if let Some(enabled) = parse_hypr_bool(&val) {
                     out.minimal_animations = Some(!enabled);
+                } else {
+                    skip = bad_value();
                 }
             }
             ("animations" | "", "bezier") => {
-                out.notes.extend(out.animations.add_bezier(&val).err())
+                skip = noted(out.animations.add_bezier(&val), &val, &mut out.notes)
             }
             ("animations" | "", "animation") => {
-                out.notes.extend(out.animations.add_animation(&val).err())
+                skip = noted(out.animations.add_animation(&val), &val, &mut out.notes)
+                    .or_else(|| unplayed_animation(&val))
             }
-            ("animations", "spring") => out.notes.extend(out.animations.add_spring(&val).err()),
+            ("animations", "spring") => {
+                skip = noted(out.animations.add_spring(&val), &val, &mut out.notes)
+            }
             ("dwindle", "default_split_ratio") => {
                 if let Ok(v) = val.parse::<f32>() {
                     // Hyprland uses 0.1..1.9 centered at 1.0 (50/50).
                     out.default_split_ratio = Some((v * 0.5).clamp(0.2, 0.8));
+                } else {
+                    skip = bad_value();
                 }
             }
             ("dwindle", "no_gaps_when_only") | ("master", "no_gaps_when_only") => {
                 if let Some(v) = parse_hypr_bool(&val) {
                     out.no_gaps_when_only = Some(v);
+                } else {
+                    skip = bad_value();
                 }
             }
             ("master", "mfact") => {
                 if let Ok(v) = val.parse::<f32>() {
                     out.default_split_ratio = Some(v.clamp(0.2, 0.8));
+                } else {
+                    skip = bad_value();
                 }
             }
             ("", "windowrule") | ("", "windowrulev2") => {
-                match parse_window_rule(&val, eff_key == "windowrulev2") {
-                    Ok(Some(rule)) => rules.push(rule),
-                    Ok(None) => {}
-                    Err(note) => out.notes.push(note),
-                }
+                let v2 = eff_key == "windowrulev2";
+                skip = add_window_rule(&val, v2, rules, &mut out.notes);
             }
             // Plugins are Linux libraries Hyprland loads into itself.
-            ("", "plugin") => out
-                .notes
-                .push(format!("skipped Hyprland plugin (Linux only): {val}")),
+            ("", "plugin") => {
+                let note = format!("skipped Hyprland plugin (Linux only): {val}");
+                skip = noted(Err(note), &val, &mut out.notes).map(|(_, why)| (Group::Cannot, why));
+            }
             ("", "exec-once") => {
                 let cleaned = strip_exec_wrappers(&val);
-                if !is_linux_only_exec(cleaned)
-                    && !out.exec_once.iter().any(|existing| existing == cleaned)
-                {
+                if is_linux_only_exec(cleaned) {
+                    skip = Some((Group::Cannot, "it starts a Linux program".to_owned()));
+                } else if !out.exec_once.iter().any(|existing| existing == cleaned) {
                     out.exec_once.push(cleaned.to_owned());
                 }
             }
+            // Leaving a submap; binds inside one are read as normal binds.
+            ("", "submap") if matches!(val.as_str(), "reset" | "global") => {}
             ("", kw) if kw.starts_with("bind") => {
-                let bind =
-                    BindFlags::parse(&kw[4..]).and_then(|flags| parse_hypr_bind(&val, opts, flags));
-                if let Some(bind) = bind {
-                    push_unique_keybind(&mut out.keybinds, bind);
+                match parse_hypr_bind(&val, opts, BindFlags::parse(&kw[4..])) {
+                    Ok(Some(bind)) => push_unique_keybind(&mut out.keybinds, bind),
+                    Ok(None) => {}
+                    Err(why) => skip = Some(why),
                 }
             }
-            _ => {}
+            _ => skip = coverage::hyprland_option(&name, &val),
+        }
+        out.coverage
+            .add(number, format!("{name} = {}", raw_val.trim()), skip);
+    }
+}
+
+/// Keeps a failure as a note, and as the reason its line isn't used.
+fn noted(result: Result<(), String>, val: &str, notes: &mut Vec<String>) -> Option<Skip> {
+    let note = result.err()?;
+    let reason = note.trim_end_matches(val).trim_end_matches(": ").to_owned();
+    notes.push(note);
+    Some((Group::Unknown, reason))
+}
+
+/// `animation` lines are all kept, but only the workspace slide plays them.
+fn unplayed_animation(val: &str) -> Option<Skip> {
+    let mut parts = val.split(',').map(str::trim);
+    let leaf = parts.next()?.to_ascii_lowercase();
+    // Turned off is what happens anyway.
+    let off = parts.next().and_then(parse_hypr_bool) == Some(false);
+    if off
+        || matches!(
+            leaf.as_str(),
+            "global" | "workspaces" | "workspacesin" | "workspacesout"
+        )
+    {
+        return None;
+    }
+    let reason = "only workspace animations play so far".to_owned();
+    Some((Group::Yet, reason))
+}
+
+/// Reads one window rule into `rules`; returns what of it isn't used.
+fn add_window_rule(
+    val: &str,
+    v2: bool,
+    rules: &mut Vec<ParsedRule>,
+    notes: &mut Vec<String>,
+) -> Option<Skip> {
+    let mut ignored = Vec::new();
+    match parse_window_rule(val, v2, &mut ignored) {
+        Ok(rule) => rules.extend(rule),
+        Err(note) => {
+            return noted(Err(note), val, notes).map(|(_, why)| (Group::Yet, why));
         }
     }
+    if ignored.is_empty() {
+        return None;
+    }
+    let linux = ignored.iter().all(|name| {
+        matches!(
+            name.replace('_', "").as_str(),
+            "noblur" | "noshadow" | "xray" | "immediate" | "renderunfocused" | "forcergbx"
+        )
+    });
+    if linux {
+        let reason = "Windows draws app windows, so rules can't change this".to_owned();
+        return Some((Group::Cannot, reason));
+    }
+    ignored.sort_unstable();
+    ignored.dedup();
+    Some((
+        Group::Yet,
+        format!("`{}` in window rules isn't built yet", ignored.join("`, `")),
+    ))
 }
 
 /// Parses Caelestia `shell.json` (from `~/.config/caelestia/shell.json`) into `DotfileImport`.
@@ -726,7 +829,10 @@ pub fn parse_caelestia_tokens_str(json: &str) -> Result<DotfileImport, String> {
 pub fn parse_caelestia_shell_str(json: &str) -> Result<DotfileImport, String> {
     let root: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("invalid shell.json: {e}"))?;
-    let mut out = DotfileImport::default();
+    let mut out = DotfileImport {
+        coverage: coverage::caelestia_shell(&root),
+        ..DotfileImport::default()
+    };
 
     // `border.thickness` -> Caelestia outer screen frame thickness, `border.rounding` -> concave corner radius
     if let Some(border) = root.get("border") {
@@ -1090,6 +1196,7 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
         }
     }
     base.notes.extend(overlay.notes);
+    base.coverage.extend(overlay.coverage);
     base
 }
 
@@ -1867,32 +1974,95 @@ impl BindFlags {
     }
 }
 
-fn parse_hypr_bind(val: &str, opts: ImportOptions, flags: BindFlags) -> Option<Keybind> {
+/// `Ok(None)` when Termielle already does what the bind asks; `Err` says why
+/// the bind isn't used.
+fn parse_hypr_bind(
+    val: &str,
+    opts: ImportOptions,
+    flags: Option<BindFlags>,
+) -> Result<Option<Keybind>, Skip> {
+    let yet = |why: &str| (Group::Yet, why.to_owned());
+    let incomplete = || (Group::Unknown, "the bind is incomplete".to_owned());
+    // Win on its own opens the launcher only when nothing else was pressed.
+    if val.to_ascii_lowercase().contains("launcherinterrupt") {
+        return Ok(None);
+    }
+    if is_built_in_mouse_bind(val) {
+        return Ok(None);
+    }
+    let Some(flags) = flags else {
+        return Err(yet("only the built-in mouse drags work so far"));
+    };
     let mut parts = val
         .splitn(if flags.described { 5 } else { 4 }, ',')
         .map(str::trim);
-    let mods_raw = parts.next()?;
-    let key_raw = parts.next()?;
+    let mods_raw = parts.next().ok_or_else(incomplete)?;
+    let key_raw = parts.next().ok_or_else(incomplete)?;
     if flags.described {
-        parts.next()?;
+        parts.next().ok_or_else(incomplete)?;
     }
-    let dispatcher = parts.next()?.to_ascii_lowercase();
+    let dispatcher = parts.next().ok_or_else(incomplete)?.to_ascii_lowercase();
     let arg = parts.next().unwrap_or("").trim();
 
     if !is_supported_bind_key(key_raw) {
-        return None;
+        let key = key_raw.to_ascii_lowercase();
+        return Err(if key.starts_with("xf86") {
+            let why = "Windows handles the media and brightness keys itself";
+            (Group::Windows, why.to_owned())
+        } else if key.starts_with("mouse") {
+            yet("binds on mouse buttons and the wheel aren't built yet")
+        } else {
+            yet("binds on this key aren't built yet")
+        });
     }
     let modifiers = translate_mods(mods_raw, opts);
-    if modifiers.is_empty() || is_reserved_windows_chord(&modifiers, key_raw) {
-        return None;
+    if modifiers.is_empty() {
+        return Err(yet(
+            "binds without Super, Ctrl, Alt or Shift aren't built yet",
+        ));
     }
+    if is_reserved_windows_chord(&modifiers, key_raw) {
+        let why = "Windows keeps this shortcut for itself";
+        return Err((Group::Windows, why.to_owned()));
+    }
+    let Some(action) = parse_dispatcher(&dispatcher, arg) else {
+        return Err(match dispatcher.as_str() {
+            // Linux commands for things Windows can do as well.
+            "exec" | "execr"
+                if ["wsaction", "caelestia clipboard", "systemctl suspend"]
+                    .iter()
+                    .any(|command| arg.contains(command)) =>
+            {
+                yet("Termielle has no action for this command yet")
+            }
+            "exec" | "execr" => (Group::Cannot, "it runs a Linux command".to_owned()),
+            "global" => yet("Termielle has no such action yet"),
+            _ => (
+                Group::Yet,
+                format!("`{dispatcher}` isn't built for this yet"),
+            ),
+        });
+    };
 
-    Some(Keybind {
+    Ok(Some(Keybind {
         modifiers,
         key: key_raw.to_owned(),
-        action: parse_dispatcher(&dispatcher, arg)?,
+        action,
         repeat: flags.repeat,
-    })
+    }))
+}
+
+/// Super with a drag or the wheel, which the mouse hook always handles.
+fn is_built_in_mouse_bind(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split(',').map(str::trim).collect();
+    matches!(
+        parts.as_slice(),
+        ["super", "mouse:272", "movewindow"]
+            | ["super", "mouse:273", "resizewindow"]
+            | ["super", "mouse_down", "workspace", "-1" | "e-1"]
+            | ["super", "mouse_up", "workspace", "+1" | "e+1"]
+    )
 }
 
 /// Maps a Hyprland dispatcher and its argument (`movetoworkspace`, `+1`) to a
@@ -2041,7 +2211,12 @@ struct ParsedRule {
 /// 800 600`. `Ok(None)` when it does nothing Termielle acts on; `Err` when it
 /// has a condition Termielle can't check: such a rule is dropped, since
 /// leaving the condition out would apply it to windows it doesn't name.
-fn parse_window_rule(val: &str, v2: bool) -> Result<Option<ParsedRule>, String> {
+/// Effects it can't apply are added to `ignored`.
+fn parse_window_rule(
+    val: &str,
+    v2: bool,
+    ignored: &mut Vec<String>,
+) -> Result<Option<ParsedRule>, String> {
     let mut rule = ParsedRule::default();
     // Why the rule can't be applied safely, reported only if it acts.
     let mut unsupported: Option<String> = None;
@@ -2116,6 +2291,9 @@ fn parse_window_rule(val: &str, v2: bool) -> Result<Option<ParsedRule>, String> 
                         Some(sp) => e.special_workspace = Some(sp),
                         None => e.workspace = parse_exact_workspace(first),
                     }
+                    if e.special_workspace.is_none() && e.workspace.is_none() {
+                        ignored.push(format!("workspace {first}"));
+                    }
                 }
             }
             "size" => e.size = pair(),
@@ -2130,8 +2308,10 @@ fn parse_window_rule(val: &str, v2: bool) -> Result<Option<ParsedRule>, String> 
                     .and_then(|t| t.strip_prefix('+'))
                     .map(str::to_owned)
             }
+            // Windows are opaque unless a rule changes that, which none can yet.
+            "opaque" => {}
             // Opacity, blur, animations and the like don't move windows.
-            _ => {}
+            other => ignored.push(other.to_owned()),
         }
     }
     let acts = has_effect(&rule.effect) || rule.adds_tag.is_some();
@@ -2317,6 +2497,11 @@ pub fn parse_hyprland_lua_dir(dir: &Path, opts: ImportOptions) -> Result<Dotfile
             let (conf, notes) = crate::hypr_lua::lua_config_to_conf(&entry)?;
             let mut run = parse_hyprland_str(&conf, opts);
             run.notes.extend(notes);
+            // The lines are the recording's, not the config's.
+            run.coverage.set_file("hyprland.lua");
+            for skipped in &mut run.coverage.skipped {
+                skipped.line = 0;
+            }
             out = merge_imports(out, run);
         }
     }
@@ -2686,6 +2871,84 @@ windowrule = float, title:Save As
             })
         );
         assert_eq!(parse_caelestia_shell_str("{}").unwrap().visualiser, None);
+    }
+
+    #[test]
+    fn every_line_is_used_or_says_why_not() {
+        let conf = "\
+$mod = SUPER
+general {
+    gaps_in = 5
+    gaps_in = wide
+    layout = scrolling
+}
+input:repeat_rate = 35
+misc {
+    focus_on_activate = true
+    disable_hyprland_logo = true
+    no_such_thing = 1
+}
+decoration {
+    blur {
+        enabled = true
+    }
+}
+animation = workspaces, 1, 5, default
+animation = windows, 1, 5, default
+bind = $mod, H, movefocus, l
+bind = $mod, H, layoutmsg, swapprev
+bind = $mod, H, exec, wpctl status
+bind = $mod, H, exec, ~/wsaction.fish -g workspace 1
+bindm = $mod, mouse:272, movewindow
+bind = , XF86AudioPlay, global, x:play
+windowrule {
+    name = both
+    match:class = foot
+    float = on
+    opacity = 0.9
+}
+";
+        let c = parse_hyprland_str(conf, ImportOptions::default()).coverage;
+        let skipped: Vec<_> = c.skipped.iter().map(|s| (s.line, s.group)).collect();
+        assert_eq!(
+            skipped,
+            [
+                (4, Group::Unknown),
+                (5, Group::Yet),
+                (7, Group::Windows),
+                (9, Group::Yet),
+                (11, Group::Unknown),
+                (15, Group::Cannot),
+                (19, Group::Yet),
+                (21, Group::Yet),
+                (22, Group::Cannot),
+                (23, Group::Yet),
+                (25, Group::Windows),
+                (26, Group::Yet),
+            ],
+            "{:#?}",
+            c.skipped
+        );
+        assert_eq!(c.used, 5);
+        assert!(c.skipped[11].reason.contains("`opacity`"));
+
+        let json = r#"{"border":{"thickness":4},"lock":{"enabled":true},
+            "appearance":{"font":{"body":{"family":"x"}}},"nope":{"a":1}}"#;
+        let c = parse_caelestia_shell_str(json).unwrap().coverage;
+        let skipped: Vec<_> = c
+            .skipped
+            .iter()
+            .map(|s| (s.text.as_str(), s.group))
+            .collect();
+        assert_eq!(c.used, 1);
+        assert_eq!(skipped.len(), 3);
+        for want in [
+            ("lock.enabled", Group::Windows),
+            ("appearance.font", Group::Yet),
+            ("nope.a", Group::Unknown),
+        ] {
+            assert!(skipped.contains(&want), "{skipped:?}");
+        }
     }
 
     #[test]

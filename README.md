@@ -90,6 +90,8 @@ Changes to these files apply within a few seconds:
 
 Settings that only make sense on Linux are skipped: plugins, layer rules, blur
 behind other windows, and monitor and input settings.
+`termielle-app.exe --ctl dotfiles-report` lists every setting that isn't used,
+and why.
 
 `termielle-app.exe --ctl <command>` controls the running shell from scripts, for
 example `--ctl workspace 3` or `--ctl dispatch movefocus l`.
