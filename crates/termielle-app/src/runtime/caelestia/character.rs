@@ -79,6 +79,8 @@ pub(super) struct Character {
     playing: VisualState,
     started: Instant,
     index: usize,
+    /// Changes whenever the playing clip or its height changes.
+    key: u64,
     channel: (Sender<Loaded>, Receiver<Loaded>),
 }
 
@@ -90,6 +92,7 @@ impl Character {
             playing: VisualState::Idle,
             started: Instant::now(),
             index: 0,
+            key: 1,
             channel: channel(),
         }
     }
@@ -100,6 +103,7 @@ impl Character {
             self.height = height;
             self.clips.clear();
             self.playing = VisualState::Idle;
+            self.key = self.key.wrapping_add(1);
             self.request(VisualState::Idle);
         }
     }
@@ -116,6 +120,20 @@ impl Character {
             .map(|f| &f.0)
     }
 
+    /// All frames of the playing clip, or `None` while it loads.
+    pub(super) fn frames(&self) -> Option<&[(FrameBuffer, u32)]> {
+        Some(&self.clip(self.playing)?.frames)
+    }
+
+    pub(super) fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Changes whenever the playing clip or its height changes.
+    pub(super) fn key(&self) -> u64 {
+        self.key
+    }
+
     /// Moves to the frame due now for `state`; true when the picture changed.
     /// The previous animation goes on until the one for `state` is decoded.
     pub(super) fn step(&mut self, state: VisualState) -> bool {
@@ -125,6 +143,9 @@ impl Character {
                 if let Some(slot) = self.clips.iter_mut().find(|c| c.0 == state) {
                     slot.1 = Some(clip);
                     changed = true;
+                    if state == self.playing {
+                        self.key = self.key.wrapping_add(1);
+                    }
                 }
             }
         }
@@ -139,6 +160,7 @@ impl Character {
             self.playing = wanted;
             self.started = Instant::now();
             changed = true;
+            self.key = self.key.wrapping_add(1);
         }
         let index = self
             .clip(self.playing)

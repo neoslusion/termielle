@@ -20,7 +20,7 @@ use super::panel_window::PanelWindow;
 use super::ui::{self, icon};
 use crate::animation::FrameBuffer;
 use crate::animation::notch::{
-    blend_frame_over, blit_rounded_pixels, draw_rounded_rect, smoothstep,
+    blend_frame_over, blit_rounded_pixels, draw_rounded_rect, smoothstep, sx,
 };
 use crate::bar::volume::VolumeSnapshot;
 use crate::runtime::layered::present_layered;
@@ -537,8 +537,24 @@ impl Island {
             return false;
         }
         if self.with_character && self.spring.is_none() {
-            self.frame.clone_from(&self.base);
-            self.show_frame();
+            if let (Some(panel), Some(placement)) = (self.composed.as_mut(), self.placement) {
+                // Only the strip moves; the island itself is not drawn again.
+                let pos = character_dp(placement, self.size, &self.view);
+                crate::runtime::log_draw_result(panel.set_flipbook(flipbook_spec(
+                    &self.character,
+                    &self.frame,
+                    pos,
+                )));
+                play_pending_motion(
+                    panel,
+                    placement.scale,
+                    &mut self.pending_hop,
+                    &mut self.pending_dip,
+                );
+            } else {
+                self.frame.clone_from(&self.base);
+                self.show_frame();
+            }
         }
         !self.with_character
     }
@@ -789,7 +805,7 @@ impl Island {
         if self.composed.is_none() || attached {
             backdrop::under_island(&mut self.frame, origin, placement.monitor);
         }
-        if self.spring.is_none() && room > 0 {
+        if self.composed.is_none() && self.spring.is_none() && room > 0 {
             self.base.clone_from(&self.frame);
         }
         self.show_frame();
@@ -807,33 +823,13 @@ impl Island {
         let Some(placement) = self.placement else {
             return;
         };
-        if self.with_character && has_character(&self.view) {
-            if let Some(character) = self.character.frame() {
-                let fillet = if placement.frame_dp.is_some() {
-                    FILLET_DP
-                } else {
-                    0
-                };
-                let (tw, ..) = self.view.size(true);
-                let (w, h, _) = self.size;
-                // It rides on the content's left, inside the rounded corner.
-                let x = fillet as i32 + (w as i32 - tw as i32) / 2 + CHARACTER_X_DP;
-                blend_frame_over(
-                    &mut self.frame,
-                    character,
-                    x,
-                    (h as i32 - CHARACTER_DP as i32) / 2,
-                    255,
-                );
-            }
-        }
+        let character_at = (self.with_character && has_character(&self.view))
+            .then(|| character_dp(placement, self.size, &self.view));
         let origin = self.origin(placement);
         if let Some(panel) = self.composed.as_mut() {
             let attached = placement.frame_dp.is_some();
             panel.set_shadow(!attached);
             let morph_from = self.pending_morph.take();
-            let do_hop = std::mem::take(&mut self.pending_hop);
-            let do_dip = std::mem::take(&mut self.pending_dip);
             if attached {
                 crate::runtime::log_draw_result(panel.upload_with_backdrop(
                     self.hwnd,
@@ -870,6 +866,9 @@ impl Island {
                     animate_from,
                 ));
             }
+            crate::runtime::log_draw_result(panel.set_flipbook(
+                character_at.and_then(|pos| flipbook_spec(&self.character, &self.frame, pos)),
+            ));
             if let Some((dx, dy, ref m)) = self.marquee {
                 let s = placement.scale;
                 let (sx, sy, sw, sh) = m.slot_dp;
@@ -888,11 +887,12 @@ impl Island {
             } else {
                 panel.set_marquee(None);
             }
-            if do_hop {
-                panel.hop(4.5 * placement.scale);
-            } else if do_dip {
-                panel.dip(3.0 * placement.scale);
-            }
+            play_pending_motion(
+                panel,
+                placement.scale,
+                &mut self.pending_hop,
+                &mut self.pending_dip,
+            );
             self.shown = true;
             if self.track.as_ref().is_some_and(|t| t.playing) {
                 let col = self.art_color.unwrap_or(self.scheme.accent);
@@ -901,6 +901,9 @@ impl Island {
                 panel.set_ambient_glow(None, 0.0);
             }
             return;
+        }
+        if let (Some((x, y)), Some(character)) = (character_at, self.character.frame()) {
+            blend_frame_over(&mut self.frame, character, x, y, 255);
         }
         let _ = present_layered(self.hwnd, &self.frame, origin, 255);
         if !self.shown {
@@ -919,6 +922,46 @@ impl Island {
             self.shown = true;
         }
     }
+}
+
+/// Plays a pending hop or dip once, from a redraw or a character tick.
+fn play_pending_motion(panel: &mut ComposedPanel, scale: f32, hop: &mut bool, dip: &mut bool) {
+    let do_hop = std::mem::take(hop);
+    let do_dip = std::mem::take(dip);
+    if do_hop {
+        panel.hop(4.5 * scale);
+    } else if do_dip {
+        panel.dip(3.0 * scale);
+    }
+}
+
+/// Where the character stands in the frame, in dp.
+fn character_dp(placement: Placement, size: (u32, u32, u32), view: &View) -> (i32, i32) {
+    let fillet = if placement.frame_dp.is_some() {
+        FILLET_DP
+    } else {
+        0
+    };
+    let (tw, ..) = view.size(true);
+    let (w, h, _) = size;
+    // It rides on the content's left, inside the rounded corner.
+    let x = fillet as i32 + (w as i32 - tw as i32) / 2 + CHARACTER_X_DP;
+    (x, (h as i32 - CHARACTER_DP as i32) / 2)
+}
+
+/// The playing clip for the panel, placed with the rounding of
+/// [`blend_frame_over`]. `None` while it loads.
+fn flipbook_spec<'a>(
+    character: &'a Character,
+    frame: &FrameBuffer,
+    (x, y): (i32, i32),
+) -> Option<termielle_compose::FlipbookSpec<'a>> {
+    Some(termielle_compose::FlipbookSpec {
+        pos: (sx(frame, x), sx(frame, y)),
+        frames: Box::new(character.frames()?.iter().map(|(f, _)| f)),
+        key: character.key(),
+        index: character.index(),
+    })
 }
 
 /// Fast stride sample picking the highest-chroma vivid pixel from album art

@@ -470,6 +470,29 @@ struct MarqueeVisual {
     key: (i32, i32, i32, i32, i32, u64),
 }
 
+/// All frames of one clip, stacked top-to-bottom in a single surface.
+pub struct FlipbookSpec<'a> {
+    /// Top-left in physical pixels relative to the panel's content visual.
+    pub pos: (i32, i32),
+    /// Frames of the clip, all the same size.
+    pub frames: Box<dyn Iterator<Item = &'a FrameBuffer> + 'a>,
+    /// Names the clip and its size; the uploaded strip is kept while it is unchanged.
+    pub key: u64,
+    /// Frame to show.
+    pub index: usize,
+}
+
+struct FlipbookVisual {
+    visual: SpriteVisual,
+    brush: CompositionSurfaceBrush,
+    _surface: CompositionDrawingSurface,
+    pos: (i32, i32),
+    frame_h: i32,
+    count: usize,
+    index: usize,
+    key: u64,
+}
+
 /// Expression-linked GPU morph state for floating pills (adapted from Smooth's
 /// `Glass` property set). Springs `(w, h, r)` inside DWM with zero CPU frames.
 struct PillMorph {
@@ -521,6 +544,8 @@ pub struct ComposedPanel {
     caret: Option<(SpriteVisual, [u8; 4])>,
     /// Zero-CPU DWM scrolling marquee with soft left/right mask edges.
     marquee: Option<MarqueeVisual>,
+    /// Character frames uploaded once as a vertical strip over `content`.
+    flipbook: Option<FlipbookVisual>,
     pressed: bool,
     pill_morph: Option<PillMorph>,
 }
@@ -612,6 +637,7 @@ impl ComposedPanel {
             bloom: None,
             caret: None,
             marquee: None,
+            flipbook: None,
             pressed: false,
             pill_morph: None,
         })
@@ -923,6 +949,114 @@ impl ComposedPanel {
         if let Ok(mv) = made {
             self.marquee = Some(mv);
         }
+    }
+
+    /// Removes the flipbook visual and frees its drawing surface.
+    fn remove_flipbook(&mut self) -> Result<()> {
+        if let Some(prev) = self.flipbook.take()
+            && let Ok(kids) = self.content.Children()
+        {
+            kids.Remove(&prev.visual)?;
+        }
+        Ok(())
+    }
+
+    /// Places all frames of a clip as one strip over `content`, or removes it
+    /// on `None`. With an unchanged key it only moves the visual and the strip,
+    /// so it is cheap to call on every tick.
+    pub fn set_flipbook(&mut self, spec: Option<FlipbookSpec<'_>>) -> Result<()> {
+        let Some(spec) = spec else {
+            return self.remove_flipbook();
+        };
+        if let Some(fb) = self.flipbook.as_mut()
+            && fb.key == spec.key
+        {
+            if fb.pos != spec.pos {
+                fb.visual.SetOffset(Vector3 {
+                    X: spec.pos.0 as f32,
+                    Y: spec.pos.1 as f32,
+                    Z: 0.0,
+                })?;
+                fb.pos = spec.pos;
+            }
+            return self.show_flipbook_frame(spec.index);
+        }
+        let Some((w, frame_h, count, pixels)) = stack_frames(spec.frames) else {
+            // An empty or inconsistent clip must not leave a stale frame up.
+            return self.remove_flipbook();
+        };
+        let strip_h = frame_h * count as i32;
+        let gfx = self.gfx.clone();
+        let c = &gfx.compositor;
+        let made = (|| -> Result<FlipbookVisual> {
+            let surface = gfx.surfaces.CreateDrawingSurface(
+                Size {
+                    Width: w as f32,
+                    Height: strip_h as f32,
+                },
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                DirectXAlphaMode::Premultiplied,
+            )?;
+            upload_surface_pixels(&surface, w, strip_h, &pixels)?;
+            let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
+            brush.SetStretch(CompositionStretch::None)?;
+            brush.SetHorizontalAlignmentRatio(0.0)?;
+            brush.SetVerticalAlignmentRatio(0.0)?;
+            let index = spec.index.min(count - 1);
+            brush.SetOffset(Vector2 {
+                X: 0.0,
+                Y: -(index as f32 * frame_h as f32),
+            })?;
+            let visual = c.CreateSpriteVisual()?;
+            visual.SetOffset(Vector3 {
+                X: spec.pos.0 as f32,
+                Y: spec.pos.1 as f32,
+                Z: 0.0,
+            })?;
+            visual.SetSize(Vector2 {
+                X: w as f32,
+                Y: frame_h as f32,
+            })?;
+            visual.SetBrush(&brush)?;
+            self.content.Children()?.InsertAtTop(&visual)?;
+            Ok(FlipbookVisual {
+                visual,
+                brush,
+                _surface: surface,
+                pos: spec.pos,
+                frame_h,
+                count,
+                index,
+                key: spec.key,
+            })
+        })();
+        let fb = made?;
+        // Add the new strip before removing the old one, so there is no blank gap.
+        let prev = self.flipbook.replace(fb);
+        if let Some(prev) = prev
+            && let Ok(kids) = self.content.Children()
+        {
+            kids.Remove(&prev.visual)?;
+        }
+        Ok(())
+    }
+
+    /// Shows `index` by moving the brush offset one frame at a time.
+    /// No drawing and no upload.
+    fn show_flipbook_frame(&mut self, index: usize) -> Result<()> {
+        let Some(fb) = self.flipbook.as_mut() else {
+            return Ok(());
+        };
+        let index = index.min(fb.count - 1);
+        if index == fb.index {
+            return Ok(());
+        }
+        fb.brush.SetOffset(Vector2 {
+            X: 0.0,
+            Y: -(index as f32 * fb.frame_h as f32),
+        })?;
+        fb.index = index;
+        Ok(())
     }
 
     /// Moves or hides a GPU-springing rounded highlight pill over `content`
@@ -1341,6 +1475,8 @@ impl ComposedPanel {
             if self.gfx.recover() {
                 self.surface = None;
                 self.surface_size = (0, 0);
+                // The flipbook's pixels died with the device; the caller re-sets it.
+                let _ = self.remove_flipbook();
                 self.draw_pixels(w, h, &frame.pixels_pbgra)?;
             } else {
                 return Err(err);
@@ -1798,6 +1934,8 @@ impl ComposedPanel {
             if self.gfx.recover() {
                 self.surface = None;
                 self.surface_size = (0, 0);
+                // The flipbook's pixels died with the device; the caller re-sets it.
+                let _ = self.remove_flipbook();
                 self.draw_pixels(fw, fh, &frame.pixels_pbgra)?;
             } else {
                 return Err(err);
@@ -2074,6 +2212,7 @@ impl ComposedPanel {
         {
             let _ = kids.Remove(&prev.visual);
         }
+        let _ = self.remove_flipbook();
         let _ = self.ambient_glow.SetIsVisible(false);
         let _ = self.ambient_glow.SetOpacity(0.0);
         self.ambient_glow_visible = false;
@@ -2427,6 +2566,37 @@ impl Drop for FocusGlide {
             }
         }
     }
+}
+
+/// Stacks `frames` top-to-bottom: frame `i` starts at `y = i * frame_h`.
+/// Returns `(width, frame_h, count, pixels)`, or `None` for an empty clip or
+/// frames whose size differs from the first.
+fn stack_frames<'a>(
+    frames: impl IntoIterator<Item = &'a FrameBuffer>,
+) -> Option<(i32, i32, usize, Vec<u8>)> {
+    let mut frames = frames.into_iter();
+    let first = frames.next()?;
+    let w = i32::try_from(first.width).ok()?;
+    let h = i32::try_from(first.height).ok()?;
+    let frame_bytes = first.pixels_pbgra.len();
+    if w <= 0 || h <= 0 || frame_bytes != (w as usize * h as usize * 4) {
+        return None;
+    }
+    let mut pixels =
+        Vec::with_capacity(frame_bytes.saturating_mul(frames.size_hint().0.saturating_add(1)));
+    pixels.extend_from_slice(&first.pixels_pbgra);
+    let mut count = 1usize;
+    for frame in frames {
+        if (frame.width, frame.height, frame.pixels_pbgra.len())
+            != (first.width, first.height, frame_bytes)
+        {
+            return None;
+        }
+        pixels.extend_from_slice(&frame.pixels_pbgra);
+        count = count.checked_add(1)?;
+    }
+    h.checked_mul(i32::try_from(count).ok()?)?;
+    Some((w, h, count, pixels))
 }
 
 /// Uploads premultiplied BGRA pixels into a `CompositionDrawingSurface`.
@@ -2784,5 +2954,32 @@ mod tests {
         assert!(alpha(n / 2, n / 2) > 80, "interior should carry shadow");
         assert_eq!(alpha(0, 0), 0, "outer corner must be fully transparent");
         assert_eq!(alpha(n / 2, 0), 0, "outer top edge must be transparent");
+    }
+
+    #[test]
+    fn stack_frames_places_frame_i_at_row_i_times_height() {
+        let mut frames = Vec::new();
+        for i in 0..3u8 {
+            let mut f = FrameBuffer::default();
+            f.resize_cleared(2, 3, 1.0);
+            for px in f.pixels_pbgra.chunks_exact_mut(4) {
+                px.copy_from_slice(&[i, i, i, 255]);
+            }
+            frames.push(f);
+        }
+        let (w, h, count, pixels) = stack_frames(frames.iter()).unwrap();
+        assert_eq!((w, h, count), (2, 3, 3));
+        assert_eq!(pixels.len(), 2 * 3 * 3 * 4);
+        for (i, f) in frames.iter().enumerate() {
+            let start = i * 3 * 2 * 4;
+            assert_eq!(
+                &pixels[start..start + f.pixels_pbgra.len()],
+                &f.pixels_pbgra[..]
+            );
+        }
+        assert_eq!(stack_frames(std::iter::empty()), None);
+        let mut mismatched = FrameBuffer::default();
+        mismatched.resize_cleared(3, 3, 1.0);
+        assert_eq!(stack_frames([&frames[0], &mismatched].into_iter()), None);
     }
 }
