@@ -7,6 +7,6 @@ pub mod panel;
 pub use frame::FrameBuffer;
 pub use panel::{
     BackdropLook, ComposeThreadGuard, ComposedPanel, EdgeTouchGlow, FlipbookSpec, FocusGlide,
-    MarqueeSpec, clear_wallpaper_backdrops, configure_composed_window, content_xy, hit_test_shadow,
-    is_available, set_backdrop_look, set_wallpaper_backdrop, shadow_inset,
+    MarqueeSpec, ShapeSize, clear_wallpaper_backdrops, configure_composed_window, content_xy,
+    hit_test_shadow, is_available, set_backdrop_look, set_wallpaper_backdrop, shadow_inset,
 };

@@ -840,26 +840,23 @@ impl Island {
             let attached = placement.frame_dp.is_some();
             panel.set_shadow(!attached);
             let morph_from = self.pending_morph.take();
+            let (_, h, r) = self.size;
+            let radius_px = (r.min(h / 2) as f32) * placement.scale;
             if attached {
-                crate::runtime::log_draw_result(panel.upload_with_backdrop(
+                let from = morph_from.map(|(ow, oh, or)| termielle_compose::ShapeSize {
+                    w: (ow + 2 * FILLET_DP) as f32 * placement.scale,
+                    h: oh as f32 * placement.scale,
+                    r: or.min(oh / 2) as f32 * placement.scale,
+                });
+                crate::runtime::log_draw_result(panel.upload_attached(
                     self.hwnd,
                     &self.frame,
                     origin,
-                    0.0,
-                    false,
-                    false,
+                    FILLET_DP as f32 * placement.scale,
+                    radius_px,
+                    from,
                 ));
-                if let Some((ow, oh, _)) = morph_from {
-                    let old_px = (
-                        (ow + 2 * FILLET_DP) as f32 * placement.scale,
-                        oh as f32 * placement.scale,
-                    );
-                    let new_px = (self.frame.width as f32, self.frame.height as f32);
-                    panel.morph_attached(old_px, new_px);
-                }
             } else {
-                let (_, h, r) = self.size;
-                let radius_px = (r.min(h / 2) as f32) * placement.scale;
                 let animate_from = morph_from.map(|(ow, oh, or)| {
                     (
                         ow as f32 * placement.scale,

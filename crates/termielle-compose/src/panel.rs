@@ -497,6 +497,38 @@ struct FlipbookVisual {
     key: u64,
 }
 
+/// Size and corner radius of an island shape, in pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ShapeSize {
+    pub w: f32,
+    pub h: f32,
+    pub r: f32,
+}
+
+impl ShapeSize {
+    /// Whether `to` fits inside this shape and is smaller than it.
+    fn shrinks_to(self, to: Self) -> bool {
+        const EPS: f32 = 0.5;
+        to.w <= self.w + EPS && to.h <= self.h + EPS && (to.w < self.w - EPS || to.h < self.h - EPS)
+    }
+
+    /// The attached shape without its concave corners, as a clip at the top
+    /// centre of a picture: `x, y, w, h, r, r`. The rounded top lies above the
+    /// picture, so the edge at the bar stays square.
+    fn clip_in(self, picture_w: f32, fillet: f32) -> [f32; 6] {
+        let Self { w, h, r } = self;
+        let x = (picture_w - w) * 0.5 + fillet;
+        [x, -r, w - 2.0 * fillet, h + r, r, r]
+    }
+}
+
+/// Window size that holds the shape at its `cur`rent size around a new picture,
+/// wider by whole pixels on both sides so the picture stays sharp.
+fn shrink_canvas(cur: ShapeSize, new: (i32, i32)) -> (i32, i32) {
+    let side = ((cur.w - new.0 as f32) * 0.5).max(0.0).ceil() as i32;
+    (new.0 + 2 * side, new.1.max(cur.h.ceil() as i32))
+}
+
 /// Expression-linked GPU morph state for floating pills (adapted from Smooth's
 /// `Glass` property set). Springs `(w, h, r)` inside DWM with zero CPU frames.
 struct PillMorph {
@@ -505,6 +537,31 @@ struct PillMorph {
     h: Animated,
     r: Animated,
     settle_deadline: Option<Instant>,
+}
+
+/// Size of the island attached to the bar while it springs, in pixels, so an
+/// interrupted change goes on from where it is and as fast as it moves. The
+/// width includes the concave corner on each side.
+struct AttachedMorph {
+    w: Animated,
+    h: Animated,
+    r: Animated,
+    origin: (i32, i32),
+}
+
+impl AttachedMorph {
+    fn moving(&self, now: Instant) -> bool {
+        !(self.w.settled(now) && self.h.settled(now) && self.r.settled(now))
+    }
+}
+
+/// The attached island's bigger picture, kept below the new one while its shape
+/// shrinks to it.
+struct ShrinkTail {
+    visual: SpriteVisual,
+    clip: CompositionRoundedRectangleGeometry,
+    width: f32,
+    deadline: Instant,
 }
 
 /// Visual tree hosting one Caelestia slide-in panel on `Windows.UI.Composition`.
@@ -552,6 +609,8 @@ pub struct ComposedPanel {
     flipbook: Option<FlipbookVisual>,
     pressed: bool,
     pill_morph: Option<PillMorph>,
+    attached_morph: Option<AttachedMorph>,
+    shrink_tail: Option<ShrinkTail>,
 }
 
 impl ComposedPanel {
@@ -644,6 +703,8 @@ impl ComposedPanel {
             flipbook: None,
             pressed: false,
             pill_morph: None,
+            attached_morph: None,
+            shrink_tail: None,
         })
     }
 
@@ -681,10 +742,12 @@ impl ComposedPanel {
             Y: ay + pad,
             Z: 0.0,
         });
-        let c = &self.gfx.compositor;
-        let spring = motion.panel();
-        let _ = animate_axis(c, &self.root, h!("Scale.X"), 0.96, 1.0, 0.0, spring);
-        let _ = animate_axis(c, &self.root, h!("Scale.Y"), 0.96, 1.0, 0.0, spring);
+        if let Some(s) = motion.panel() {
+            // A push, not a jump to a smaller size: about 4% at its deepest.
+            let push = -0.1 * s.omega;
+            let _ = spring_kick(&self.root, h!("Scale.X"), 1.0, push, s);
+            let _ = spring_kick(&self.root, h!("Scale.Y"), 1.0, push, s);
+        }
         let _ = fade_from(&self.content, Some(0.55), 1.0, motion.content_in());
     }
 
@@ -1379,11 +1442,37 @@ impl ComposedPanel {
         activate_show: bool,
         allow_live_backdrop: bool,
     ) -> Result<()> {
+        let canvas = (frame.width as i32, frame.height as i32);
+        self.upload_on_canvas(
+            hwnd,
+            frame,
+            origin,
+            canvas,
+            radius_px,
+            activate_show,
+            allow_live_backdrop,
+        )
+    }
+
+    /// The upload itself. A `canvas` larger than the frame makes the window that
+    /// large, with the frame at its top centre and still at `origin` on screen.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_on_canvas(
+        &mut self,
+        hwnd: HWND,
+        frame: &FrameBuffer,
+        origin: (i32, i32),
+        canvas: (i32, i32),
+        radius_px: f32,
+        activate_show: bool,
+        allow_live_backdrop: bool,
+    ) -> Result<()> {
         let w = frame.width as i32;
         let h = frame.height as i32;
         if w <= 0 || h <= 0 || frame.pixels_pbgra.len() != (w as usize * h as usize * 4) {
             return Ok(());
         }
+        let dx = (canvas.0 - w) / 2;
         let size = Vector2 {
             X: w as f32,
             Y: h as f32,
@@ -1425,12 +1514,12 @@ impl ComposedPanel {
             }
         }
         let root_size = Vector2 {
-            X: (w + pad * 2) as f32,
-            Y: (h + pad * 2) as f32,
+            X: (canvas.0 + pad * 2) as f32,
+            Y: (canvas.1 + pad * 2) as f32,
         };
         self.root.SetSize(root_size)?;
         self.body.SetOffset(Vector3 {
-            X: pad_f,
+            X: pad_f + dx as f32,
             Y: pad_f,
             Z: 0.0,
         })?;
@@ -1475,23 +1564,13 @@ impl ComposedPanel {
         }
 
         self.sync_backdrop(allow_live_backdrop, origin, size)?;
-        if let Err(err) = self.draw_pixels(w, h, &frame.pixels_pbgra) {
-            if self.gfx.recover() {
-                self.surface = None;
-                self.surface_size = (0, 0);
-                // The flipbook's pixels died with the device; the caller re-sets it.
-                let _ = self.remove_flipbook();
-                self.draw_pixels(w, h, &frame.pixels_pbgra)?;
-            } else {
-                return Err(err);
-            }
-        }
+        self.draw_or_recover(w, h, &frame.pixels_pbgra)?;
 
         let rect = RECT {
-            left: origin.0 - pad,
+            left: origin.0 - dx - pad,
             top: origin.1 - pad,
-            right: origin.0 + w + pad,
-            bottom: origin.1 + h + pad,
+            right: origin.0 - dx + canvas.0 + pad,
+            bottom: origin.1 + canvas.1 + pad,
         };
         if self.last_window_rect != Some(rect) {
             let mut flags = SWP_SHOWWINDOW;
@@ -1504,8 +1583,8 @@ impl ComposedPanel {
                     Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
                     rect.left,
                     rect.top,
-                    w + pad * 2,
-                    h + pad * 2,
+                    canvas.0 + pad * 2,
+                    canvas.1 + pad * 2,
                     flags,
                 );
             }
@@ -1715,6 +1794,21 @@ impl ComposedPanel {
         Ok(())
     }
 
+    /// Draws the frame, once more on a new device if the old one was lost.
+    fn draw_or_recover(&mut self, w: i32, h: i32, pixels: &[u8]) -> Result<()> {
+        let Err(err) = self.draw_pixels(w, h, pixels) else {
+            return Ok(());
+        };
+        if !self.gfx.recover() {
+            return Err(err);
+        }
+        self.surface = None;
+        self.surface_size = (0, 0);
+        // The flipbook's pixels died with the device; the caller re-sets it.
+        let _ = self.remove_flipbook();
+        self.draw_pixels(w, h, pixels)
+    }
+
     fn draw_pixels(&mut self, w: i32, h: i32, pixels: &[u8]) -> Result<()> {
         if self.surface.is_none() {
             let s = self.gfx.surfaces.CreateDrawingSurface(
@@ -1823,6 +1917,8 @@ impl ComposedPanel {
         if target_w <= 0.0 || target_h <= 0.0 {
             return Ok(());
         }
+        self.drop_shrink_tail();
+        self.attached_morph = None;
         let now = Instant::now();
         if self.pill_morph.is_none() {
             let c = &self.gfx.compositor;
@@ -1934,17 +2030,7 @@ impl ComposedPanel {
         self.sync_backdrop(allow_live_backdrop, origin, canvas_size)?;
         let fw = frame.width as i32;
         let fh = frame.height as i32;
-        if let Err(err) = self.draw_pixels(fw, fh, &frame.pixels_pbgra) {
-            if self.gfx.recover() {
-                self.surface = None;
-                self.surface_size = (0, 0);
-                // The flipbook's pixels died with the device; the caller re-sets it.
-                let _ = self.remove_flipbook();
-                self.draw_pixels(fw, fh, &frame.pixels_pbgra)?;
-            } else {
-                return Err(err);
-            }
-        }
+        self.draw_or_recover(fw, fh, &frame.pixels_pbgra)?;
         let root_size = Vector2 {
             X: canvas_w + pad_f * 2.0,
             Y: canvas_h + pad_f * 2.0,
@@ -2049,17 +2135,26 @@ impl ComposedPanel {
         Ok(())
     }
 
-    /// True while a shrinking floating island needs one settle tick to compact
+    /// True while a shrinking island needs one settle tick to compact
     /// its HWND once the DWM spring lands.
     pub fn needs_morph_settle(&self) -> bool {
         self.pill_morph
             .as_ref()
             .is_some_and(|m| m.settle_deadline.is_some())
+            || self.shrink_tail.is_some()
     }
 
     /// Returns `true` once the shrink spring has landed and the caller should
     /// re-upload at the compact final size.
     pub fn check_morph_settled(&mut self) -> bool {
+        if let Some(tail) = self.shrink_tail.as_ref() {
+            if Instant::now() < tail.deadline {
+                return false;
+            }
+            self.drop_shrink_tail();
+            self.attached_morph = None;
+            return true;
+        }
         let Some(m) = self.pill_morph.as_mut() else {
             return false;
         };
@@ -2071,51 +2166,170 @@ impl ComposedPanel {
         }
     }
 
-    /// Plays an unstretched top-center anchored reveal/tuck + content crossfade
-    /// for a frame-attached island (keeping text and concave top fillets crisp).
-    pub fn morph_attached(&mut self, old_px: (f32, f32), new_px: (f32, f32)) {
+    /// Shows the island attached to the bar. `from` is the size it had, when
+    /// that changes; `fillet_px` is the width of the concave corner on each side.
+    ///
+    /// Growing, a clip opens over the new picture. Shrinking, the old picture
+    /// stays below the new one and its shape shrinks to it, so the window keeps
+    /// the old size until [`Self::check_morph_settled`].
+    pub fn upload_attached(
+        &mut self,
+        hwnd: HWND,
+        frame: &FrameBuffer,
+        origin: (i32, i32),
+        fillet_px: f32,
+        radius_px: f32,
+        from: Option<ShapeSize>,
+    ) -> Result<()> {
+        let now = Instant::now();
+        let size = (frame.width as i32, frame.height as i32);
+        let new = ShapeSize {
+            w: frame.width as f32,
+            h: frame.height as f32,
+            r: radius_px,
+        };
         let motion = current_motion();
-        if motion.reduced {
-            return;
+        let moving = self.attached_morph.take().filter(|m| m.moving(now));
+
+        let Some(old) = from.filter(|_| !motion.reduced) else {
+            if let Some(m) = moving {
+                if from.is_none() && m.origin == origin && self.surface_size == size {
+                    // Only the content changed: let the shape finish its move.
+                    self.attached_morph = Some(m);
+                    return self.draw_or_recover(size.0, size.1, &frame.pixels_pbgra);
+                }
+                self.spring_clip(new, new, ShapeSize::default(), None)?;
+            }
+            self.drop_shrink_tail();
+            return self.upload_on_canvas(hwnd, frame, origin, size, 0.0, false, false);
+        };
+
+        if moving.is_none() {
+            // Left over from a move that ended before its settle tick came.
+            self.drop_shrink_tail();
         }
-        let growing = new_px.0 > old_px.0 + 0.5 || new_px.1 > old_px.1 + 0.5;
-        let c = &self.gfx.compositor;
-        if growing {
-            let start_w = old_px.0.clamp(1.0, new_px.0.max(1.0));
-            let start_h = old_px.1.clamp(1.0, new_px.1.max(1.0));
-            let start_x = (new_px.0 - start_w) * 0.5;
-            let spring = motion.panel();
-            let _ = animate_obj_axis(c, &self.clip_geo, h!("Offset.X"), start_x, 0.0, 0.0, spring);
-            let _ = animate_obj_axis(
-                c,
-                &self.clip_geo,
-                h!("Size.X"),
-                start_w,
-                new_px.0,
-                0.0,
-                spring,
-            );
-            let _ = animate_obj_axis(
-                c,
-                &self.clip_geo,
-                h!("Size.Y"),
-                start_h,
-                new_px.1,
-                0.0,
-                spring,
-            );
+        let mut m = moving.unwrap_or_else(|| AttachedMorph {
+            w: Animated::new(old.w),
+            h: Animated::new(old.h),
+            r: Animated::new(old.r),
+            origin,
+        });
+        m.origin = origin;
+        let ((w, vw), (h, vh), (r, vr)) = (m.w.at(now), m.h.at(now), m.r.at(now));
+        let cur = ShapeSize { w, h, r };
+        let speed = ShapeSize {
+            w: vw,
+            h: vh,
+            r: vr,
+        };
+        let shrinking = cur.shrinks_to(new);
+        let spring = if shrinking {
+            motion.retreat()
         } else {
-            let _ = animate_obj_axis(
-                c,
-                &self.content,
-                h!("Offset.Y"),
-                -6.0,
-                0.0,
-                0.0,
-                motion.retreat(),
-            );
+            motion.panel()
+        };
+        m.w.go(now, new.w, spring);
+        m.h.go(now, new.h, spring);
+        m.r.go(now, new.r, spring);
+
+        if shrinking {
+            self.keep_shrink_tail()?;
+            let canvas = shrink_canvas(cur, size);
+            self.upload_on_canvas(hwnd, frame, origin, canvas, 0.0, false, false)?;
+            self.spring_clip(new, new, ShapeSize::default(), None)?;
+            if let Some(tail) = self.shrink_tail.as_mut() {
+                tail.deadline = now + m.w.left(now, 0.5).max(m.h.left(now, 0.5));
+                tail.visual.SetOffset(Vector3 {
+                    X: ((canvas.0 as f32 - tail.width) * 0.5).round(),
+                    Y: 0.0,
+                    Z: 0.0,
+                })?;
+                let from = cur.clip_in(tail.width, fillet_px);
+                let to = new.clip_in(tail.width, fillet_px);
+                let v = [-vw * 0.5, -vr, vw, vh + vr, vr, vr];
+                for (i, prop) in [
+                    h!("Offset.X"),
+                    h!("Offset.Y"),
+                    h!("Size.X"),
+                    h!("Size.Y"),
+                    h!("CornerRadius.X"),
+                    h!("CornerRadius.Y"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let c = &self.gfx.compositor;
+                    animate_obj_axis(c, &tail.clip, prop, from[i], to[i], v[i], spring)?;
+                }
+            }
+        } else {
+            self.drop_shrink_tail();
+            self.upload_on_canvas(hwnd, frame, origin, size, 0.0, false, false)?;
+            self.spring_clip(cur, new, speed, spring)?;
         }
-        let _ = fade_from(&self.content, Some(0.35), 1.0, motion.content_in());
+        self.attached_morph = Some(m);
+        fade_from(&self.content, Some(0.35), 1.0, motion.content_in())
+    }
+
+    /// Moves the panel's own clip, centred over a picture of size `to`. The
+    /// picture ends there, so an axis that would start larger starts at rest.
+    fn spring_clip(
+        &self,
+        from: ShapeSize,
+        to: ShapeSize,
+        speed: ShapeSize,
+        spring: Option<Spring>,
+    ) -> Result<()> {
+        let c = &self.gfx.compositor;
+        let start = |from: f32, to: f32, v: f32| if from > to { (to, 0.0) } else { (from, v) };
+        let (w, vw) = start(from.w, to.w, speed.w);
+        let (h, vh) = start(from.h, to.h, speed.h);
+        let x = (to.w - w) * 0.5;
+        let geo = &self.clip_geo;
+        animate_obj_axis(c, geo, h!("Offset.X"), x, 0.0, -vw * 0.5, spring)?;
+        animate_obj_axis(c, geo, h!("Size.X"), w, to.w, vw, spring)?;
+        animate_obj_axis(c, geo, h!("Size.Y"), h, to.h, vh, spring)
+    }
+
+    /// Moves the picture on screen below the body. During a shrink the one
+    /// already there stays, because it is the larger.
+    fn keep_shrink_tail(&mut self) -> Result<()> {
+        if self.shrink_tail.is_some() {
+            return Ok(());
+        }
+        let Some(surface) = self.surface.take() else {
+            return Ok(());
+        };
+        let (w, h) = std::mem::take(&mut self.surface_size);
+        let c = &self.gfx.compositor;
+        let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
+        brush.SetStretch(CompositionStretch::None)?;
+        brush.SetHorizontalAlignmentRatio(0.0)?;
+        brush.SetVerticalAlignmentRatio(0.0)?;
+        let visual = c.CreateSpriteVisual()?;
+        visual.SetSize(Vector2 {
+            X: w as f32,
+            Y: h as f32,
+        })?;
+        visual.SetBrush(&brush)?;
+        let clip = c.CreateRoundedRectangleGeometry()?;
+        visual.SetClip(&c.CreateGeometricClipWithGeometry(&clip)?)?;
+        self.root.Children()?.InsertBelow(&visual, &self.body)?;
+        self.shrink_tail = Some(ShrinkTail {
+            visual,
+            clip,
+            width: w as f32,
+            deadline: Instant::now(),
+        });
+        Ok(())
+    }
+
+    fn drop_shrink_tail(&mut self) {
+        if let Some(tail) = self.shrink_tail.take()
+            && let Ok(kids) = self.root.Children()
+        {
+            let _ = kids.Remove(&tail.visual);
+        }
     }
 
     /// Updates a soft radial ambient glow behind the panel (used by the Dynamic
@@ -2245,6 +2459,8 @@ impl ComposedPanel {
         if let Some(m) = self.pill_morph.as_mut() {
             m.settle_deadline = None;
         }
+        self.drop_shrink_tail();
+        self.attached_morph = None;
         self.surface = None;
         self.surface_size = (0, 0);
         self.backdrop_key = None;
@@ -2806,11 +3022,34 @@ fn drive_prop(
 
 fn spring_to(obj: &impl Interface, prop: &HSTRING, to: f32, s: Spring) -> Result<()> {
     let obj: windows::UI::Composition::CompositionObject = obj.cast()?;
+    obj.StartAnimation(prop, &spring_from_here(&obj, to, s)?)
+}
+
+/// Like [`spring_to`], but pushed off at `velocity` per second.
+fn spring_kick(
+    obj: &impl Interface,
+    prop: &HSTRING,
+    to: f32,
+    velocity: f32,
+    s: Spring,
+) -> Result<()> {
+    let obj: windows::UI::Composition::CompositionObject = obj.cast()?;
+    let a = spring_from_here(&obj, to, s)?;
+    a.SetInitialVelocity(velocity)?;
+    obj.StartAnimation(prop, &a)
+}
+
+/// A spring without a start value, which begins wherever the property is.
+fn spring_from_here(
+    obj: &windows::UI::Composition::CompositionObject,
+    to: f32,
+    s: Spring,
+) -> Result<windows::UI::Composition::SpringScalarNaturalMotionAnimation> {
     let a = obj.Compositor()?.CreateSpringScalarAnimation()?;
     a.SetDampingRatio(s.zeta)?;
     a.SetPeriod(span(s.period()))?;
     a.SetFinalValue(&single(to)?)?;
-    obj.StartAnimation(prop, &a)
+    Ok(a)
 }
 
 fn animate_axis(
@@ -3004,5 +3243,47 @@ mod tests {
         let mut mismatched = FrameBuffer::default();
         mismatched.resize_cleared(3, 3, 1.0);
         assert_eq!(stack_frames([&frames[0], &mismatched].into_iter()), None);
+    }
+}
+
+#[cfg(test)]
+mod attached_morph_tests {
+    use super::{ShapeSize, shrink_canvas};
+
+    fn shape(w: f32, h: f32, r: f32) -> ShapeSize {
+        ShapeSize { w, h, r }
+    }
+
+    #[test]
+    fn an_interrupted_shrink_goes_by_the_size_on_screen() {
+        let (alert, clock, media) = (
+            shape(380.0, 58.0, 22.0),
+            shape(108.0, 30.0, 15.0),
+            shape(260.0, 30.0, 15.0),
+        );
+        assert!(alert.shrinks_to(clock));
+        assert!(!clock.shrinks_to(alert));
+        assert!(!clock.shrinks_to(clock));
+        // Alert to clock, stopped on the way by a song.
+        assert!(shape(300.0, 45.0, 19.0).shrinks_to(media), "still larger");
+        assert!(!shape(180.0, 36.0, 17.0).shrinks_to(media), "has to grow");
+    }
+
+    #[test]
+    fn the_old_picture_shrinks_onto_the_new_one() {
+        let (old, new) = (shape(380.0, 58.0, 22.0), shape(108.0, 30.0, 15.0));
+        assert_eq!(
+            old.clip_in(380.0, 10.0),
+            [10.0, -22.0, 360.0, 80.0, 22.0, 22.0]
+        );
+        // Ends centred, as large as the new shape between its corners.
+        assert_eq!(
+            new.clip_in(380.0, 10.0),
+            [146.0, -15.0, 88.0, 45.0, 15.0, 15.0]
+        );
+        assert_eq!(shrink_canvas(old, (108, 30)), (380, 58));
+        let odd = shrink_canvas(shape(200.3, 40.2, 18.0), (109, 30));
+        assert_eq!(odd, (201, 41));
+        assert_eq!((odd.0 - 109) % 2, 0, "whole pixels on both sides");
     }
 }
