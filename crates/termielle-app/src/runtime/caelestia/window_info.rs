@@ -341,7 +341,14 @@ impl WindowInfoDrawer {
             rows.push(("Fullscreen", yes_no(fullscreen).to_owned()));
         }
         let workspaces: Vec<u8> = if client.is_some() {
-            wm_snap.workspaces.iter().map(|w| w.id).take(9).collect()
+            let group = termielle_wm::group_offset(wm_snap.active_workspace);
+            wm_snap
+                .workspaces
+                .iter()
+                .map(|w| w.id)
+                .filter(|&id| termielle_wm::group_offset(id) == group)
+                .take(9)
+                .collect()
         } else {
             Vec::new()
         };

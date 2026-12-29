@@ -105,7 +105,16 @@ pub(crate) enum WmCommand {
     Ungroup,
     CycleGroup(i8),
     ToggleFloat,
+    /// Caelestia's `wsaction`; see [`BindAction::GroupedWorkspace`].
+    GroupedWorkspace {
+        n: u8,
+        group: bool,
+        carry: Option<bool>,
+    },
     CenterWindow,
+    ResizeExact(u8, u8),
+    /// Several binds on one chord, run in order.
+    Sequence(Vec<WmCommand>),
     Pin,
     ToggleMonocle,
     ToggleSplit,
@@ -121,6 +130,7 @@ pub(crate) enum WmCommand {
     ToggleDashboard,
     ToggleSession,
     Lock,
+    Sleep,
     ToggleSidebar,
     ClearNotifs,
     MediaToggle,
@@ -425,7 +435,11 @@ fn spawn_wm_thread(initial_cfg: WmConfig) -> windows::core::Result<MessageThread
 
         let display_watch = create_display_watch_window();
         let mut border = ActiveBorder::new().ok();
-        let mut mouse_hook = AltMouseHook::new(initial_cfg.alt_mouse_drag, &initial_cfg.modifier);
+        let mut mouse_hook = AltMouseHook::new(
+            initial_cfg.alt_mouse_drag,
+            &initial_cfg.modifier,
+            &initial_cfg.keybinds,
+        );
         let mut runtime = WmRuntime::new(initial_cfg);
         let hotkey_hook = HotkeyHook::spawn(&runtime.config);
 
@@ -449,9 +463,14 @@ fn spawn_wm_thread(initial_cfg: WmConfig) -> windows::core::Result<MessageThread
                                 {
                                     hotkeys_changed = true;
                                 }
-                                mouse_hook.configure(next.alt_mouse_drag, &next.modifier);
+                                mouse_hook.configure(
+                                    next.alt_mouse_drag,
+                                    &next.modifier,
+                                    &next.keybinds,
+                                );
                             }
                             runtime.handle_command(cmd, &mut border);
+                            runtime.just_resized = None;
                         }
                         if hotkeys_changed {
                             hotkey_hook.reconfigure(&runtime.config);
@@ -518,6 +537,8 @@ struct WmRuntime {
     leaving: HashSet<isize>,
     /// What each monitor showed before the workspace switch being applied.
     before_switch: Option<Vec<MonitorSnapshot>>,
+    /// The window the previous command of a sequence resized, with its new place.
+    just_resized: Option<(WindowId, Rect)>,
     own_pid: u32,
 }
 
@@ -534,6 +555,7 @@ impl WmRuntime {
             slide_id: 0,
             leaving: HashSet::new(),
             before_switch: None,
+            just_resized: None,
             own_pid: unsafe { GetCurrentProcessId() },
         }
     }
@@ -725,7 +747,28 @@ impl WmRuntime {
 
     fn handle_command(&mut self, cmd: WmCommand, border: &mut Option<ActiveBorder>) {
         let mut focus_target: Option<WindowId> = None;
+        // A resize lands a moment later, so a `centerwindow` right after it
+        // can't read the new size from the window.
+        let just_resized = self.just_resized.take();
+        let cmd = match cmd {
+            WmCommand::Sequence(cmds) => {
+                for cmd in cmds {
+                    self.handle_command(cmd, border);
+                }
+                return;
+            }
+            WmCommand::GroupedWorkspace { n, group, carry } => {
+                let target = self.wm.grouped_workspace(n, group);
+                match carry {
+                    None => WmCommand::SwitchWorkspace(target),
+                    Some(follow) => WmCommand::MoveToWorkspace { target, follow },
+                }
+            }
+            cmd => cmd,
+        };
         let changed = match cmd {
+            // Replaced above.
+            WmCommand::Sequence(_) | WmCommand::GroupedWorkspace { .. } => false,
             WmCommand::SwitchWorkspace(ws) => {
                 let before = self.wm.monitors_snapshot();
                 let ok = self.wm.switch_workspace(ws);
@@ -855,7 +898,12 @@ impl WmRuntime {
             }
             WmCommand::CenterWindow => {
                 let focused = self.wm.focused_window();
-                let current = focused.and_then(|w| current_visible_rect(HWND(w.0 as *mut c_void)));
+                let current = just_resized
+                    .filter(|&(w, _)| Some(w) == focused)
+                    .map(|(_, rect)| rect)
+                    .or_else(|| {
+                        focused.and_then(|w| current_visible_rect(HWND(w.0 as *mut c_void)))
+                    });
                 match self.wm.center_floating(focused, current) {
                     Some((window, rect)) => {
                         apply_placements(&[termielle_wm::snapshot::WindowPlacement {
@@ -866,6 +914,17 @@ impl WmRuntime {
                     }
                     None => false,
                 }
+            }
+            WmCommand::ResizeExact(w, h) => {
+                let current = self
+                    .wm
+                    .focused_window()
+                    .and_then(|w| current_visible_rect(HWND(w.0 as *mut c_void)));
+                self.just_resized = self.wm.resize_floating(current, (w, h));
+                if let Some((window, rect)) = self.just_resized {
+                    apply_placements(&[termielle_wm::snapshot::WindowPlacement { window, rect }]);
+                }
+                self.just_resized.is_some()
             }
             WmCommand::Pin => self.wm.toggle_pin(None),
             WmCommand::ToggleMonocle => self.wm.toggle_monocle(),
@@ -925,6 +984,10 @@ impl WmRuntime {
             }
             WmCommand::Lock => {
                 crate::runtime::caelestia::lock_screen();
+                false
+            }
+            WmCommand::Sleep => {
+                crate::bar::shell::activate(crate::bar::shell::ShellAction::Sleep);
                 false
             }
             WmCommand::ToggleSidebar => {
@@ -1535,7 +1598,13 @@ pub(super) fn bind_action_to_cmd(action: &BindAction) -> WmCommand {
             delta: *delta,
             follow: false,
         },
+        BindAction::GroupedWorkspace { n, group, carry } => WmCommand::GroupedWorkspace {
+            n: *n,
+            group: *group,
+            carry: *carry,
+        },
         BindAction::CenterWindow => WmCommand::CenterWindow,
+        BindAction::ResizeExact(w, h) => WmCommand::ResizeExact(*w, *h),
         BindAction::Pin => WmCommand::Pin,
         BindAction::ToggleSpecialWorkspace(name) => WmCommand::ToggleSpecialWorkspace(name.clone()),
         BindAction::MoveToSpecialWorkspace(name) => WmCommand::MoveToSpecialWorkspace(name.clone()),
@@ -1560,6 +1629,8 @@ pub(super) fn bind_action_to_cmd(action: &BindAction) -> WmCommand {
         BindAction::ToggleDashboard => WmCommand::ToggleDashboard,
         BindAction::ToggleSession => WmCommand::ToggleSession,
         BindAction::Lock => WmCommand::Lock,
+        BindAction::Sleep => WmCommand::Sleep,
+        BindAction::OpenClipboard => WmCommand::OpenClipboard,
         BindAction::ToggleSidebar => WmCommand::ToggleSidebar,
         BindAction::ClearNotifs => WmCommand::ClearNotifs,
         BindAction::MediaToggle => WmCommand::MediaToggle,

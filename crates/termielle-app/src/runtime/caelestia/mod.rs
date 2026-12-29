@@ -395,7 +395,8 @@ struct MonitorChrome {
 }
 
 /// `wm` as the bar on `monitor` shows it: that monitor's workspace is the
-/// active one, and a shown scratchpad appears only on the focused monitor.
+/// active one, only that workspace's group is listed, and a shown scratchpad
+/// appears only on the focused monitor.
 fn monitor_view(wm: &WmSnapshot, monitor: Option<&MonitorSnapshot>) -> WmSnapshot {
     let mut view = wm.clone();
     if let Some(m) = monitor {
@@ -407,6 +408,9 @@ fn monitor_view(wm: &WmSnapshot, monitor: Option<&MonitorSnapshot>) -> WmSnapsho
             view.active_special_workspace = None;
         }
     }
+    let group = termielle_wm::group_offset(view.active_workspace);
+    view.workspaces
+        .retain(|ws| termielle_wm::group_offset(ws.id) == group);
     view
 }
 

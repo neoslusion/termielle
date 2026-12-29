@@ -4,8 +4,9 @@
 //! Uses a single `WH_MOUSE_LL` hook that fast-paths immediately when `Alt` is
 //! not pressed (zero overhead during normal desktop use).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
+use termielle_wm::dotfiles::Keybind;
 use termielle_wm::snapshot::WindowId;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -18,7 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WindowFromPoint,
 };
 
-use super::{WmCommand, dispatch};
+use super::hotkeys::{ModMask, live_modifier_mask};
+use super::{WmCommand, bind_action_to_cmd, dispatch};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DragKind {
@@ -59,10 +61,54 @@ impl ModSpec {
     }
 }
 
+/// One notch of a mouse wheel. Touchpads and smooth wheels send smaller steps.
+const NOTCH: i32 = 120;
+
 thread_local! {
+    /// The dotfiles' wheel binds: modifiers, whether it scrolls down, action.
+    static WHEEL_BINDS: RefCell<Vec<(ModMask, bool, WmCommand)>> = const { RefCell::new(Vec::new()) };
+    /// Scrolling not yet worth a full notch.
+    static WHEEL_REST: Cell<i32> = const { Cell::new(0) };
     static DRAG_STATE: RefCell<Option<ActiveDrag>> = const { RefCell::new(None) };
     static MOUSE_ENABLED: RefCell<bool> = const { RefCell::new(false) };
     static MOUSE_MOD: RefCell<ModSpec> = const { RefCell::new(ModSpec { ctrl: false, alt: false, win: true }) };
+}
+
+fn wheel_command(held: ModMask, down: bool) -> Option<WmCommand> {
+    if held == ModMask::NONE {
+        return None;
+    }
+    WHEEL_BINDS.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|(mods, d, _)| *mods == held && *d == down)
+            .map(|(_, _, cmd)| cmd.clone())
+    })
+}
+
+/// The wheel binds in `keybinds`, and workspace stepping on the main modifier
+/// when the dotfiles don't use the wheel there.
+fn wheel_binds(modifier: &str, keybinds: &[Keybind]) -> Vec<(ModMask, bool, WmCommand)> {
+    let mut binds: Vec<(ModMask, bool, WmCommand)> = Vec::new();
+    for kb in keybinds {
+        let down = match kb.key.to_ascii_lowercase().as_str() {
+            "mouse_down" => true,
+            "mouse_up" => false,
+            _ => continue,
+        };
+        let mods = ModMask::of_bind(kb);
+        let cmd = bind_action_to_cmd(&kb.action);
+        match binds.iter_mut().find(|b| b.0 == mods && b.1 == down) {
+            Some(bind) => bind.2 = WmCommand::Sequence(vec![bind.2.clone(), cmd]),
+            None => binds.push((mods, down, cmd)),
+        }
+    }
+    let base = ModMask::parse(modifier);
+    if !binds.iter().any(|b| b.0 == base) {
+        binds.push((base, true, WmCommand::SwitchWorkspaceRelative(1)));
+        binds.push((base, false, WmCommand::SwitchWorkspaceRelative(-1)));
+    }
+    binds
 }
 
 fn drag_modifier_held() -> bool {
@@ -108,14 +154,22 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     let pt = info.pt;
 
     match msg {
-        WM_MOUSEWHEEL if drag_modifier_held() => {
-            let delta = (info.mouseData >> 16) as i16;
-            if delta != 0 {
-                // Upstream `Super + mouse_down / mouse_up`: switch workspace -1 / +1.
-                let step = if delta > 0 { -1 } else { 1 };
+        WM_MOUSEWHEEL => {
+            let delta = i32::from((info.mouseData >> 16) as i16);
+            // Hyprland's `mouse_down` is scrolling down, a negative step here.
+            if let Some(cmd) = wheel_command(live_modifier_mask(), delta < 0) {
                 super::hotkeys::notify_super_interrupted();
-                super::hotkeys::inject_menu_mask_key();
-                let _ = dispatch(WmCommand::SwitchWorkspaceRelative(step));
+                let rest = WHEEL_REST.get();
+                let total = if rest.signum() == -delta.signum() {
+                    delta
+                } else {
+                    rest + delta
+                };
+                WHEEL_REST.set(total % NOTCH);
+                if total.abs() >= NOTCH {
+                    super::hotkeys::inject_menu_mask_key();
+                    let _ = dispatch(cmd);
+                }
                 return LRESULT(1);
             }
         }
@@ -228,13 +282,14 @@ pub(crate) struct AltMouseHook {
 }
 
 impl AltMouseHook {
-    pub(crate) fn new(enabled: bool, modifier: &str) -> Self {
+    pub(crate) fn new(enabled: bool, modifier: &str, keybinds: &[Keybind]) -> Self {
         let mut s = Self { hook: None };
-        s.configure(enabled, modifier);
+        s.configure(enabled, modifier, keybinds);
         s
     }
 
-    pub(crate) fn configure(&mut self, enabled: bool, modifier: &str) {
+    pub(crate) fn configure(&mut self, enabled: bool, modifier: &str, keybinds: &[Keybind]) {
+        WHEEL_BINDS.with(|c| *c.borrow_mut() = wheel_binds(modifier, keybinds));
         MOUSE_MOD.with(|c| *c.borrow_mut() = ModSpec::from_str(modifier));
         MOUSE_ENABLED.with(|c| *c.borrow_mut() = enabled);
         if enabled && self.hook.is_none() {
@@ -261,5 +316,41 @@ impl Drop for AltMouseHook {
     fn drop(&mut self) {
         MOUSE_ENABLED.with(|c| *c.borrow_mut() = false);
         self.uninstall();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use termielle_wm::dotfiles::BindAction;
+
+    #[test]
+    fn dotfile_wheel_binds_replace_the_default_steps() {
+        let bind = |modifiers: &str, key: &str, action| Keybind {
+            modifiers: modifiers.into(),
+            key: key.into(),
+            action,
+            repeat: false,
+        };
+        let keybinds = [
+            bind("Win", "mouse_down", BindAction::WorkspaceRelative(-1)),
+            bind("Win+Ctrl", "mouse_up", BindAction::WorkspaceRelative(10)),
+            bind("Win", "Q", BindAction::CloseActive),
+        ];
+        WHEEL_BINDS.with(|c| *c.borrow_mut() = wheel_binds("Win", &keybinds));
+        let step = |mods, down| match wheel_command(mods, down) {
+            Some(WmCommand::SwitchWorkspaceRelative(n)) => Some(n),
+            _ => None,
+        };
+        assert_eq!(step(ModMask::WIN, true), Some(-1), "from the dotfiles");
+        assert_eq!(step(ModMask::WIN, false), None, "not bound there");
+        let ctrl_win = ModMask::WIN.union(ModMask::CTRL);
+        assert_eq!(step(ctrl_win, false), Some(10));
+        assert_eq!(step(ctrl_win, true), None);
+        assert_eq!(step(ModMask::NONE, true), None);
+
+        WHEEL_BINDS.with(|c| *c.borrow_mut() = wheel_binds("Win", &[]));
+        assert_eq!(step(ModMask::WIN, true), Some(1), "the default");
+        assert_eq!(step(ModMask::WIN, false), Some(-1), "the default");
     }
 }

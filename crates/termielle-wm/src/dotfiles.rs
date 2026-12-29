@@ -43,8 +43,18 @@ pub enum BindAction {
     /// `movetoworkspacesilent N`: moves the window but stays on this workspace.
     MoveToWorkspaceSilent(u8),
     MoveToWorkspaceRelativeSilent(i8),
+    /// Caelestia's `wsaction`: workspace `n` of the current group, or with
+    /// `group` the same position in group `n`. `carry` takes the focused window
+    /// along; `Some(false)` sends it and stays here.
+    GroupedWorkspace {
+        n: u8,
+        group: bool,
+        carry: Option<bool>,
+    },
     /// `centerwindow`: centres the focused floating window.
     CenterWindow,
+    /// `resizeactive exact W% H%`: a floating window's share of its monitor.
+    ResizeExact(u8, u8),
     /// `pin`: keeps the focused floating window on every workspace.
     Pin,
     ToggleSpecialWorkspace(String),
@@ -74,6 +84,10 @@ pub enum BindAction {
     ToggleSession,
     /// Lock the PC, through the shell's lock screen.
     Lock,
+    /// Put the PC to sleep.
+    Sleep,
+    /// The launcher's clipboard history.
+    OpenClipboard,
     ToggleSidebar,
     ClearNotifs,
     MediaToggle,
@@ -363,6 +377,9 @@ pub struct DotfileImport {
     pub modifier: Option<String>,
     pub rules: Vec<WindowRule>,
     pub keybinds: Vec<Keybind>,
+    /// The chord each bind has in the dotfiles, by the keys it has here.
+    #[serde(skip)]
+    written_chords: HashMap<(String, String), (String, String)>,
     pub exec_once: Vec<String>,
     pub scheme: Option<ImportedScheme>,
     /// Human-readable warnings for unmapped or skipped directives.
@@ -730,7 +747,7 @@ fn parse_hyprland_into(
             ("", "submap") if matches!(val.as_str(), "reset" | "global") => {}
             ("", kw) if kw.starts_with("bind") => {
                 match parse_hypr_bind(&val, opts, BindFlags::parse(&kw[4..])) {
-                    Ok(Some(bind)) => push_unique_keybind(&mut out.keybinds, bind),
+                    Ok(Some(bind)) => skip = add_keybind(out, &val, bind),
                     Ok(None) => {}
                     Err(why) => skip = Some(why),
                 }
@@ -871,7 +888,7 @@ pub fn parse_caelestia_shell_str(json: &str) -> Result<DotfileImport, String> {
             .pointer("/workspaces/shown")
             .and_then(serde_json::Value::as_u64)
         {
-            out.workspace_count = Some((shown as u8).clamp(1, crate::MAX_WORKSPACES));
+            out.workspace_count = Some((shown as u8).clamp(1, crate::WORKSPACE_GROUP));
         }
         // `bar.statusIcons`: a list of `{ id, enabled }`. Older configs used
         // `bar.status.show*` flags.
@@ -1544,17 +1561,44 @@ fn bgra_to_hypr_rgba(bgra: [u8; 4]) -> String {
     )
 }
 
+/// Adds a bind. Two in a row on one chord both run, as in Hyprland (Caelestia
+/// resizes and then centres). One further down (e.g. in `hypr-user.conf`)
+/// replaces the earlier ones: people expect their file to win.
 fn push_unique_keybind(list: &mut Vec<Keybind>, bind: Keybind) {
     let chord = canonical_chord(&bind.modifiers, &bind.key);
-    if let Some(existing) = list
-        .iter_mut()
-        .find(|existing| canonical_chord(&existing.modifiers, &existing.key) == chord)
-    {
-        // Later binds (e.g. `hypr-user.conf` user overrides) replace earlier defaults, matching Hyprland.
-        *existing = bind;
-    } else {
+    let same = |b: &Keybind| canonical_chord(&b.modifiers, &b.key) == chord;
+    if !list.last().is_some_and(same) {
+        list.retain(|b| !same(b));
+    }
+    if list.last() != Some(&bind) {
         list.push(bind);
     }
+}
+
+/// Adds the bind on line `val`. With Super remapped, two chords can end up on
+/// the same keys (Super+Shift and Super+Alt are both Win+Alt+Shift): the later
+/// one gets them, and a note says so.
+fn add_keybind(out: &mut DotfileImport, val: &str, bind: Keybind) -> Option<Skip> {
+    let mut fields = val.split(',').map(str::trim);
+    let written = canonical_chord(fields.next()?, fields.next()?);
+    let chord = canonical_chord(&bind.modifiers, &bind.key);
+    let clash = out.written_chords.get(&chord).filter(|w| **w != written);
+    if let Some((mods, key)) = clash {
+        let name = |mods: &str, key: &str| format!("`{}+{key}`", mods.replace("Win", "Super"));
+        let (first, second) = (name(mods, key), name(&written.0, &written.1));
+        let same_keys = format!("is on the same keys as {first} here");
+        // Whoever presses these to lock the PC must not put it to sleep.
+        if bind.action == BindAction::Sleep {
+            return Some((Group::Yet, format!("it {same_keys}")));
+        }
+        out.notes
+            .push(format!("{second} {same_keys}; only {second} works"));
+        out.keybinds
+            .retain(|b| canonical_chord(&b.modifiers, &b.key) != chord);
+    }
+    out.written_chords.insert(chord, written);
+    push_unique_keybind(&mut out.keybinds, bind);
+    None
 }
 
 /// Normalizes a modifier+key chord (e.g. `"Shift+Alt"`, `"space"`) into canonical
@@ -1590,6 +1634,13 @@ pub fn canonical_chord(modifiers: &str, key: &str) -> (String, String) {
         "enter" | "kp_enter" => "return".to_owned(),
         "esc" => "escape".to_owned(),
         ";" => "semicolon".to_owned(),
+        "\\" => "backslash".to_owned(),
+        "." => "period".to_owned(),
+        "/" => "slash".to_owned(),
+        "'" => "apostrophe".to_owned(),
+        "`" => "grave".to_owned(),
+        "[" => "bracketleft".to_owned(),
+        "]" => "bracketright".to_owned(),
         other => other.to_owned(),
     };
     (mods.join("+"), norm_key)
@@ -1667,14 +1718,10 @@ fn translate_mods(raw: &str, opts: ImportOptions) -> String {
 
 fn is_supported_bind_key(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
-    if lower.is_empty()
-        || lower.starts_with("mouse")
-        || lower.starts_with("xf86")
-        || matches!(lower.as_str(), "catchall" | "print")
-    {
-        return false;
-    }
-    if matches!(lower.as_str(), "super_l" | "super_r") {
+    if matches!(
+        lower.as_str(),
+        "super_l" | "super_r" | "mouse_down" | "mouse_up"
+    ) {
         return true;
     }
     if lower.len() == 1 && lower.as_bytes()[0].is_ascii_alphanumeric() {
@@ -1709,13 +1756,41 @@ fn is_supported_bind_key(key: &str) -> bool {
             | ";"
             | "comma"
             | ","
+            | "backslash"
+            | "\\"
+            | "period"
+            | "."
+            | "slash"
+            | "/"
+            | "apostrophe"
+            | "'"
+            | "grave"
+            | "`"
+            | "bracketleft"
+            | "["
+            | "bracketright"
+            | "]"
+            | "home"
+            | "end"
+            | "insert"
+            | "print"
     ) {
         return true;
     }
+    is_function_key(&lower)
+}
+
+fn is_function_key(lower: &str) -> bool {
     lower
         .strip_prefix('f')
         .and_then(|n| n.parse::<u32>().ok())
         .is_some_and(|n| (1..=12).contains(&n))
+}
+
+/// Keys that may be bound without a modifier: they don't type anything.
+fn works_without_modifier(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    lower == "print" || is_function_key(&lower)
 }
 
 fn is_reserved_windows_chord(modifiers: &str, key: &str) -> bool {
@@ -1738,6 +1813,19 @@ fn parse_exact_workspace(arg: &str) -> Option<u8> {
     }
     let ws = trimmed.parse::<u8>().ok()?;
     (1..=crate::MAX_WORKSPACES).contains(&ws).then_some(ws)
+}
+
+/// `exact 55% 70%`. Sizes in pixels aren't read.
+fn parse_resize_exact(arg: &str) -> Option<BindAction> {
+    let mut parts = arg.split_whitespace();
+    if !parts.next()?.eq_ignore_ascii_case("exact") {
+        return None;
+    }
+    let mut percent = || {
+        let n = parts.next()?.strip_suffix('%')?.parse::<u8>().ok()?;
+        (1..=100).contains(&n).then_some(n)
+    };
+    Some(BindAction::ResizeExact(percent()?, percent()?))
 }
 
 fn parse_resize_active(arg: &str) -> Option<i32> {
@@ -1886,23 +1974,35 @@ fn parse_exec_bind_action(arg: &str) -> Option<BindAction> {
         return Some(BindAction::Lock);
     }
 
-    // Recognize Caelestia's `$wsaction workspace N` / `$wsaction movetoworkspace N` wrapper
-    // (skipping `-g` workspace groups).
-    if lower.contains("wsaction") && !lower.contains(" -g ") {
+    if let Some(rest) = lower.strip_prefix("systemctl ") {
+        if rest.trim_start().starts_with("suspend") {
+            return Some(BindAction::Sleep);
+        }
+    }
+    // `pkill fuzzel || caelestia clipboard`; with `-d` it deletes entries instead.
+    if lower.ends_with("caelestia clipboard") {
+        return Some(BindAction::OpenClipboard);
+    }
+
+    // Caelestia's `wsaction [-g] <dispatcher> N`: workspace N of the current
+    // group of ten, or with `-g` group N.
+    if lower.contains("wsaction") {
         let tokens: Vec<&str> = trimmed.split_whitespace().collect();
         if tokens.len() >= 3 {
             let verb = tokens[tokens.len() - 2].to_ascii_lowercase();
-            if let Some(ws) = parse_exact_workspace(tokens[tokens.len() - 1]) {
-                if verb == "workspace" {
-                    return Some(BindAction::Workspace(ws));
-                }
-                if verb == "movetoworkspace" {
-                    return Some(BindAction::MoveToWorkspace(ws));
-                }
-                if verb == "movetoworkspacesilent" {
-                    return Some(BindAction::MoveToWorkspaceSilent(ws));
-                }
-            }
+            let n = parse_exact_workspace(tokens[tokens.len() - 1])
+                .filter(|&n| n <= crate::WORKSPACE_GROUP)?;
+            let carry = match verb.as_str() {
+                "workspace" => None,
+                "movetoworkspace" => Some(true),
+                "movetoworkspacesilent" => Some(false),
+                _ => return None,
+            };
+            return Some(BindAction::GroupedWorkspace {
+                n,
+                group: tokens.contains(&"-g"),
+                carry,
+            });
         }
         return None;
     }
@@ -2010,15 +2110,15 @@ fn parse_hypr_bind(
             let why = "Windows handles the media and brightness keys itself";
             (Group::Windows, why.to_owned())
         } else if key.starts_with("mouse") {
-            yet("binds on mouse buttons and the wheel aren't built yet")
+            yet("binds on mouse buttons and sideways scrolling aren't built yet")
         } else {
             yet("binds on this key aren't built yet")
         });
     }
     let modifiers = translate_mods(mods_raw, opts);
-    if modifiers.is_empty() {
+    if modifiers.is_empty() && !works_without_modifier(key_raw) {
         return Err(yet(
-            "binds without Super, Ctrl, Alt or Shift aren't built yet",
+            "only Print and F1-F12 work without Super, Ctrl, Alt or Shift",
         ));
     }
     if is_reserved_windows_chord(&modifiers, key_raw) {
@@ -2027,9 +2127,13 @@ fn parse_hypr_bind(
     }
     let Some(action) = parse_dispatcher(&dispatcher, arg) else {
         return Err(match dispatcher.as_str() {
+            "exec" | "execr" if arg.contains("caelestia emoji") => {
+                let why = "Win+. opens the Windows emoji panel instead";
+                (Group::Windows, why.to_owned())
+            }
             // Linux commands for things Windows can do as well.
             "exec" | "execr"
-                if ["wsaction", "caelestia clipboard", "systemctl suspend"]
+                if ["wsaction", "caelestia clipboard", "caelestia resizer"]
                     .iter()
                     .any(|command| arg.contains(command)) =>
             {
@@ -2052,16 +2156,13 @@ fn parse_hypr_bind(
     }))
 }
 
-/// Super with a drag or the wheel, which the mouse hook always handles.
+/// Super with a drag, which the mouse hook always handles.
 fn is_built_in_mouse_bind(val: &str) -> bool {
     let lower = val.to_ascii_lowercase();
     let parts: Vec<&str> = lower.split(',').map(str::trim).collect();
     matches!(
         parts.as_slice(),
-        ["super", "mouse:272", "movewindow"]
-            | ["super", "mouse:273", "resizewindow"]
-            | ["super", "mouse_down", "workspace", "-1" | "e-1"]
-            | ["super", "mouse_up", "workspace", "+1" | "e+1"]
+        ["super", "mouse:272", "movewindow"] | ["super", "mouse:273", "resizewindow"]
     )
 }
 
@@ -2187,7 +2288,10 @@ pub fn parse_dispatcher(dispatcher: &str, arg: &str) -> Option<BindAction> {
             let delta = arg.parse::<f32>().ok()?;
             BindAction::Resize((delta * 100.0).round() as i32)
         }
-        "resizeactive" => BindAction::Resize(parse_resize_active(arg)?),
+        "resizeactive" => match parse_resize_exact(arg) {
+            Some(exact) => exact,
+            None => BindAction::Resize(parse_resize_active(arg)?),
+        },
         _ => return None,
     };
     Some(action)
@@ -2416,7 +2520,9 @@ fn parse_relative_workspace(arg: &str) -> Option<i8> {
         return None;
     }
     let delta = num_str.parse::<i8>().ok()?;
-    (delta != 0 && delta.abs() <= 4).then_some(delta)
+    // Small steps stay in the group; tens jump between groups.
+    let jumps = delta % crate::WORKSPACE_GROUP as i8 == 0;
+    (delta != 0 && (delta.abs() <= 4 || jumps)).then_some(delta)
 }
 
 fn parse_special_workspace_arg(arg: &str) -> Option<String> {
@@ -2750,11 +2856,19 @@ windowrule = float true, match:class steam, match:title Friends List
 "#;
         let parsed = parse_hyprland_str(conf, ImportOptions::default());
 
+        let grouped = |carry| BindAction::GroupedWorkspace {
+            n: 1,
+            group: false,
+            carry,
+        };
+        assert!(
+            parsed
+                .keybinds
+                .iter()
+                .any(|k| { k.modifiers == "Win" && k.key == "1" && k.action == grouped(None) })
+        );
         assert!(parsed.keybinds.iter().any(|k| {
-            k.modifiers == "Win" && k.key == "1" && k.action == BindAction::Workspace(1)
-        }));
-        assert!(parsed.keybinds.iter().any(|k| {
-            k.modifiers == "Win+Alt" && k.key == "1" && k.action == BindAction::MoveToWorkspace(1)
+            k.modifiers == "Win+Alt" && k.key == "1" && k.action == grouped(Some(true))
         }));
         assert!(parsed.keybinds.iter().any(|k| {
             k.modifiers == "Win+Alt" && k.key == "Space" && k.action == BindAction::ToggleFloat
@@ -2773,7 +2887,12 @@ windowrule = float true, match:class steam, match:title Friends List
         // Linux-only / reserved chords must NEVER hijack keys:
         assert!(!parsed.keybinds.iter().any(|k| k.key == "L"));
         assert!(!parsed.keybinds.iter().any(|k| k.key == "Escape"));
-        assert!(!parsed.keybinds.iter().any(|k| k.key == "mouse_up"));
+        assert!(
+            parsed
+                .keybinds
+                .iter()
+                .any(|k| { k.key == "mouse_up" && k.action == BindAction::WorkspaceRelative(1) })
+        );
         assert_eq!(parsed.rules.len(), 2);
         assert_eq!(
             parsed.rules[0].title_contains.as_deref(),
@@ -2874,6 +2993,61 @@ windowrule = float, title:Save As
     }
 
     #[test]
+    fn caelestia_group_wheel_and_symbol_binds_are_read() {
+        let conf = "\
+bind = Ctrl+Super, 2, exec, ~/wsaction.fish -g workspace 2
+bind = Super, 3, exec, ~/wsaction.fish movetoworkspacesilent 3
+bind = Super, mouse_down, workspace, -1
+bind = Ctrl+Super, mouse_up, workspace, +10
+bind = Ctrl+Super+Alt, Backslash, resizeactive, exact 55% 70%
+bind = Ctrl+Super+Alt, Backslash, centerwindow, 1
+bind = Super, V, exec, pkill fuzzel || caelestia clipboard
+bindl = , Print, exec, caelestia screenshot
+bind = , A, killactive
+bind = Super, Q, killactive
+bind = Super, W, killactive
+bind = Super, Q, togglefloating
+";
+        let import = parse_hyprland_str(conf, ImportOptions::default());
+        let binds: Vec<_> = import
+            .keybinds
+            .iter()
+            .map(|b| (b.modifiers.as_str(), b.key.as_str(), b.action.clone()))
+            .collect();
+        let grouped = |n, group, carry| BindAction::GroupedWorkspace { n, group, carry };
+        assert_eq!(
+            binds,
+            [
+                ("Ctrl+Win", "2", grouped(2, true, None)),
+                ("Win", "3", grouped(3, false, Some(false))),
+                ("Win", "mouse_down", BindAction::WorkspaceRelative(-1)),
+                ("Ctrl+Win", "mouse_up", BindAction::WorkspaceRelative(10)),
+                ("Ctrl+Win+Alt", "Backslash", BindAction::ResizeExact(55, 70)),
+                ("Ctrl+Win+Alt", "Backslash", BindAction::CenterWindow),
+                ("Win", "V", BindAction::OpenClipboard),
+                ("", "Print", BindAction::Exec(SNIP_SCREENSHOT.to_owned())),
+                ("Win", "W", BindAction::CloseActive),
+                ("Win", "Q", BindAction::ToggleFloat),
+            ]
+        );
+    }
+
+    #[test]
+    fn chords_that_clash_after_remapping_super_never_both_run() {
+        let conf = "\
+bind = Super+Shift, left, movewindow, l
+bind = Super+Alt, left, resizeactive, -10% 0
+bind = Super+Alt, L, global, caelestia:lock
+bind = Super+Shift, L, exec, systemctl suspend-then-hibernate
+";
+        let import = parse_hyprland_str(conf, ImportOptions::from_modifier("Win+Alt", true));
+        let actions: Vec<_> = import.keybinds.iter().map(|b| b.action.clone()).collect();
+        assert_eq!(actions, [BindAction::Resize(-10), BindAction::Lock]);
+        assert_eq!(import.notes.len(), 1, "{:?}", import.notes);
+        assert_eq!(import.coverage.skipped.len(), 1);
+    }
+
+    #[test]
     fn every_line_is_used_or_says_why_not() {
         let conf = "\
 $mod = SUPER
@@ -2922,15 +3096,14 @@ windowrule {
                 (19, Group::Yet),
                 (21, Group::Yet),
                 (22, Group::Cannot),
-                (23, Group::Yet),
                 (25, Group::Windows),
                 (26, Group::Yet),
             ],
             "{:#?}",
             c.skipped
         );
-        assert_eq!(c.used, 5);
-        assert!(c.skipped[11].reason.contains("`opacity`"));
+        assert_eq!(c.used, 6);
+        assert!(c.skipped[10].reason.contains("`opacity`"));
 
         let json = r#"{"border":{"thickness":4},"lock":{"enabled":true},
             "appearance":{"font":{"body":{"family":"x"}}},"nope":{"a":1}}"#;

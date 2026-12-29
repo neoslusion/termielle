@@ -192,7 +192,7 @@ fn handle_ctl_line(line: &str, on_wake: &dyn Fn()) -> String {
                 let ok = wm::dispatch(WmCommand::SwitchWorkspace(ws));
                 format!(r#"{{"ok":{ok},"workspace":{ws}}}"#)
             }
-            _ => r#"{"ok":false,"error":"expected workspace 1..9"}"#.into(),
+            _ => r#"{"ok":false,"error":"expected workspace 1..100"}"#.into(),
         },
         "move-to-workspace" => match parts.get(1).and_then(|s| s.parse::<u8>().ok()) {
             Some(ws) if (1..=termielle_wm::MAX_WORKSPACES).contains(&ws) => {
@@ -200,7 +200,7 @@ fn handle_ctl_line(line: &str, on_wake: &dyn Fn()) -> String {
                 let ok = wm::dispatch(WmCommand::MoveToWorkspace { target: ws, follow });
                 format!(r#"{{"ok":{ok},"workspace":{ws},"follow":{follow}}}"#)
             }
-            _ => r#"{"ok":false,"error":"expected workspace 1..9"}"#.into(),
+            _ => r#"{"ok":false,"error":"expected workspace 1..100"}"#.into(),
         },
         "focus" => match parts.get(1).and_then(|s| Direction::parse(s)) {
             Some(dir) => {

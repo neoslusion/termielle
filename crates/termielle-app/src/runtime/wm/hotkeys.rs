@@ -27,10 +27,11 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1,
-    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NEXT, VK_NUMLOCK, VK_OEM_1,
-    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_F1, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NEXT,
+    VK_NUMLOCK, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
+    VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
@@ -89,6 +90,15 @@ impl ModMask {
             }
         }
         if mask == Self::NONE { Self::WIN } else { mask }
+    }
+
+    /// The modifiers of a bind, which may have none (`bind = , Print, ...`).
+    pub(crate) fn of_bind(kb: &Keybind) -> Self {
+        if kb.modifiers.trim().is_empty() {
+            Self::NONE
+        } else {
+            Self::parse(&kb.modifiers)
+        }
     }
 }
 
@@ -275,10 +285,15 @@ impl HotkeyTable {
 fn insert_custom_keybind(kb: &Keybind, out: &mut HashMap<ChordKey, WmCommand>) -> Option<ChordKey> {
     let vk = parse_hypr_vk(&kb.key)?;
     let chord = ChordKey {
-        mods: ModMask::parse(&kb.modifiers),
+        mods: ModMask::of_bind(kb),
         vk,
     };
-    out.insert(chord, bind_action_to_cmd(&kb.action));
+    // The importer keeps two binds on one chord only when both should run.
+    let mut cmd = bind_action_to_cmd(&kb.action);
+    if let Some(first) = out.remove(&chord) {
+        cmd = WmCommand::Sequence(vec![first, cmd]);
+    }
+    out.insert(chord, cmd);
     Some(chord)
 }
 
@@ -307,6 +322,17 @@ pub(crate) fn parse_hypr_vk(key: &str) -> Option<u32> {
         "equal" | "plus" | "=" | "+" => Some(u32::from(VK_OEM_PLUS.0)),
         "semicolon" | ";" => Some(u32::from(VK_OEM_1.0)),
         "comma" | "," => Some(u32::from(VK_OEM_COMMA.0)),
+        "period" | "." => Some(u32::from(VK_OEM_PERIOD.0)),
+        "slash" | "/" => Some(u32::from(VK_OEM_2.0)),
+        "grave" | "`" => Some(u32::from(VK_OEM_3.0)),
+        "bracketleft" | "[" => Some(u32::from(VK_OEM_4.0)),
+        "backslash" | "\\" => Some(u32::from(VK_OEM_5.0)),
+        "bracketright" | "]" => Some(u32::from(VK_OEM_6.0)),
+        "apostrophe" | "'" => Some(u32::from(VK_OEM_7.0)),
+        "home" => Some(u32::from(VK_HOME.0)),
+        "end" => Some(u32::from(VK_END.0)),
+        "insert" => Some(u32::from(VK_INSERT.0)),
+        "print" => Some(u32::from(VK_SNAPSHOT.0)),
         other => {
             if let Some(num) = other.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()) {
                 if (1..=12).contains(&num) {
@@ -489,7 +515,7 @@ fn is_modifier_vk(vk: u32) -> bool {
     )
 }
 
-fn live_modifier_mask() -> ModMask {
+pub(super) fn live_modifier_mask() -> ModMask {
     let down = |vk: VIRTUAL_KEY| -> bool {
         (unsafe { GetAsyncKeyState(i32::from(vk.0)) } as u16 & 0x8000) != 0
     };

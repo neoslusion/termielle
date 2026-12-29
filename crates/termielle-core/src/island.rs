@@ -264,7 +264,7 @@ impl WmConfig {
         } else {
             1.0
         };
-        self.workspace_count = self.workspace_count.clamp(1, termielle_wm::MAX_WORKSPACES);
+        self.workspace_count = self.workspace_count.clamp(1, termielle_wm::WORKSPACE_GROUP);
         if self.modifier.trim().is_empty() {
             self.modifier = "Win".to_string();
         }

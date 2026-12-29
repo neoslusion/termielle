@@ -368,7 +368,8 @@ fn bind_line(key: &str, dsp: &str, args: &Value, repeat: bool) -> Option<String>
         .filter(|p| !p.is_empty())
         .collect();
     let (&key, mods) = parts.split_last()?;
-    if key.to_ascii_lowercase().starts_with("mouse") {
+    // Drags are built in; the wheel (`mouse_down`) is an ordinary bind.
+    if key.to_ascii_lowercase().starts_with("mouse:") {
         return None;
     }
     let text = || scalar(args).or_else(|| field(args, "name"));
@@ -540,7 +541,7 @@ mod tests {
         ] {
             assert!(conf.contains(want), "missing {want:?} in:\n{conf}");
         }
-        assert!(!conf.contains("mouse"), "mouse binds are skipped");
+        assert!(!conf.contains("mouse:"), "mouse drags are skipped");
         // Rules reach the conf reader, which resolves the tag and applies
         // nothing for the opacity rule on a condition it can't check.
         let parsed =

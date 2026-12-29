@@ -26,8 +26,15 @@ use snapshot::{
 };
 use tree::{BspNode, solve_workspace_layout};
 
-/// Maximum number of numbered workspaces (1..=10, matching Hyprland / upstream Caelestia `Super+1..0`).
-pub const MAX_WORKSPACES: u8 = 10;
+/// Numbered workspaces: ten of Caelestia's groups of ten.
+pub const MAX_WORKSPACES: u8 = 100;
+/// Workspaces in one group, reached with `Super+1..0`. The bar shows one group.
+pub const WORKSPACE_GROUP: u8 = 10;
+
+/// The workspace before the first one in `id`'s group: 0 for 1..=10, 10 for 11..=20.
+pub const fn group_offset(id: u8) -> u8 {
+    id.saturating_sub(1) / WORKSPACE_GROUP * WORKSPACE_GROUP
+}
 
 /// Layout and behavior parameters for the tiling engine.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -67,7 +74,7 @@ impl TilingSettings {
         } else {
             0.5
         };
-        self.workspace_count = self.workspace_count.clamp(1, MAX_WORKSPACES);
+        self.workspace_count = self.workspace_count.clamp(1, WORKSPACE_GROUP);
     }
 }
 
@@ -820,16 +827,23 @@ impl WindowManager {
     /// Steps active workspace relatively by `delta` (wrapping within `1..=shown`),
     /// used by mouse-wheel workspace scrolling on the Caelestia vertical bar.
     pub fn switch_workspace_relative(&mut self, delta: i8) -> bool {
-        let count = self.settings.workspace_count.clamp(1, MAX_WORKSPACES) as i16;
-        if count <= 1 || delta == 0 {
+        let count = self.settings.workspace_count.clamp(1, WORKSPACE_GROUP) as i16;
+        if delta == 0 {
             return false;
         }
+        if delta.unsigned_abs() >= WORKSPACE_GROUP {
+            return self.switch_workspace(self.jumped_workspace(delta));
+        }
+        if count <= 1 {
+            return false;
+        }
+        let offset = group_offset(self.active_workspace);
         // Steps over workspaces that belong to another monitor, so the wheel
         // and previous/next keys stay on this one.
-        let mut index = (self.active_workspace as i16 - 1).clamp(0, count - 1);
+        let mut index = i16::from(self.active_workspace - offset - 1).clamp(0, count - 1);
         for _ in 0..count {
             index = (index + i16::from(delta)).rem_euclid(count);
-            let next = (index + 1) as u8;
+            let next = offset + (index + 1) as u8;
             if self.belongs_elsewhere(next).is_none() {
                 return self.switch_workspace(next);
             }
@@ -837,7 +851,27 @@ impl WindowManager {
         false
     }
 
-    /// Moves the focused window to workspace `(active + delta)` wrapping within `1..=shown`.
+    /// The workspace `delta` away, stopping at the first and the last one. For
+    /// jumps between groups (`workspace, +10`), which don't wrap.
+    fn jumped_workspace(&self, delta: i8) -> u8 {
+        (i16::from(self.active_workspace) + i16::from(delta)).clamp(1, i16::from(MAX_WORKSPACES))
+            as u8
+    }
+
+    /// Caelestia's `wsaction`: workspace `n` of the current group, or with
+    /// `group` the current position within group `n`.
+    pub fn grouped_workspace(&self, n: u8, group: bool) -> u8 {
+        let n = n.clamp(1, WORKSPACE_GROUP);
+        let offset = group_offset(self.active_workspace);
+        if group {
+            (n - 1) * WORKSPACE_GROUP + (self.active_workspace - offset)
+        } else {
+            offset + n
+        }
+    }
+
+    /// Moves the focused window to workspace `(active + delta)`, wrapping within the
+    /// shown workspaces of the group; ten or more jumps to another group.
     pub fn move_to_workspace_relative(&mut self, delta: i8, follow: bool) -> bool {
         if delta == 0 {
             // `e+0`, the current workspace: brings a scratchpad window back.
@@ -849,12 +883,16 @@ impl WindowManager {
             };
             return self.move_to_special_workspace(Some(win), &special);
         }
-        let count = self.settings.workspace_count.clamp(1, MAX_WORKSPACES) as i16;
+        let count = self.settings.workspace_count.clamp(1, WORKSPACE_GROUP) as i16;
+        if delta.unsigned_abs() >= WORKSPACE_GROUP {
+            return self.move_to_workspace(None, self.jumped_workspace(delta), follow);
+        }
         if count <= 1 {
             return false;
         }
-        let cur = (self.active_workspace as i16 - 1).clamp(0, count - 1);
-        let next = ((cur + i16::from(delta)).rem_euclid(count) + 1) as u8;
+        let offset = group_offset(self.active_workspace);
+        let cur = i16::from(self.active_workspace - offset - 1).clamp(0, count - 1);
+        let next = offset + ((cur + i16::from(delta)).rem_euclid(count) + 1) as u8;
         self.move_to_workspace(None, next, follow)
     }
 
@@ -1083,6 +1121,30 @@ impl WindowManager {
         Some((win, rect))
     }
 
+    /// Hyprland's `resizeactive exact W% H%`: gives the focused floating window
+    /// this share of its monitor, keeping its top-left corner.
+    pub fn resize_floating(
+        &mut self,
+        current: Option<Rect>,
+        (w_pct, h_pct): (u8, u8),
+    ) -> Option<(WindowId, Rect)> {
+        let win = self.focused_window()?;
+        let &ws_id = self.window_workspace.get(&win)?;
+        if !self.is_floating(win) {
+            return None;
+        }
+        let at = current.unwrap_or_else(|| self.float_rect_for(win));
+        let area = self.workspace_work_area(ws_id);
+        let rect = Rect::new(
+            at.left,
+            at.top,
+            at.left + area.width() * i32::from(w_pct) / 100,
+            at.top + area.height() * i32::from(h_pct) / 100,
+        );
+        self.record_float_rect(win, rect);
+        Some((win, rect))
+    }
+
     /// Toggles the focused window between tiled and floating on its workspace.
     pub fn toggle_float(&mut self, window: Option<WindowId>) -> bool {
         let Some(win) = window.or_else(|| self.focused_window()) else {
@@ -1296,20 +1358,25 @@ impl WindowManager {
     pub fn snapshot(&self) -> WmSnapshot {
         let active = self.workspace(self.active_workspace);
         let focused = self.focused_window();
-        let min_count = self.settings.workspace_count.clamp(1, MAX_WORKSPACES);
-        let highest_occupied = self
+        let min_count = self.settings.workspace_count.clamp(1, WORKSPACE_GROUP);
+        // Each group in use, from its first workspace to the last one in use.
+        let in_use = |ws: &WorkspaceState| {
+            ws.window_count() > 0
+                || ws.id == self.active_workspace
+                || self.monitor_active_ws.values().any(|&id| id == ws.id)
+        };
+        let listed: Vec<&WorkspaceState> = self
             .workspaces
-            .iter()
-            .filter(|ws| ws.window_count() > 0 || ws.id == self.active_workspace)
-            .map(|ws| ws.id)
-            .max()
-            .unwrap_or(1);
-        let shown = min_count.max(highest_occupied);
+            .chunks(usize::from(WORKSPACE_GROUP))
+            .filter_map(|group| {
+                let last = group.iter().rposition(in_use)?;
+                Some(&group[..usize::from(min_count).max(last + 1)])
+            })
+            .flatten()
+            .collect();
 
-        let workspaces = self
-            .workspaces
-            .iter()
-            .take(shown as usize)
+        let workspaces = listed
+            .into_iter()
             .map(|ws| WorkspaceInfo {
                 id: ws.id,
                 active: ws.id == self.active_workspace,
@@ -1513,6 +1580,34 @@ mod tests {
             scale: 1.0,
         }];
         WindowManager::new(settings, monitors)
+    }
+
+    #[test]
+    fn workspaces_come_in_groups_of_ten() {
+        let mut wm = test_wm();
+        let listed = |wm: &WindowManager| -> Vec<u8> {
+            wm.snapshot().workspaces.iter().map(|w| w.id).collect()
+        };
+        assert_eq!(listed(&wm), [1, 2, 3, 4, 5]);
+        wm.manage_window(WindowId(1), &tileable("a.exe"));
+        assert!(wm.switch_workspace(3));
+        assert_eq!(wm.grouped_workspace(2, true), 13);
+        assert!(wm.switch_workspace(13));
+        assert_eq!(wm.grouped_workspace(5, false), 15);
+        assert_eq!(listed(&wm), [1, 2, 3, 4, 5, 11, 12, 13, 14, 15]);
+
+        // Small steps wrap within the group, tens go to another one.
+        assert!(wm.switch_workspace_relative(3));
+        assert_eq!(wm.snapshot().active_workspace, 11);
+        assert!(wm.switch_workspace_relative(10));
+        assert_eq!(wm.snapshot().active_workspace, 21);
+        for want in [11, 1, 1] {
+            wm.switch_workspace_relative(-10);
+            assert_eq!(wm.snapshot().active_workspace, want);
+        }
+        assert!(wm.move_to_workspace_relative(10, true));
+        assert_eq!(wm.snapshot().active_workspace, 11);
+        assert_eq!(wm.focused_window(), Some(WindowId(1)));
     }
 
     #[test]
