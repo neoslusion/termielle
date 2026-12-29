@@ -97,6 +97,10 @@ pub fn set_backdrop_look(look: BackdropLook) {
 const SCALE_CLOSED: f32 = 0.94;
 /// Tactile scale target when pressed down (Smooth's `Glass::press`).
 const SCALE_PRESSED: f32 = 0.955;
+/// Ambient glow fades. Both outlast the caller's 120 ms audio sample, so the
+/// glow is still moving when the next level arrives and never rests between two.
+const GLOW_RISE: Duration = Duration::from_millis(150);
+const GLOW_FALL: Duration = Duration::from_millis(400);
 const EDGE_GLOW_CLASS: PCWSTR = w!("TermielleEdgeTouchGlow");
 const FOCUS_GLIDE_CLASS: PCWSTR = w!("TermielleFocusGlide");
 const SHADOW_PAD_PROP: PCWSTR = w!("TermielleShadowPad");
@@ -2116,15 +2120,12 @@ impl ComposedPanel {
 
     /// Updates a soft radial ambient glow behind the panel (used by the Dynamic
     /// Island for album-art + audio-energy breathing). Passing `None` or zero
-    /// intensity hides the glow immediately.
+    /// intensity fades the glow out.
     pub fn set_ambient_glow(&mut self, color_bgra: Option<[u8; 4]>, intensity: f32) {
         let clamped = intensity.clamp(0.0, 0.55);
         let Some(color) = color_bgra.filter(|_| clamped > 0.01) else {
-            if self.ambient_glow_visible {
-                let _ = self.ambient_glow.SetOpacity(0.0);
-                let _ = self.ambient_glow.SetIsVisible(false);
-                self.ambient_glow_visible = false;
-                self.ambient_glow_opacity = 0.0;
+            if self.ambient_glow_opacity > 0.0 {
+                self.fade_ambient_glow(0.0);
             }
             return;
         };
@@ -2158,9 +2159,31 @@ impl ComposedPanel {
             self.ambient_glow_visible = true;
         }
         if (self.ambient_glow_opacity - clamped).abs() >= 0.008 {
-            self.ambient_glow_opacity = clamped;
-            let _ = self.ambient_glow.SetOpacity(clamped);
+            self.fade_ambient_glow(clamped);
         }
+    }
+
+    /// Lets the compositor take the glow from where it is now to `to`: quickly
+    /// up, slowly down.
+    fn fade_ambient_glow(&mut self, to: f32) {
+        let time = if to > self.ambient_glow_opacity {
+            GLOW_RISE
+        } else {
+            GLOW_FALL
+        };
+        self.ambient_glow_opacity = to;
+        if !animations_enabled() {
+            let _ = put(&self.ambient_glow, h!("Opacity"), to);
+            return;
+        }
+        let c = &self.gfx.compositor;
+        let _ = (|| -> Result<()> {
+            let anim = c.CreateScalarKeyFrameAnimation()?;
+            // Linear: an ease restarted at every sample would pulse.
+            anim.InsertKeyFrameWithEasingFunction(1.0, to, &c.CreateLinearEasingFunction()?)?;
+            anim.SetDuration(span(time))?;
+            self.ambient_glow.StartAnimation(h!("Opacity"), &anim)
+        })();
     }
 
     /// Starts any unsynced close transition and reports `true` once the closing
@@ -2214,7 +2237,7 @@ impl ComposedPanel {
         }
         let _ = self.remove_flipbook();
         let _ = self.ambient_glow.SetIsVisible(false);
-        let _ = self.ambient_glow.SetOpacity(0.0);
+        let _ = put(&self.ambient_glow, h!("Opacity"), 0.0);
         self.ambient_glow_visible = false;
         self.ambient_glow_size = None;
         self.ambient_glow_opacity = 0.0;
