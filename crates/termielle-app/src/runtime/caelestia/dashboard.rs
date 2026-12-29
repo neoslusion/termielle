@@ -7,6 +7,7 @@
 //!
 //! Themes are switched in the launcher (`>scheme`), as in Caelestia.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -212,9 +213,50 @@ struct CpuSample {
     total: u64,
 }
 
+/// Shortest time between two readings; a little under the shell's one-second
+/// tick, so a tick that comes early still counts.
+const CPU_SAMPLE_INTERVAL: Duration = Duration::from_millis(900);
+/// Readings kept: the shown number is the average over the seconds between them.
+const CPU_SAMPLES: usize = 4;
+
+/// Whole-PC CPU use, averaged over the last few seconds. Readings are spaced
+/// out however often the dashboard redraws: over a few milliseconds, one short
+/// burst of work would show as a huge number.
+#[derive(Default)]
+pub(super) struct CpuMeter {
+    samples: VecDeque<(Instant, CpuSample)>,
+    /// `None` until two readings exist, about a second after opening.
+    pub(super) pct: Option<u32>,
+}
+
+impl CpuMeter {
+    fn update(&mut self, now: Instant, read: impl FnOnce() -> Option<CpuSample>) {
+        if self
+            .samples
+            .back()
+            .is_some_and(|(at, _)| now.duration_since(*at) < CPU_SAMPLE_INTERVAL)
+        {
+            return;
+        }
+        let Some(sample) = read() else {
+            return;
+        };
+        if self.samples.len() == CPU_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((now, sample));
+        let (_, first) = self.samples[0];
+        let total = sample.total.saturating_sub(first.total);
+        if total > 0 {
+            let busy = total.saturating_sub(sample.idle.saturating_sub(first.idle));
+            self.pct = Some(((busy * 100) / total).min(100) as u32);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct TelemetrySnapshot {
-    cpu_pct: u32,
+    cpu_pct: Option<u32>,
     mem_pct: u32,
     mem_used_gb: f32,
     mem_total_gb: f32,
@@ -252,8 +294,7 @@ pub(crate) struct DashboardDrawer {
     /// Months the calendar is turned from now; reset when the dashboard opens.
     month_offset: i32,
     last_media_poll: Option<Instant>,
-    prev_cpu: Option<CpuSample>,
-    pub(super) last_cpu_pct: u32,
+    pub(super) cpu: CpuMeter,
 }
 
 impl DashboardDrawer {
@@ -270,8 +311,7 @@ impl DashboardDrawer {
             media_fetch_inflight: Arc::new(Mutex::new(false)),
             last_media_poll: None,
             month_offset: 0,
-            prev_cpu: read_cpu_sample(),
-            last_cpu_pct: 0,
+            cpu: CpuMeter::default(),
         })
     }
 
@@ -295,6 +335,7 @@ impl DashboardDrawer {
         } else {
             self.win.anim.open();
             self.month_offset = 0;
+            self.cpu = CpuMeter::default();
             self.trigger_media_refresh(true);
             true
         }
@@ -907,8 +948,9 @@ impl DashboardDrawer {
             (
                 icon::CPU,
                 "CPU",
-                format!("{}%", t.cpu_pct),
-                t.cpu_pct as f32 / 100.0,
+                t.cpu_pct
+                    .map_or_else(|| "–".to_owned(), |p| format!("{p}%")),
+                t.cpu_pct.unwrap_or(0) as f32 / 100.0,
                 scheme.accent,
             ),
             (
@@ -1110,8 +1152,9 @@ impl DashboardDrawer {
             (
                 icon::CPU,
                 "CPU",
-                format!("{}%", t.cpu_pct),
-                t.cpu_pct as f32 / 100.0,
+                t.cpu_pct
+                    .map_or_else(|| "–".to_owned(), |p| format!("{p}%")),
+                t.cpu_pct.unwrap_or(0) as f32 / 100.0,
                 scheme.accent,
             ),
             (
@@ -1205,21 +1248,11 @@ impl DashboardDrawer {
     }
 
     fn sample_telemetry(&mut self, clock: Clock, system: SystemStats) -> TelemetrySnapshot {
-        if let Some(now) = read_cpu_sample() {
-            if let Some(prev) = self.prev_cpu {
-                let d_total = now.total.saturating_sub(prev.total);
-                let d_idle = now.idle.saturating_sub(prev.idle);
-                if d_total > 0 {
-                    let busy = d_total.saturating_sub(d_idle);
-                    self.last_cpu_pct = ((busy * 100) / d_total).min(100) as u32;
-                }
-            }
-            self.prev_cpu = Some(now);
-        }
+        self.cpu.update(Instant::now(), read_cpu_sample);
 
         let uptime_secs = unsafe { GetTickCount64() } / 1000;
         TelemetrySnapshot {
-            cpu_pct: self.last_cpu_pct,
+            cpu_pct: self.cpu.pct,
             mem_pct: system.mem_pct,
             mem_used_gb: system.mem_used_gb,
             mem_total_gb: system.mem_total_gb,
@@ -1505,6 +1538,31 @@ fn pretty_app_label(raw: &str) -> String {
             .strip_suffix(".exe")
             .unwrap_or(trimmed);
         truncate_chars(base, 14)
+    }
+}
+
+#[cfg(test)]
+mod cpu_meter_tests {
+    use super::{CpuMeter, CpuSample};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn redraws_do_not_disturb_the_cpu_average() {
+        let start = Instant::now();
+        let mut meter = CpuMeter::default();
+        let mut at = |ms: u64, idle: u64, total: u64| {
+            meter.update(start + Duration::from_millis(ms), || {
+                Some(CpuSample { idle, total })
+            });
+            meter.pct
+        };
+        assert_eq!(at(0, 0, 0), None, "one reading says nothing yet");
+        assert_eq!(at(20, 0, 20), None, "a redraw 20 ms later is not a reading");
+        assert_eq!(at(1000, 900, 1000), Some(10));
+        assert_eq!(at(1030, 900, 1030), Some(10), "a busy 30 ms is not 100%");
+        assert_eq!(at(2000, 1400, 2000), Some(30), "averaged: 10% then 50%");
+        assert_eq!(at(3000, 2400, 3000), Some(20));
+        assert_eq!(at(4000, 3400, 4000), Some(16), "the first second has left");
     }
 }
 

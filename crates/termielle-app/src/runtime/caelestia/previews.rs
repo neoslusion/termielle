@@ -159,7 +159,7 @@ fn render_all(dir: &Path, light: bool) {
     ] {
         dash.win.anim.open();
         dash.active_tab = tab;
-        dash.last_cpu_pct = 23;
+        dash.cpu.pct = Some(23);
         *dash.media_slot.lock().unwrap() = playing.then(|| MediaInfo {
             title: "Midnight City".to_owned(),
             artist: "M83".to_owned(),
