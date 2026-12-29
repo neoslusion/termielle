@@ -4,6 +4,7 @@
 //! - Tracks window lifecycle & focus with a single `SetWinEventHook` range.
 //! - Applies tiled rectangles atomically with `DeferWindowPos` and DWM invisible
 //!   border compensation (`DWMWA_EXTENDED_FRAME_BOUNDS`), with zero animation lag.
+//! - Slides live pictures of the windows over a workspace switch ([`slide`]).
 //! - Implements virtual workspaces by hiding other workspaces' windows, backed by a
 //!   crash-safe journal (`~/.termielle/wm-cloaked.json`) replayed on startup and shutdown.
 //! - Intercepts Hyprland keybindings via a dedicated `WH_KEYBOARD_LL` thread
@@ -14,6 +15,7 @@
 pub(crate) mod border;
 mod hotkeys;
 mod mouse;
+mod slide;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -26,6 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use border::ActiveBorder;
 use hotkeys::HotkeyHook;
 use mouse::AltMouseHook;
+use slide::{Slider, Switch};
 use termielle_core::{IslandConfig, WmConfig};
 use termielle_wm::dotfiles::{BindAction, resolve_cross_env_command};
 use termielle_wm::geometry::{Direction, Rect};
@@ -70,6 +73,8 @@ use super::worker::{MessageThread, Worker};
 
 const MSG_COMMAND: u32 = WM_APP + 10;
 const MSG_WINEVENT: u32 = WM_APP + 11;
+/// A workspace slide has settled; `wParam` is its id.
+const MSG_SLIDE_SETTLED: u32 = WM_APP + 12;
 const CLOAK_JOURNAL_NAME: &str = "wm-cloaked.json";
 
 /// Commands accepted by the live WM thread from hotkeys, the bar, or `--ctl`.
@@ -457,6 +462,7 @@ fn spawn_wm_thread(initial_cfg: WmConfig) -> windows::core::Result<MessageThread
                         let hwnd = HWND(msg.lParam.0 as *mut c_void);
                         runtime.handle_winevent(event, hwnd, &mut border);
                     }
+                    MSG_SLIDE_SETTLED => runtime.hide_left_windows(msg.wParam.0),
                     _ => unsafe {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
@@ -503,6 +509,15 @@ struct WmRuntime {
     config: WmConfig,
     wm: WindowManager,
     cloaked: HashSet<isize>,
+    slider: Slider,
+    /// Counts the slides asked for, so each has its own id.
+    slide_count: usize,
+    /// The slide whose end hides `leaving`: the latest one that got its cover.
+    slide_id: usize,
+    /// Members of `cloaked` still shown, because the slide needs their picture.
+    leaving: HashSet<isize>,
+    /// What each monitor showed before the workspace switch being applied.
+    before_switch: Option<Vec<MonitorSnapshot>>,
     own_pid: u32,
 }
 
@@ -514,6 +529,11 @@ impl WmRuntime {
             config,
             wm,
             cloaked: HashSet::new(),
+            slider: Slider::default(),
+            slide_count: 0,
+            slide_id: 0,
+            leaving: HashSet::new(),
+            before_switch: None,
             own_pid: unsafe { GetCurrentProcessId() },
         }
     }
@@ -707,15 +727,19 @@ impl WmRuntime {
         let mut focus_target: Option<WindowId> = None;
         let changed = match cmd {
             WmCommand::SwitchWorkspace(ws) => {
+                let before = self.wm.monitors_snapshot();
                 let ok = self.wm.switch_workspace(ws);
                 if ok {
+                    self.before_switch = Some(before);
                     focus_target = self.wm.focused_window();
                 }
                 ok
             }
             WmCommand::SwitchWorkspaceRelative(delta) => {
+                let before = self.wm.monitors_snapshot();
                 let ok = self.wm.switch_workspace_relative(delta);
                 if ok {
+                    self.before_switch = Some(before);
                     focus_target = self.wm.focused_window();
                 }
                 ok
@@ -1005,17 +1029,29 @@ impl WmRuntime {
         self.wm.update_monitors(enumerate_monitors(&self.config));
         let plan = self.wm.compute_plan();
 
+        let sliding = self.start_slide(&plan);
+        if sliding && let Some(border) = border.as_mut() {
+            // Else its ring glides across the slide.
+            border.hide();
+        }
+
         // 1. Uncloak visible windows first, cloak inactive workspace windows.
         let mut cloak_changed = false;
         for &win in &plan.visible {
             if self.cloaked.remove(&win.0) {
-                set_cloaked(HWND(win.0 as *mut c_void), false);
+                if !self.leaving.remove(&win.0) {
+                    set_cloaked(HWND(win.0 as *mut c_void), false);
+                }
                 cloak_changed = true;
             }
         }
         for &win in &plan.cloaked {
             if self.cloaked.insert(win.0) {
-                set_cloaked(HWND(win.0 as *mut c_void), true);
+                if sliding {
+                    self.leaving.insert(win.0);
+                } else {
+                    set_cloaked(HWND(win.0 as *mut c_void), true);
+                }
                 cloak_changed = true;
             }
         }
@@ -1035,6 +1071,72 @@ impl WmRuntime {
         }
         publish_snapshot(self.wm.snapshot());
         self.sync_border(border);
+    }
+
+    /// Starts the slide for a workspace switch. `true` when the cover is up:
+    /// the windows being hidden then stay shown until it has settled.
+    fn start_slide(&mut self, plan: &termielle_wm::snapshot::LayoutPlan) -> bool {
+        let Some(before) = self.before_switch.take() else {
+            return false;
+        };
+        if self.config.minimal_animations || !termielle_motion::animations_enabled() {
+            return false;
+        }
+        let Some(now) = self.wm.monitors_snapshot().into_iter().find(|m| m.focused) else {
+            return false;
+        };
+        let Some(from) = before.iter().find(|m| m.id == now.id) else {
+            return false;
+        };
+        let raw = |windows: &[WindowId], hidden: bool| -> Vec<isize> {
+            windows
+                .iter()
+                .map(|w| w.0)
+                .filter(|w| self.cloaked.contains(w) == hidden)
+                .collect()
+        };
+        let outgoing = raw(&plan.cloaked, false);
+        let incoming = raw(&plan.visible, true);
+        if from.active_workspace == now.active_workspace
+            || (outgoing.is_empty() && incoming.is_empty())
+        {
+            return false;
+        }
+        self.slide_count += 1;
+        let id = self.slide_count;
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let covered = self.slider.start(
+            Switch {
+                id,
+                area: Rect::new(now.x, now.y, now.x + now.width, now.y + now.height),
+                from: from.active_workspace,
+                to: now.active_workspace,
+                outgoing,
+                incoming,
+            },
+            move |id| unsafe {
+                let _ = PostThreadMessageW(thread_id, MSG_SLIDE_SETTLED, WPARAM(id), LPARAM(0));
+            },
+        );
+        if covered {
+            self.slide_id = id;
+        }
+        covered
+    }
+
+    /// Hides the windows a slide kept shown, unless a newer slide needs them.
+    fn hide_left_windows(&mut self, slide_id: usize) {
+        if slide_id != self.slide_id {
+            return;
+        }
+        for raw in self.leaving.drain() {
+            if self.cloaked.contains(&raw) {
+                let hwnd = HWND(raw as *mut c_void);
+                // The cover goes as soon as they are hidden; a fade would show.
+                slide::set_transitions(hwnd, false);
+                set_cloaked(hwnd, true);
+            }
+        }
     }
 
     fn sync_border(&self, border: &mut Option<ActiveBorder>) {
@@ -1217,6 +1319,9 @@ fn current_cursor_point() -> Option<(i32, i32)> {
 fn set_cloaked(hwnd: HWND, cloak: bool) {
     if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
         return;
+    }
+    if !cloak {
+        slide::set_transitions(hwnd, true);
     }
     unsafe {
         let _ = ShowWindowAsync(hwnd, if cloak { SW_HIDE } else { SW_SHOWNA });
