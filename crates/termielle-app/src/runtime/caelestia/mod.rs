@@ -1604,19 +1604,13 @@ impl Shell {
     /// The pointer touched a hover strip: shows its panel.
     fn on_edge_hover(&mut self, index: usize) {
         use edges::Edge;
-        if let Some(glow) = self.edge_touch.as_mut() {
-            let mut pt = POINT::default();
-            if unsafe { GetCursorPos(&raw mut pt) }.is_ok() {
-                let scale = self.services.panel.1.max(1.0);
-                glow.pulse_at(pt.x, pt.y, 120.0 * scale, self.services.scheme.accent);
-            }
-        }
         match Edge::from_index(index) {
             Some(Edge::Osd) => {
                 if self.vol_osd.as_ref().is_some_and(VolumeOsd::is_open) {
                     // Keeps it up while the pointer stays on the edge.
                     self.osd_timer = unsafe { SetTimer(None, self.osd_timer, osd::HOLD_MS, None) };
                 } else {
+                    self.pulse_edge_light();
                     let _ = self.services.refresh_volume();
                     self.show_volume_osd();
                     self.sync_anim_timer(false);
@@ -1627,6 +1621,7 @@ impl Shell {
                     return;
                 }
                 if !self.hover_panel_open(edge) {
+                    self.pulse_edge_light();
                     self.toggle_panel(edge);
                     self.render(Changes::ALL);
                 }
@@ -1637,6 +1632,18 @@ impl Shell {
                 }
             }
             None => {}
+        }
+    }
+
+    /// Plays the light at the pointer. Call it only as a panel opens: a strip
+    /// reports every mouse move, and each pulse restarts from dark.
+    fn pulse_edge_light(&mut self) {
+        if let Some(glow) = self.edge_touch.as_mut() {
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&raw mut pt) }.is_ok() {
+                let scale = self.services.panel.1.max(1.0);
+                glow.pulse_at(pt.x, pt.y, 120.0 * scale, self.services.scheme.accent);
+            }
         }
     }
 

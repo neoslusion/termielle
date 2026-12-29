@@ -547,7 +547,7 @@ impl Island {
                 )));
                 play_pending_motion(
                     panel,
-                    placement.scale,
+                    placement,
                     &mut self.pending_hop,
                     &mut self.pending_dip,
                 );
@@ -620,17 +620,26 @@ impl Island {
         }
     }
 
+    /// Where the press squeeze shrinks to while attached to the frame: the top
+    /// edge, so it never leaves the bar. `None` when floating.
+    fn top_anchor(&self) -> Option<(f32, f32)> {
+        self.placement?.frame_dp?;
+        Some((self.frame.width as f32 * 0.5, 0.0))
+    }
+
     pub(crate) fn handle_event(&mut self, ev: IslandEvent) -> IslandAction {
         match ev {
             IslandEvent::Press(x, y) => {
+                let anchor = self.top_anchor().unwrap_or((x as f32, y as f32));
                 if let Some(panel) = self.composed.as_mut() {
-                    panel.set_pressed(true, Some((x as f32, y as f32)));
+                    panel.set_pressed(true, Some(anchor));
                 }
                 IslandAction::None
             }
             IslandEvent::Leave => {
+                let anchor = self.top_anchor();
                 if let Some(panel) = self.composed.as_mut() {
-                    panel.set_pressed(false, None);
+                    panel.set_pressed(false, anchor);
                 }
                 if self.expanded {
                     self.expanded = false;
@@ -640,8 +649,9 @@ impl Island {
                 }
             }
             IslandEvent::Click(x, y) => {
+                let anchor = self.top_anchor();
                 if let Some(panel) = self.composed.as_mut() {
-                    panel.set_pressed(false, None);
+                    panel.set_pressed(false, anchor);
                 }
                 match &self.view {
                     View::Alert { .. } => {
@@ -889,7 +899,7 @@ impl Island {
             }
             play_pending_motion(
                 panel,
-                placement.scale,
+                placement,
                 &mut self.pending_hop,
                 &mut self.pending_dip,
             );
@@ -925,13 +935,22 @@ impl Island {
 }
 
 /// Plays a pending hop or dip once, from a redraw or a character tick.
-fn play_pending_motion(panel: &mut ComposedPanel, scale: f32, hop: &mut bool, dip: &mut bool) {
+/// Attached to the frame it plays neither: both pull the top off the bar.
+fn play_pending_motion(
+    panel: &mut ComposedPanel,
+    placement: Placement,
+    hop: &mut bool,
+    dip: &mut bool,
+) {
     let do_hop = std::mem::take(hop);
     let do_dip = std::mem::take(dip);
+    if placement.frame_dp.is_some() {
+        return;
+    }
     if do_hop {
-        panel.hop(4.5 * scale);
+        panel.hop(4.5 * placement.scale);
     } else if do_dip {
-        panel.dip(3.0 * scale);
+        panel.dip(3.0 * placement.scale);
     }
 }
 
