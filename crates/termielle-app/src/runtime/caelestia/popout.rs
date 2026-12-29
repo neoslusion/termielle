@@ -510,6 +510,7 @@ impl Popout {
                     None => vec![("Internet", "Checking\u{2026}".to_owned())],
                     Some(n) => vec![
                         ("Internet", n.state.network.label().to_owned()),
+                        ("Connection", n.state.link.label().to_owned()),
                         (
                             "Network",
                             n.name.clone().unwrap_or_else(|| "\u{2014}".to_owned()),

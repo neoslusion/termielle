@@ -47,11 +47,14 @@ pub(super) mod icon {
     pub(crate) const GAME: &str = "\u{E7FC}";
     pub(crate) const LOCK: &str = "\u{E72E}";
     pub(crate) const MEMORY: &str = "\u{E964}";
+    pub(crate) const LAN: &str = "\u{E839}";
     pub(crate) const MIC: &str = "\u{E720}";
     pub(crate) const MOON: &str = "\u{E708}";
     pub(crate) const MUSIC: &str = "\u{E8D6}";
     pub(crate) const MUTED: &str = "\u{E74F}";
+    pub(crate) const NETWORK: &str = "\u{E774}";
     pub(crate) const NEXT: &str = "\u{E893}";
+    pub(crate) const OFFLINE: &str = "\u{F384}";
     pub(crate) const PALETTE: &str = "\u{E790}";
     pub(crate) const PAUSE: &str = "\u{E769}";
     pub(crate) const PLAY: &str = "\u{E768}";
@@ -66,6 +69,9 @@ pub(super) mod icon {
     pub(crate) const VIDEO: &str = "\u{E714}";
     pub(crate) const VOLUME: &str = "\u{E767}";
     pub(crate) const WIFI: &str = "\u{E701}";
+    pub(crate) const WIFI_1: &str = "\u{E872}";
+    pub(crate) const WIFI_2: &str = "\u{E873}";
+    pub(crate) const WIFI_3: &str = "\u{E874}";
     pub(crate) const WINDOW: &str = "\u{E737}";
 }
 

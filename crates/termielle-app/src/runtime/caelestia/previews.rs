@@ -245,6 +245,7 @@ fn render_all(dir: &Path, light: bool) {
         system,
         title: "termielle - Editor",
         icons,
+        link: termielle_platform::link::NetworkLink::Lan,
     }) {}
     save(dir, "bar", &bar.frame);
 

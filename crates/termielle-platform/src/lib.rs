@@ -7,6 +7,7 @@ pub mod bubble;
 pub mod clipboard;
 pub mod connectivity;
 pub mod desktop;
+pub mod link;
 pub mod paths;
 pub mod picker;
 pub mod power;

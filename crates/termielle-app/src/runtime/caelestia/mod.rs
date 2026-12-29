@@ -6,7 +6,7 @@ pub(crate) mod agents;
 use termielle_motion as anim;
 mod backdrop;
 mod bar;
-use termielle_platform::{brightness, bubble, vpn, wifi};
+use termielle_platform::{brightness, bubble, link, vpn, wifi};
 mod character;
 use termielle_compose as compose;
 mod dashboard;
@@ -118,6 +118,8 @@ const MSG_PRIVACY_CHANGED: u32 = WM_APP + 68;
 const MSG_PICKER_EVENT: u32 = WM_APP + 69;
 /// Explorer showed a taskbar window while it is supposed to be hidden.
 const MSG_TASKBAR_SHOWN: u32 = WM_APP + 70;
+/// The bar's network link changed.
+const MSG_LINK_CHANGED: u32 = WM_APP + 76;
 /// Follow-up delay to re-assert `ABS_AUTOHIDE` after Explorer flashes a taskbar.
 const TASKBAR_COVER_MS: u32 = 300;
 /// Delay before showing a hover tooltip beside a bar item.
@@ -634,6 +636,7 @@ fn spawn_shell_thread(initial: ShellParams) -> windows::core::Result<MessageThre
         let mut shell = Shell::new(initial, thread_id, rx);
         shell.sync_mic_watch();
         shell.sync_net_watch();
+        shell.sync_link_watch();
         shell.sync_now_playing();
         Ok(Box::new(move || shell.run()))
     })
@@ -717,6 +720,8 @@ struct Shell {
     mic_watcher: Option<VolumeWatcher>,
     /// Interface-change events, only while the VPN toast is on.
     net_watcher: Option<vpn::NetWatcher>,
+    /// Only while the bar shows the network icon.
+    link_watcher: Option<link::LinkWatcher>,
     /// The connected VPN when last looked.
     vpn: Option<String>,
     /// Track-change events, only while the now-playing toast is on. Filled
@@ -853,6 +858,7 @@ impl Shell {
             volume_watcher,
             mic_watcher: None,
             net_watcher: None,
+            link_watcher: None,
             vpn: None,
             now_playing: Arc::default(),
             mic_notify: Arc::new(move || unsafe {
@@ -970,6 +976,7 @@ impl Shell {
             return false;
         }
         let shown = wm::latest_monitors();
+        let link = self.network_link();
         let mut anim = false;
         for c in &mut self.others {
             let Some(m) = wanted.iter().find(|m| m.id == c.id) else {
@@ -1000,6 +1007,7 @@ impl Shell {
                 system: s.system,
                 title: &s.active.title,
                 icons: p.status_icons,
+                link,
             });
         }
         anim
@@ -1168,7 +1176,9 @@ impl Shell {
                 MSG_VOLUME_CHANGED => self.on_volume_changed(),
                 MSG_MIC_CHANGED => self.on_mic_changed(),
                 vpn::MSG_NET_CHANGED => self.on_net_changed(),
-                MSG_WM_UPDATED | tray::MSG_TRAY_CHANGED => self.repaint(Changes::NONE),
+                MSG_WM_UPDATED | MSG_LINK_CHANGED | tray::MSG_TRAY_CHANGED => {
+                    self.repaint(Changes::NONE)
+                }
                 MSG_FOREGROUND => {
                     if let Some(handoff) = self.launch_handoff.as_ref() {
                         let fg = unsafe { GetForegroundWindow() };
@@ -1385,6 +1395,7 @@ impl Shell {
         backdrop::ensure_compose_wallpaper(self.services.panel.0);
         let others_anim = self.render_others();
         let shown = wm::latest_monitors();
+        let link = self.network_link();
         let p = &self.params;
         let s = &self.services;
         if let Some(frame) = self.outer_frame.as_mut() {
@@ -1432,6 +1443,7 @@ impl Shell {
                     system: s.system,
                     title: &s.active.title,
                     icons: p.status_icons,
+                    link,
                 })
             });
         let drawer = Changes::SCREEN | Changes::FULLSCREEN | Changes::SCHEME;
@@ -1808,6 +1820,7 @@ impl Shell {
                     let _ = self.services.refresh();
                     self.sync_mic_watch();
                     self.sync_net_watch();
+                    self.sync_link_watch();
                     self.sync_now_playing();
                     if dotfiles_changed {
                         self.sync_dir_watcher();
@@ -2251,6 +2264,31 @@ impl Shell {
             self.net_watcher = vpn::NetWatcher::start(self.thread_id);
             self.vpn = vpn::active_vpn();
         }
+    }
+
+    /// Follows Wi-Fi, LAN and offline while the bar shows the network icon.
+    fn sync_link_watch(&mut self) {
+        if !self.params.status_icons.network {
+            self.link_watcher = None;
+            return;
+        }
+        if self.link_watcher.is_none() {
+            let thread_id = self.thread_id;
+            let started = link::LinkWatcher::start(move || unsafe {
+                let _ = PostThreadMessageW(thread_id, MSG_LINK_CHANGED, WPARAM(0), LPARAM(0));
+            });
+            match started {
+                Ok(watcher) => self.link_watcher = Some(watcher),
+                Err(error) => eprintln!("network link thread: {error}"),
+            }
+        }
+    }
+
+    fn network_link(&self) -> link::NetworkLink {
+        self.link_watcher
+            .as_ref()
+            .map(link::LinkWatcher::link)
+            .unwrap_or_default()
     }
 
     /// Follows track changes while the now-playing toast is on.
@@ -2726,6 +2764,7 @@ impl Shell {
         let suppressed = self.suppressed();
         any_anim |= self.render_others();
         let shown = wm::latest_monitors();
+        let link = self.network_link();
         let p = &self.params;
         let s = &self.services;
         if let Some(bar) = self.vbar.as_mut() {
@@ -2741,6 +2780,7 @@ impl Shell {
                 system: s.system,
                 title: &s.active.title,
                 icons: p.status_icons,
+                link,
             });
         }
         if !any_anim && self.anim_timer != 0 {
@@ -2758,6 +2798,7 @@ impl Shell {
         self.clipboard_history = None;
         self.color_picker = None;
         self.net_watcher = None;
+        self.link_watcher = None;
         if let Ok(mut slot) = self.now_playing.lock() {
             *slot = None;
         }

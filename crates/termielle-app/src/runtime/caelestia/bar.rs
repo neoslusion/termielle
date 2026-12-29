@@ -25,6 +25,7 @@ use crate::animation::notch::draw_rounded_rect;
 use crate::runtime::layered::present_layered;
 use crate::runtime::wm::{self, WmCommand};
 use crate::theme::wallpaper::CaelestiaScheme;
+use termielle_platform::link::NetworkLink;
 use termielle_wm::snapshot::{MonitorId, WmSnapshot};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -211,6 +212,7 @@ pub(super) struct BarInput<'a> {
     pub(super) system: SystemStats,
     pub(super) title: &'a str,
     pub(super) icons: StatusIcons,
+    pub(super) link: NetworkLink,
 }
 
 impl BarInput<'_> {
@@ -220,6 +222,19 @@ impl BarInput<'_> {
         } else {
             None
         }
+    }
+}
+
+/// The symbol Windows' own taskbar shows for this link.
+fn link_icon(link: NetworkLink) -> &'static str {
+    match link {
+        NetworkLink::Wifi(0 | 1) => icon::WIFI_1,
+        NetworkLink::Wifi(2) => icon::WIFI_2,
+        NetworkLink::Wifi(3) => icon::WIFI_3,
+        NetworkLink::Wifi(_) => icon::WIFI,
+        NetworkLink::Lan => icon::LAN,
+        NetworkLink::Offline => icon::OFFLINE,
+        NetworkLink::Other => icon::NETWORK,
     }
 }
 
@@ -238,6 +253,7 @@ struct BarKey {
     title: String,
     tray: u64,
     icons: StatusIcons,
+    link: NetworkLink,
     locks: (bool, bool),
     privacy: termielle_platform::privacy::PrivacyState,
     window_icons: u64,
@@ -644,6 +660,7 @@ impl VerticalBar {
             title: input.title.to_owned(),
             tray: super::tray::generation(),
             icons: input.icons,
+            link: input.link,
             locks: self.locks,
             privacy: self.privacy.clone(),
             window_icons: super::window_icons::generation(),
@@ -1057,7 +1074,7 @@ impl VerticalBar {
             (
                 input.icons.network,
                 Some(HitTarget::Network),
-                icon::WIFI,
+                link_icon(input.link),
                 input.scheme.primary,
             ),
         ]

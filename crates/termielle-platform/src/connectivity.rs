@@ -1,3 +1,4 @@
+use crate::link::NetworkLink;
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
 use windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED;
@@ -45,6 +46,7 @@ impl BluetoothState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnectivitySnapshot {
     pub network: NetworkState,
+    pub link: NetworkLink,
     pub bluetooth: BluetoothState,
     /// Windows notification toasts are enabled. The bar's Focus tile mirrors
     /// the Do not disturb switch: off means notifications are held.
@@ -55,6 +57,7 @@ impl Default for ConnectivitySnapshot {
     fn default() -> Self {
         Self {
             network: NetworkState::Unknown,
+            link: NetworkLink::default(),
             bluetooth: BluetoothState::Unknown,
             // Unknown must not present as "Focus on": toasts are enabled by
             // default on Windows, so that is the honest fallback.
@@ -68,9 +71,6 @@ pub fn query_connectivity() -> ConnectivitySnapshot {
         return ConnectivitySnapshot::default();
     };
     let network = match NetworkInformation::GetInternetConnectionProfile() {
-        Ok(profile) if windows::core::Interface::as_raw(&profile).is_null() => {
-            NetworkState::Offline
-        }
         Ok(profile) => match profile.GetNetworkConnectivityLevel() {
             Ok(NetworkConnectivityLevel::InternetAccess) => NetworkState::Online,
             Ok(NetworkConnectivityLevel::ConstrainedInternetAccess)
@@ -78,6 +78,8 @@ pub fn query_connectivity() -> ConnectivitySnapshot {
             Ok(NetworkConnectivityLevel::None) => NetworkState::Offline,
             _ => NetworkState::Unknown,
         },
+        // Windows returned no profile, which is not a failed call.
+        Err(error) if error.code().is_ok() => NetworkState::Offline,
         Err(_) => NetworkState::Unknown,
     };
     let bluetooth = list_radios()
@@ -94,6 +96,7 @@ pub fn query_connectivity() -> ConnectivitySnapshot {
         .unwrap_or(BluetoothState::Unknown);
     ConnectivitySnapshot {
         network,
+        link: crate::link::query_link(),
         bluetooth,
         focus: focus_enabled(),
     }
