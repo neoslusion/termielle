@@ -143,6 +143,7 @@ pub(crate) fn export_dotfiles(
         split_ratio: wm.default_split_ratio,
         no_gaps_when_only: wm.no_gaps_when_only,
         minimal_animations: wm.minimal_animations,
+        animations: &wm.animations,
         terminal: &wm.terminal,
         active_colors: wm.active_border_colors,
         rules: &wm.rules,
@@ -152,7 +153,7 @@ pub(crate) fn export_dotfiles(
         wm.frame_rounding,
         &wm.status_icons,
         wm.workspace_count,
-        wm.minimal_animations,
+        wm.motion_scale,
         &wm.terminal,
     );
     let hypr_path = dir.join("hyprland.conf");

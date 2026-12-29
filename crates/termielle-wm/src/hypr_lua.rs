@@ -20,7 +20,7 @@ const MEMORY_LIMIT: usize = 64 << 20;
 
 /// Stand-ins for Hyprland's API and a sandbox for file writes and commands.
 const PRELUDE: &str = r#"
-local rec = { configs = {}, binds = {}, rules = {}, execs = {} }
+local rec = { configs = {}, anims = {}, binds = {}, rules = {}, execs = {} }
 __termielle = rec
 
 -- Files the config writes are kept here, never on disk.
@@ -113,13 +113,31 @@ local api = {
     on = function(event, f)
         if event == "hyprland.start" and type(f) == "function" then pcall(f) end
     end,
+    -- Written as conf lines; springs have their own names, apart from beziers.
+    curve = function(name, t)
+        if type(t) ~= "table" then return end
+        local line
+        if t.type == "spring" then
+            line = ("spring = spring:%s, %s, %s, %s"):format(name, t.mass, t.stiffness, t.damping)
+        elseif type(t.points) == "table" then
+            local a, b = t.points[1] or {}, t.points[2] or {}
+            line = ("bezier = %s, %s, %s, %s, %s"):format(name, a[1], a[2], b[1], b[2])
+        end
+        rec.anims[#rec.anims + 1] = line
+    end,
+    animation = function(t)
+        if type(t) ~= "table" then return end
+        local curve = t.bezier or (t.spring and "spring:" .. t.spring) or "default"
+        rec.anims[#rec.anims + 1] = ("animation = %s, %s, %s, %s, %s"):format(
+            t.leaf, t.enabled == false and 0 or 1, t.speed, curve, t.style or "")
+    end,
     -- Queries answer as a fresh session on workspace 1.
     get_active_workspace = function() return { id = 1, name = "1" } end,
     get_workspaces = function() return {} end,
     get_windows = function() return {} end,
     get_monitors = function() return {} end,
 }
--- Anything else (env, monitor, animation, curve, gesture, layer rules...)
+-- Anything else (env, monitor, gesture, layer rules...)
 -- is accepted and ignored.
 -- Unknown queries (`get_*`) answer nothing. Other calls return a handle
 -- whose methods (`set_enabled`, ...) do nothing, as configs keep and call
@@ -237,6 +255,12 @@ fn to_conf(rec: &Table, notes: &mut Vec<String>) -> mlua::Result<String> {
     for cfg in configs.sequence_values::<Table>() {
         write_block(&mut out, &cfg?, 0)?;
     }
+    let anims: Table = rec.get("anims")?;
+    out.push_str("animations {\n");
+    for line in anims.sequence_values::<String>() {
+        let _ = writeln!(out, "    {}", line?);
+    }
+    out.push_str("}\n");
     let execs: Table = rec.get("execs")?;
     for cmd in execs.sequence_values::<String>() {
         let _ = writeln!(out, "exec-once = {}", cmd?);
@@ -495,6 +519,10 @@ mod tests {
                 hl.window_rule({ match = { class = "btop" }, workspace = "special:sysmon" })
                 hl.env("XCURSOR_SIZE", "24")
                 hl.monitor({ output = "" })
+                hl.curve("std", { type = "bezier", points = { { 0.2, 0 }, { 0, 1 } } })
+                hl.curve("easy", { type = "spring", mass = 1, stiffness = 238.1, damping = 24.2 })
+                hl.animation({ leaf = "workspaces", enabled = true, speed = 5, bezier = "std", style = "slidevert" })
+                hl.animation({ leaf = "windows", enabled = true, speed = 4.79, spring = "easy" })
             "#,
             ),
             ("variables.lua", "return { gap = 5 }"),
@@ -515,9 +543,17 @@ mod tests {
         assert!(!conf.contains("mouse"), "mouse binds are skipped");
         // Rules reach the conf reader, which resolves the tag and applies
         // nothing for the opacity rule on a condition it can't check.
-        let rules =
-            crate::dotfiles::parse_hyprland_str(&conf, crate::dotfiles::ImportOptions::default())
-                .rules;
+        let parsed =
+            crate::dotfiles::parse_hyprland_str(&conf, crate::dotfiles::ImportOptions::default());
+        assert!(parsed.notes.is_empty(), "{:?}", parsed.notes);
+        let (workspaces, curve) = parsed.animations.get("workspacesIn").unwrap();
+        assert_eq!(workspaces.style, "slidevert");
+        assert_eq!(curve, crate::animation::Curve::Bezier([0.2, 0.0, 0.0, 1.0]));
+        assert!(matches!(
+            parsed.animations.get("windowsIn").unwrap().1,
+            crate::animation::Curve::Spring { .. }
+        ));
+        let rules = parsed.rules;
         let float =
             |r: &&crate::rules::WindowRule| r.action == Some(crate::rules::RuleAction::Float);
         assert_eq!(rules.iter().filter(float).count(), 2, "{rules:?}");

@@ -4,6 +4,7 @@
 //! layouts, floating windows, focus history, directional navigation, window
 //! rules, and emits deterministic [`LayoutPlan`] diffs for the Win32 runtime.
 
+pub mod animation;
 pub mod dotfiles;
 pub mod geometry;
 #[cfg(feature = "lua")]

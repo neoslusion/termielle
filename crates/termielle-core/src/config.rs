@@ -102,6 +102,15 @@ impl AppConfig {
         if let Some(v) = import.minimal_animations {
             self.island.wm.minimal_animations = v;
         }
+        if let Some(scale) = import.motion_scale {
+            self.island.wm.motion_scale = scale;
+            if import.minimal_animations.is_none() {
+                self.island.wm.minimal_animations = scale <= 0.0;
+            }
+        }
+        if !import.animations.is_empty() {
+            self.island.wm.animations = import.animations.clone();
+        }
         if let Some(count) = import.workspace_count {
             self.island.wm.workspace_count = count;
         }

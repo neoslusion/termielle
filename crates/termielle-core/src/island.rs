@@ -141,8 +141,13 @@ pub struct WmConfig {
     pub no_gaps_when_only: bool,
     /// Minimum number of workspace pills shown in the bar (1..=9).
     pub workspace_count: u8,
-    /// Hyprland's `animations:enabled = false`, kept for the dotfile export.
+    /// Hyprland's `animations:enabled = false`.
     pub minimal_animations: bool,
+    /// Hyprland's `bezier` and `animation` settings; empty keeps our own motion.
+    pub animations: termielle_wm::animation::Animations,
+    /// Caelestia's `appearance.anim.durations.scale`: 2 makes the shell's
+    /// animations take twice as long.
+    pub motion_scale: f32,
     /// Primary WM modifier (`Alt`, `Win`, `Ctrl+Alt`).
     pub modifier: String,
     /// Terminal executable launched by `<Mod>+Enter`.
@@ -228,6 +233,8 @@ impl Default for WmConfig {
             no_gaps_when_only: false,
             workspace_count: 5,
             minimal_animations: true,
+            animations: termielle_wm::animation::Animations::default(),
+            motion_scale: 1.0,
             modifier: "Win".to_string(),
             terminal: "wt.exe".to_string(),
             active_border_colors: None,
@@ -251,6 +258,11 @@ impl WmConfig {
             self.default_split_ratio.clamp(0.2, 0.8)
         } else {
             0.5
+        };
+        self.motion_scale = if self.motion_scale.is_finite() {
+            self.motion_scale.clamp(0.1, 4.0)
+        } else {
+            1.0
         };
         self.workspace_count = self.workspace_count.clamp(1, termielle_wm::MAX_WORKSPACES);
         if self.modifier.trim().is_empty() {

@@ -1102,6 +1102,11 @@ impl WmRuntime {
         {
             return false;
         }
+        let motion = |leaf| slide::PageMotion::from_settings(&self.config.animations, leaf);
+        let (motion_in, motion_out) = (motion("workspacesIn"), motion("workspacesOut"));
+        if !motion_in.moves() && !motion_out.moves() {
+            return false;
+        }
         self.slide_count += 1;
         let id = self.slide_count;
         let thread_id = unsafe { GetCurrentThreadId() };
@@ -1113,6 +1118,8 @@ impl WmRuntime {
                 to: now.active_workspace,
                 outgoing,
                 incoming,
+                motion_in,
+                motion_out,
             },
             move |id| unsafe {
                 let _ = PostThreadMessageW(thread_id, MSG_SLIDE_SETTLED, WPARAM(id), LPARAM(0));

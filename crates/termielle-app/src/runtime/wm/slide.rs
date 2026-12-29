@@ -16,11 +16,12 @@ use std::ffi::c_void;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use termielle_motion::{Animated, current_motion};
+use termielle_motion::{CubicBezier, Spring, Timing, Track, current_motion};
+use termielle_wm::animation::{Animations, Curve, WorkspaceStyle};
 use termielle_wm::geometry::Rect;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
     DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmRegisterThumbnail, DwmSetWindowAttribute,
     DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
 };
@@ -50,6 +51,8 @@ pub(super) struct Switch {
     pub(super) to: u8,
     pub(super) outgoing: Vec<isize>,
     pub(super) incoming: Vec<isize>,
+    pub(super) motion_in: PageMotion,
+    pub(super) motion_out: PageMotion,
 }
 
 type Request = (Switch, mpsc::Sender<()>);
@@ -133,48 +136,142 @@ impl<F: Fn(usize)> Drop for Settled<F> {
     }
 }
 
-/// The workspaces of a slide side by side, and the spring that looks at them.
-struct Strip {
-    pages: Vec<(u8, i32)>,
-    view: Animated,
+/// How one side of a switch moves.
+#[derive(Clone, Copy)]
+pub(super) struct PageMotion {
+    /// `None` jumps.
+    timing: Option<Timing>,
+    style: WorkspaceStyle,
 }
 
-impl Strip {
-    fn new(from: u8) -> Self {
+impl PageMotion {
+    /// What the dotfiles set for `leaf`, or our own spring if they set nothing.
+    pub(super) fn from_settings(settings: &Animations, leaf: &str) -> Self {
+        let Some((animation, curve)) = settings.get(leaf) else {
+            return Self {
+                timing: current_motion().retreat().map(Timing::Spring),
+                style: WorkspaceStyle::default(),
+            };
+        };
+        let timing = match curve {
+            Curve::Bezier(points) => Timing::Curve(CubicBezier::new(points), animation.duration()),
+            Curve::Spring {
+                mass,
+                stiffness,
+                damping,
+            } => Timing::Spring(Spring::new(
+                (stiffness / mass).sqrt(),
+                damping / (2.0 * (stiffness * mass).sqrt()),
+            )),
+        };
         Self {
-            pages: vec![(from, 0)],
-            view: Animated::new(0.0),
+            timing: animation.enabled.then_some(timing),
+            style: WorkspaceStyle::parse(&animation.style).unwrap_or_default(),
         }
     }
 
-    fn slot(&self, workspace: u8) -> Option<i32> {
-        self.pages
-            .iter()
-            .find(|(ws, _)| *ws == workspace)
-            .map(|&(_, slot)| slot)
+    pub(super) fn moves(&self) -> bool {
+        self.timing.is_some()
+    }
+}
+
+/// A workspace on the strip. Places count in workspaces: 0 is on screen, 1 is
+/// one to the right (or below).
+struct Page {
+    workspace: u8,
+    place: Track,
+    target: i32,
+    /// Kept while the page is on the strip: changing it midway would jump.
+    style: WorkspaceStyle,
+}
+
+/// The workspaces of a slide side by side.
+struct Strip {
+    pages: Vec<Page>,
+}
+
+impl Strip {
+    fn new(from: u8, style: WorkspaceStyle) -> Self {
+        Self {
+            pages: vec![Page {
+                workspace: from,
+                place: Track::new(0.0),
+                target: 0,
+                style,
+            }],
+        }
     }
 
-    /// Heads for `to`, keeping the current position and speed. A workspace
-    /// already on the strip is gone back to; a new one goes beside `from`.
-    /// Returns the workspace that lost its place to it.
-    fn go(&mut self, now: Instant, from: u8, to: u8) -> Option<u8> {
+    fn page(&self, workspace: u8) -> Option<&Page> {
+        self.pages.iter().find(|p| p.workspace == workspace)
+    }
+
+    /// Brings `to` on screen, starting from where everything is now. A
+    /// workspace already on the strip is gone back to; a new one goes beside
+    /// `from`. Returns the workspace that lost its place to it.
+    fn go(
+        &mut self,
+        now: Instant,
+        (from, to): (u8, u8),
+        incoming: PageMotion,
+        outgoing: PageMotion,
+    ) -> Option<u8> {
         let mut replaced = None;
-        let slot = self.slot(to).unwrap_or_else(|| {
-            let slot = self.slot(from).unwrap_or(0) + if to > from { 1 } else { -1 };
-            if let Some(i) = self.pages.iter().position(|&(_, s)| s == slot) {
-                replaced = Some(self.pages.remove(i).0);
+        if self.page(to).is_none() {
+            let side = incoming
+                .style
+                .side
+                .unwrap_or(if to > from { 1 } else { -1 });
+            let (beside, place) = self
+                .page(from)
+                .map_or((0, 0.0), |p| (p.target, p.place.at(now)));
+            let target = beside + side;
+            if let Some(i) = self.pages.iter().position(|p| p.target == target) {
+                replaced = Some(self.pages.remove(i).workspace);
             }
-            self.pages.push((to, slot));
-            slot
-        });
-        self.view.go(now, slot as f32, current_motion().retreat());
+            self.pages.push(Page {
+                workspace: to,
+                place: Track::new(place + side as f32),
+                target,
+                style: incoming.style,
+            });
+        }
+        let shift = self.page(to).map_or(0, |p| p.target);
+        for page in &mut self.pages {
+            page.target -= shift;
+            let motion = if page.workspace == to {
+                incoming
+            } else {
+                outgoing
+            };
+            page.place.go(now, page.target as f32, motion.timing);
+        }
         replaced
     }
 
-    /// How far right of its real place `workspace` is drawn.
-    fn offset(&self, workspace: u8, now: Instant, width: i32) -> i32 {
-        let slot = self.slot(workspace).unwrap_or(0) as f32;
-        ((slot - self.view.at(now).0) * width as f32).round() as i32
+    /// How far right and down of its real place `workspace` is drawn, and how
+    /// opaque it is.
+    fn look(&self, workspace: u8, now: Instant, (width, height): (i32, i32)) -> (i32, i32, u8) {
+        let Some(page) = self.page(workspace) else {
+            return (0, 0, u8::MAX);
+        };
+        let place = page.place.at(now);
+        let moved = |size: i32| (place * page.style.distance * size as f32).round() as i32;
+        let (x, y) = if page.style.vertical {
+            (0, moved(height))
+        } else {
+            (moved(width), 0)
+        };
+        let opacity = if page.style.fade {
+            ((1.0 - place.abs()).clamp(0.0, 1.0) * 255.0).round() as u8
+        } else {
+            u8::MAX
+        };
+        (x, y, opacity)
+    }
+
+    fn settled(&self, now: Instant, eps: f32) -> bool {
+        self.pages.iter().all(|p| p.place.left(now, eps).is_zero())
     }
 }
 
@@ -184,7 +281,7 @@ struct Picture {
     /// The workspace it slides with; `None` stands still (the desktop, pinned
     /// and unmanaged windows).
     page: Option<u8>,
-    drawn: Option<RECT>,
+    drawn: Option<(RECT, u8)>,
 }
 
 impl Drop for Picture {
@@ -290,7 +387,10 @@ impl Cover {
                 self.add(hwnd, page);
             }
         }
-        self.draw(&Strip::new(switch.from), Instant::now());
+        self.draw(
+            &Strip::new(switch.from, switch.motion_out.style),
+            Instant::now(),
+        );
         let lowest_topmost = windows.iter().copied().rfind(|&hwnd| topmost(hwnd));
         unsafe {
             SetWindowPos(
@@ -328,26 +428,28 @@ impl Cover {
             let Some(real) = super::current_visible_rect(picture.source) else {
                 continue;
             };
-            let shift = picture
+            let size = (self.area.width(), self.area.height());
+            let (x, y, opacity) = picture
                 .page
-                .map_or(0, |ws| strip.offset(ws, now, self.area.width()));
+                .map_or((0, 0, u8::MAX), |ws| strip.look(ws, now, size));
             let place = RECT {
-                left: real.left - self.area.left + shift,
-                top: real.top - self.area.top,
-                right: real.right - self.area.left + shift,
-                bottom: real.bottom - self.area.top,
+                left: real.left - self.area.left + x,
+                top: real.top - self.area.top + y,
+                right: real.right - self.area.left + x,
+                bottom: real.bottom - self.area.top + y,
             };
-            if picture.drawn == Some(place) {
+            if picture.drawn == Some((place, opacity)) {
                 continue;
             }
             let properties = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE,
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
                 rcDestination: place,
+                opacity,
                 fVisible: true.into(),
                 ..Default::default()
             };
             if unsafe { DwmUpdateThumbnailProperties(picture.thumb, &properties) }.is_ok() {
-                picture.drawn = Some(place);
+                picture.drawn = Some((place, opacity));
             }
         }
     }
@@ -369,7 +471,7 @@ fn run<F: Fn(usize)>(
     }
     let mut cover = Cover::new(first.0.area)?;
     cover.show(&first.0)?;
-    let mut strip = Strip::new(first.0.from);
+    let mut strip = Strip::new(first.0.from, first.0.motion_out.style);
     let mut current = first.0.to;
     let mut next = Some(first);
     let mut settled_at: Option<Instant> = None;
@@ -383,7 +485,12 @@ fn run<F: Fn(usize)>(
             done.id = Some(switch.id);
             current = switch.to;
             settled_at = None;
-            if let Some(gone) = strip.go(Instant::now(), switch.from, switch.to) {
+            if let Some(gone) = strip.go(
+                Instant::now(),
+                (switch.from, switch.to),
+                switch.motion_in,
+                switch.motion_out,
+            ) {
                 cover.pictures.retain(|p| p.page != Some(gone));
                 cover.waiting.retain(|&(_, ws)| ws != gone);
             }
@@ -397,8 +504,8 @@ fn run<F: Fn(usize)>(
 
         let now = Instant::now();
         cover.draw(&strip, now);
-        let half_pixel = 0.5 / cover.area.width().max(1) as f32;
-        if strip.view.left(now, half_pixel).is_zero() {
+        let half_pixel = 0.5 / cover.area.width().max(cover.area.height()).max(1) as f32;
+        if strip.settled(now, half_pixel) {
             let since = *settled_at.get_or_insert_with(|| {
                 done.report();
                 now
@@ -454,30 +561,60 @@ unsafe extern "system" fn slide_wndproc(
 mod tests {
     use super::*;
 
+    const SIZE: (i32, i32) = (1000, 500);
+
+    fn motion(line: &str) -> PageMotion {
+        let import = termielle_wm::dotfiles::parse_hyprland_str(
+            &format!("animations {{\n{line}\n}}"),
+            Default::default(),
+        );
+        PageMotion::from_settings(&import.animations, "workspacesIn")
+    }
+
     #[test]
     fn switching_back_midway_returns_without_a_jump() {
-        let start = Instant::now();
-        let mut strip = Strip::new(1);
-        strip.go(start, 1, 2);
-        let midway = start + Duration::from_millis(60);
-        let before = strip.offset(1, midway, 1000);
-        assert!((-999..0).contains(&before), "on its way out: {before}");
-        assert_eq!(strip.offset(2, midway, 1000), before + 1000);
+        for line in ["", "animation = workspaces, 1, 5, default"] {
+            let m = motion(line);
+            let start = Instant::now();
+            let mut strip = Strip::new(1, m.style);
+            strip.go(start, (1, 2), m, m);
+            let midway = start + Duration::from_millis(60);
+            let before = strip.look(1, midway, SIZE).0;
+            assert!((-999..0).contains(&before), "on its way out: {before}");
+            assert_eq!(strip.look(2, midway, SIZE).0, before + 1000);
 
-        assert_eq!(strip.go(midway, 2, 1), None);
-        assert_eq!(strip.offset(1, midway, 1000), before, "no jump");
-        assert_eq!(strip.offset(1, midway + Duration::from_secs(2), 1000), 0);
+            assert_eq!(strip.go(midway, (2, 1), m, m), None);
+            assert_eq!(strip.look(1, midway, SIZE).0, before, "no jump");
+            let end = midway + Duration::from_secs(2);
+            assert_eq!(strip.look(1, end, SIZE), (0, 0, 255));
+        }
     }
 
     #[test]
     fn a_third_workspace_takes_the_place_beside_the_current_one() {
         let now = Instant::now();
-        let mut strip = Strip::new(1);
-        strip.go(now, 1, 2);
-        assert_eq!(strip.go(now, 2, 3), None);
-        assert_eq!(strip.slot(3), Some(2));
-        strip.go(now, 3, 1);
-        assert_eq!(strip.go(now, 1, 5), Some(2), "2 stood right of 1");
-        assert_eq!(strip.slot(5), Some(1));
+        let m = motion("");
+        let mut strip = Strip::new(1, m.style);
+        strip.go(now, (1, 2), m, m);
+        assert_eq!(strip.go(now, (2, 3), m, m), None);
+        assert_eq!(strip.page(1).unwrap().target, -2);
+        strip.go(now, (3, 1), m, m);
+        assert_eq!(strip.go(now, (1, 5), m, m), Some(2), "2 stood right of 1");
+        assert_eq!(strip.page(1).unwrap().target, -1);
+    }
+
+    #[test]
+    fn the_dotfiles_set_length_direction_and_fade() {
+        let m = motion("animation = workspaces, 1, 4, linear, slidefadevert 20%");
+        let start = Instant::now();
+        let mut strip = Strip::new(1, m.style);
+        strip.go(start, (1, 2), m, m);
+        assert_eq!(strip.look(2, start, SIZE), (0, 100, 0));
+        let (x, y, opacity) = strip.look(2, start + Duration::from_millis(200), SIZE);
+        assert_eq!((x, y), (0, 50));
+        assert!((127..=128).contains(&opacity));
+        assert!(!strip.settled(start + Duration::from_millis(390), 0.001));
+        assert!(strip.settled(start + Duration::from_millis(401), 0.001));
+        assert!(!motion("animation = workspaces, 0").moves());
     }
 }

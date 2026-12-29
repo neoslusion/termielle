@@ -172,6 +172,7 @@ struct ShellParams {
     status_icons: bar::StatusIcons,
     hover_panels: termielle_wm::dotfiles::HoverPanels,
     minimal_animations: bool,
+    motion_scale: f32,
     bar_scroll: termielle_wm::dotfiles::BarScroll,
     status_toasts: termielle_wm::dotfiles::StatusToasts,
     osd_microphone: bool,
@@ -206,6 +207,7 @@ impl ShellParams {
             status_icons: bar::StatusIcons::from_ids(&cfg.wm.status_icons),
             hover_panels: cfg.wm.hover_panels,
             minimal_animations: cfg.wm.minimal_animations,
+            motion_scale: cfg.wm.motion_scale,
             bar_scroll: cfg.wm.bar_scroll,
             status_toasts: cfg.wm.status_toasts,
             osd_microphone: cfg.wm.osd_microphone,
@@ -751,8 +753,8 @@ struct Shell {
     _compose: compose::ComposeThreadGuard,
 }
 
-fn sync_motion_config(minimal_animations: bool) {
-    let (style, speed) = if minimal_animations {
+fn sync_motion_config(params: &ShellParams) {
+    let (style, speed) = if params.minimal_animations {
         (
             termielle_motion::Style::Calm,
             termielle_motion::Speed::Snappy,
@@ -763,7 +765,7 @@ fn sync_motion_config(minimal_animations: bool) {
             termielle_motion::Speed::Normal,
         )
     };
-    termielle_motion::set_motion_config(style, speed);
+    termielle_motion::set_motion_config(style, speed, params.motion_scale);
 }
 
 impl Shell {
@@ -771,7 +773,7 @@ impl Shell {
         termielle_motion::set_animations_enabled_probe(|| {
             !game_mode() && crate::win_util::system_animations_enabled()
         });
-        sync_motion_config(params.minimal_animations);
+        sync_motion_config(&params);
         let compose = compose::ComposeThreadGuard::new();
         if let Some(error) = compose.init_error() {
             crate::runtime::log_window_error(
@@ -1822,7 +1824,7 @@ impl Shell {
                         self.watcher.reset();
                     }
                     self.params = *next;
-                    sync_motion_config(self.params.minimal_animations);
+                    sync_motion_config(&self.params);
                     backdrop::set_look(self.params.transparency);
                     let _ = self.services.refresh();
                     self.sync_mic_watch();

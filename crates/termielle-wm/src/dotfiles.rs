@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::animation::Animations;
 use crate::geometry::Direction;
 use crate::rules::{RuleAction, RuleLen, WindowRule};
 use crate::snapshot::{LayoutMode, WindowId};
@@ -334,6 +335,11 @@ pub struct DotfileImport {
     pub default_split_ratio: Option<f32>,
     pub no_gaps_when_only: Option<bool>,
     pub minimal_animations: Option<bool>,
+    /// Hyprland's `bezier` and `animation` lines.
+    #[serde(default)]
+    pub animations: Animations,
+    /// Caelestia's `appearance.anim.durations.scale`.
+    pub motion_scale: Option<f32>,
     pub workspace_count: Option<u8>,
     /// Ids of the status icons `shell.json` turns on (`bar.statusIcons`), in order.
     pub bar_status_icons: Option<Vec<String>>,
@@ -640,6 +646,13 @@ fn parse_hyprland_into(
                     out.minimal_animations = Some(!enabled);
                 }
             }
+            ("animations" | "", "bezier") => {
+                out.notes.extend(out.animations.add_bezier(&val).err())
+            }
+            ("animations" | "", "animation") => {
+                out.notes.extend(out.animations.add_animation(&val).err())
+            }
+            ("animations", "spring") => out.notes.extend(out.animations.add_spring(&val).err()),
             ("dwindle", "default_split_ratio") => {
                 if let Ok(v) = val.parse::<f32>() {
                     // Hyprland uses 0.1..1.9 centered at 1.0 (50/50).
@@ -742,7 +755,7 @@ pub fn parse_caelestia_shell_str(json: &str) -> Result<DotfileImport, String> {
             .pointer("/anim/durations/scale")
             .and_then(serde_json::Value::as_f64)
         {
-            out.minimal_animations = Some(scale <= 0.5);
+            out.motion_scale = Some(scale as f32);
         }
     }
 
@@ -1048,6 +1061,10 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
     take_opt!(default_split_ratio);
     take_opt!(no_gaps_when_only);
     take_opt!(minimal_animations);
+    take_opt!(motion_scale);
+    if !overlay.animations.is_empty() {
+        base.animations = overlay.animations;
+    }
     take_opt!(workspace_count);
     take_opt!(bar_status_icons);
     take_opt!(desktop_clock);
@@ -1087,6 +1104,7 @@ pub struct HyprExport<'a> {
     pub split_ratio: f32,
     pub no_gaps_when_only: bool,
     pub minimal_animations: bool,
+    pub animations: &'a Animations,
     pub terminal: &'a str,
     pub active_colors: Option<([u8; 4], [u8; 4])>,
     pub rules: &'a [WindowRule],
@@ -1123,6 +1141,7 @@ pub fn export_hyprland_conf(params: &HyprExport<'_>) -> String {
 
     out.push_str("animations {\n");
     out.push_str(&format!("    enabled = {}\n", !params.minimal_animations));
+    out.push_str(&params.animations.to_conf());
     out.push_str("}\n\n");
 
     out.push_str("dwindle {\n");
@@ -1216,14 +1235,14 @@ pub fn export_caelestia_shell_json(
     frame_rounding: u32,
     status_icons: &[String],
     workspace_count: u8,
-    minimal_animations: bool,
+    motion_scale: f32,
     terminal: &str,
 ) -> String {
     let obj = serde_json::json!({
         "appearance": {
             "anim": {
                 "durations": {
-                    "scale": if minimal_animations { 0.3 } else { 1.0 }
+                    "scale": motion_scale
                 }
             }
         },
@@ -2470,7 +2489,7 @@ bind = $mainMod, Space, exec, caelestia shell drawers toggle launcher
             "missing values keep Caelestia's defaults"
         );
         assert_eq!(parsed.workspace_count, Some(7));
-        assert_eq!(parsed.minimal_animations, Some(true));
+        assert_eq!(parsed.motion_scale, Some(0.3));
         assert_eq!(parsed.terminal.as_deref(), Some("foot"));
         assert_eq!(
             parsed.bar_status_icons,
@@ -2493,6 +2512,12 @@ bind = $mainMod, Space, exec, caelestia shell drawers toggle launcher
 
     #[test]
     fn export_hyprland_conf_roundtrips_cleanly() {
+        let animations = parse_hyprland_str(
+            "animations {\nbezier = Snap, 0.05, 0.9, 0.1, 1.05\nanimation = workspaces, 1, 5, Snap, slidefade 20%\n}",
+            ImportOptions::default(),
+        )
+        .animations;
+        assert!(animations.get("workspacesIn").is_some());
         let exported = export_hyprland_conf(&HyprExport {
             gaps_in: 8,
             gaps_out: 12,
@@ -2502,6 +2527,7 @@ bind = $mainMod, Space, exec, caelestia shell drawers toggle launcher
             split_ratio: 0.5,
             no_gaps_when_only: true,
             minimal_animations: true,
+            animations: &animations,
             terminal: "wt.exe",
             active_colors: Some(([0xff, 0xc5, 0xb4, 0xff], [0xdb, 0xbb, 0xe2, 0xff])),
             rules: &[],
@@ -2513,6 +2539,7 @@ bind = $mainMod, Space, exec, caelestia shell drawers toggle launcher
         assert_eq!(reimported.border_radius, Some(10));
         assert_eq!(reimported.no_gaps_when_only, Some(true));
         assert_eq!(reimported.minimal_animations, Some(true));
+        assert_eq!(reimported.animations, animations);
         assert_eq!(reimported.terminal.as_deref(), Some("wt.exe"));
     }
 
@@ -2774,7 +2801,7 @@ return {
         let parsed = parse_caelestia_shell_str(json).unwrap();
         let icons = parsed.bar_status_icons.unwrap();
         assert_eq!(icons, ["lockStatus", "network", "battery"]);
-        let exported = export_caelestia_shell_json(12, 20, &icons, 5, false, "wt");
+        let exported = export_caelestia_shell_json(12, 20, &icons, 5, 1.0, "wt");
         let back = parse_caelestia_shell_str(&exported).unwrap();
         assert_eq!(back.bar_status_icons.as_deref(), Some(&icons[..]));
         assert_eq!(

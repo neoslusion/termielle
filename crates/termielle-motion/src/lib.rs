@@ -2,21 +2,25 @@
 //! and the Dynamic Island.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::time::Duration;
 
 pub mod drawer;
 pub mod spring2d;
+pub mod track;
 
 pub use drawer::{
     AnimSample, Animated, CLOSE_SPRING, DrawerAnimator, OPEN_SPRING, Spring, SpringState,
     slide_offset_px,
 };
 pub use spring2d::Spring2D;
+pub use track::{CubicBezier, Timing, Track};
 
 static ANIMATIONS_ENABLED: OnceLock<fn() -> bool> = OnceLock::new();
 static MOTION_STYLE: AtomicU8 = AtomicU8::new(Style::Springy as u8);
 static MOTION_SPEED: AtomicU8 = AtomicU8::new(Speed::Normal as u8);
+/// An `f32` as bits.
+static MOTION_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 
 /// Registers the host process's probe for whether animations should run
 /// (for example checking Windows client-area animation settings and game mode).
@@ -69,20 +73,34 @@ impl Speed {
 }
 
 /// Unified motion tokens driving every spring and transition duration in the shell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Motion {
     pub style: Style,
     pub speed: Speed,
+    /// Stretches every duration; 2 takes twice as long.
+    pub scale: f32,
     pub reduced: bool,
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Self {
+            style: Style::default(),
+            speed: Speed::default(),
+            scale: 1.0,
+            reduced: false,
+        }
+    }
 }
 
 impl Motion {
     fn k(&self) -> f32 {
-        match self.speed {
+        let speed = match self.speed {
             Speed::Relaxed => 0.72,
             Speed::Normal => 1.0,
             Speed::Snappy => 1.4,
-        }
+        };
+        speed / self.scale
     }
 
     fn spring(&self, omega: f32, zeta: f32) -> Option<Spring> {
@@ -153,10 +171,11 @@ impl Motion {
     }
 }
 
-/// Sets the active global motion style and speed.
-pub fn set_motion_config(style: Style, speed: Speed) {
+/// Sets the active global motion style, speed and duration scale (above 0).
+pub fn set_motion_config(style: Style, speed: Speed, scale: f32) {
     MOTION_STYLE.store(style as u8, Ordering::Relaxed);
     MOTION_SPEED.store(speed as u8, Ordering::Relaxed);
+    MOTION_SCALE.store(scale.to_bits(), Ordering::Relaxed);
 }
 
 /// Returns the active [`Motion`] token set for the current style, speed, and
@@ -165,6 +184,7 @@ pub fn current_motion() -> Motion {
     Motion {
         style: Style::from_u8(MOTION_STYLE.load(Ordering::Relaxed)),
         speed: Speed::from_u8(MOTION_SPEED.load(Ordering::Relaxed)),
+        scale: f32::from_bits(MOTION_SCALE.load(Ordering::Relaxed)),
         reduced: !animations_enabled(),
     }
 }
@@ -177,13 +197,11 @@ mod tests {
     fn calm_clamps_overshoot_and_disables_hop() {
         let springy = Motion {
             style: Style::Springy,
-            speed: Speed::Normal,
-            reduced: false,
+            ..Default::default()
         };
         let calm = Motion {
             style: Style::Calm,
-            speed: Speed::Normal,
-            reduced: false,
+            ..Default::default()
         };
         assert!(springy.panel().unwrap().overshoot() > 0.0);
         assert_eq!(calm.panel().unwrap().overshoot(), 0.0);
@@ -207,6 +225,14 @@ mod tests {
         assert!(normal.panel().unwrap().omega > relaxed.panel().unwrap().omega);
         assert!(snappy.content_in() < normal.content_in());
         assert!(normal.content_in() < relaxed.content_in());
+        let doubled = Motion {
+            scale: 2.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            doubled.content_in().as_millis(),
+            (normal.content_in() * 2).as_millis()
+        );
     }
 
     #[test]
