@@ -42,7 +42,7 @@ use termielle_wm::rules::{IdleInhibit, WindowAlphas, WindowDescriptor};
 use termielle_wm::snapshot::{
     ClientInfo, LayoutMode, MonitorId, MonitorSnapshot, WindowId, WmSnapshot,
 };
-use termielle_wm::tree::Corner;
+use termielle_wm::tree::{Corner, dragged_edge};
 use termielle_wm::{MonitorWorkArea, WindowManager};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -67,12 +67,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EndDeferWindowPos, EnumWindows,
-    FindWindowExW, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
-    GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, MSG, OBJID_WINDOW, PostThreadMessageW, RegisterClassW, SW_HIDE,
-    SW_RESTORE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
+    EndDeferWindowPos, EnumWindows, FindWindowExW, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, MSG, OBJID_WINDOW, PostThreadMessageW, RegisterClassW,
+    SW_HIDE, SW_RESTORE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
     ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
@@ -339,6 +339,7 @@ unsafe extern "system" fn win_event_proc(
         EVENT_SYSTEM_FOREGROUND
             | EVENT_SYSTEM_MINIMIZESTART
             | EVENT_SYSTEM_MINIMIZEEND
+            | EVENT_SYSTEM_MOVESIZESTART
             | EVENT_SYSTEM_MOVESIZEEND
             | EVENT_OBJECT_SHOW
             | EVENT_OBJECT_HIDE
@@ -599,6 +600,8 @@ struct WmRuntime {
     /// Where the last plan put its windows. Not where they are: some apps
     /// refuse their size, and must not be animated again on every change.
     placed: HashMap<isize, Rect>,
+    /// The window being dragged by its title bar or edge, and where it was.
+    dragged: Option<(WindowId, Rect)>,
     /// The tab bars of the last plan.
     bars: Vec<TabBar>,
     tabs: tabs::Tabs,
@@ -640,6 +643,7 @@ impl WmRuntime {
             closed: None,
             closing: Closing::default(),
             placed: HashMap::new(),
+            dragged: None,
             bars: Vec::new(),
             tabs: tabs::Tabs::default(),
             leaving: HashSet::new(),
@@ -859,7 +863,20 @@ impl WmRuntime {
                     self.apply_and_publish(border);
                 }
             }
+            EVENT_SYSTEM_MOVESIZESTART => {
+                self.dragged = current_visible_rect(hwnd).map(|r| (id, r));
+            }
             EVENT_SYSTEM_MOVESIZEEND if self.wm.is_managed(id) => {
+                let before = self.dragged.take().filter(|d| d.0 == id);
+                let resized = before
+                    .filter(|_| self.config.resize_on_border && !self.wm.is_floating(id))
+                    .zip(current_visible_rect(hwnd))
+                    .and_then(|((_, before), after)| dragged_edge(before, after));
+                if let Some((by, corner)) = resized {
+                    self.wm.resize_tile(id, by, corner);
+                    self.apply_and_publish(border);
+                    return;
+                }
                 // A title-bar drag ends like a Win+Alt drag: onto another monitor
                 // the window moves there; on its own, a tiled one swaps.
                 if self.wm.is_floating(id) {

@@ -10,6 +10,22 @@ pub struct Corner {
     pub top: bool,
 }
 
+/// How far an edge or corner was dragged to resize a window from `before` to
+/// `after`, and which one. `None` if it was moved, snapped or left as it was.
+pub fn dragged_edge(before: Rect, after: Rect) -> Option<((i32, i32), Corner)> {
+    // Windows may round a rect by a pixel or two.
+    let moved = |by: i32| by.abs() > 2;
+    let along = |start: i32, end: i32| match (moved(start), moved(end)) {
+        (true, true) => None,
+        (true, false) => Some((start, true)),
+        (false, true) => Some((end, false)),
+        (false, false) => Some((0, false)),
+    };
+    let (dx, left) = along(after.left - before.left, after.right - before.right)?;
+    let (dy, top) = along(after.top - before.top, after.bottom - before.bottom)?;
+    ((dx, dy) != (0, 0)).then_some(((dx, dy), Corner { left, top }))
+}
+
 /// A node in a binary space partition (BSP) tiling tree.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BspNode {
@@ -460,6 +476,25 @@ pub fn solve_workspace_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dragged_edge_is_told_from_a_move() {
+        let before = Rect::new(100, 100, 500, 400);
+        let edge = |l, t, r, b| dragged_edge(before, Rect::new(l, t, r, b));
+        let corner = |left, top| Corner { left, top };
+        assert_eq!(
+            edge(100, 100, 560, 401),
+            Some(((60, 0), corner(false, false)))
+        );
+        assert_eq!(
+            edge(70, 80, 500, 400),
+            Some(((-30, -20), corner(true, true)))
+        );
+        // Moved by its title bar, snapped to half a screen, not moved at all.
+        assert_eq!(edge(150, 130, 550, 430), None);
+        assert_eq!(edge(0, 0, 960, 1040), None);
+        assert_eq!(edge(101, 100, 501, 400), None);
+    }
 
     #[test]
     fn dragging_a_corner_leaves_the_other_edges_in_place() {

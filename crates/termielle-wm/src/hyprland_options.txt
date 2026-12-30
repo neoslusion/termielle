@@ -4,6 +4,7 @@
 # `name =value`: Termielle already behaves as this value asks.
 
 @used
+general:resize_on_border
 animations:enabled
 binds:allow_workspace_cycles
 binds:workspace_back_and_forth
@@ -60,24 +61,24 @@ binds:disable_keybind_grabbing
 binds:drag_center_window
 binds:drag_threshold
 binds:focus_preferred_method
-binds:hide_special_on_workspace_change =true
+binds:hide_special_on_workspace_change =1
 binds:ignore_group_lock
 binds:movefocus_cycles_fullscreen
 binds:movefocus_cycles_groupfirst
-binds:pass_mouse_when_bound
+binds:pass_mouse_when_bound =0
 binds:scroll_event_delay =0
 binds:window_direction_monitor_fallback
 binds:workspace_center_on
 cursor:default_monitor
 cursor:hide_on_key_press
 cursor:inactive_timeout
-cursor:no_warps
+cursor:no_warps =1
 cursor:persistent_warps
 cursor:warp_back_after_non_mouse_input
-cursor:warp_on_change_workspace
+cursor:warp_on_change_workspace =0
 cursor:warp_on_monitor_change
 cursor:warp_on_toggle_special
-cursor:zoom_factor
+cursor:zoom_factor =1
 decoration:dim_around
 decoration:dim_inactive
 decoration:dim_modal
@@ -98,9 +99,8 @@ general:col.nogroup_border_active
 general:extend_border_grab_area
 general:float_gaps
 general:hover_icon_on_border
-general:no_focus_fallback
+general:no_focus_fallback =1
 general:resize_corner
-general:resize_on_border
 general:snap:border_overlap
 general:snap:enabled
 general:snap:monitor_gap
@@ -125,7 +125,7 @@ group:insert_after_current =1
 group:merge_floated_into_tiled_on_groupbar
 group:merge_groups_on_drag
 group:merge_groups_on_groupbar
-input:float_switch_override_focus
+input:float_switch_override_focus =0
 input:follow_mouse
 input:follow_mouse_shrink
 input:follow_mouse_threshold
@@ -154,12 +154,12 @@ misc:close_special_on_empty
 misc:disable_autoreload
 misc:disable_hyprland_logo =1
 misc:disable_splash_rendering =1
-misc:enable_swallow
+misc:enable_swallow =0
 misc:exit_window_retains_fullscreen
 misc:float_force_onscreen
 misc:focus_on_activate =1
 misc:force_default_wallpaper =0
-misc:initial_workspace_tracking
+misc:initial_workspace_tracking =0
 misc:mouse_move_focuses_monitor
 misc:new_float_force_onscreen
 misc:size_limits_tiled

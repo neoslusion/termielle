@@ -89,6 +89,8 @@ pub struct WmConfig {
     pub auto_group: bool,
     /// Asking for the workspace already shown goes back to the previous one.
     pub workspace_back_and_forth: bool,
+    /// Dragging the edge of a tiled window resizes its tile.
+    pub resize_on_border: bool,
     /// The tabs above a window group.
     pub groupbar: termielle_wm::groupbar::GroupBar,
     /// Border colours of window groups, where they differ from other windows.
@@ -231,6 +233,7 @@ impl Default for WmConfig {
             focus_ends_maximized: true,
             auto_group: true,
             workspace_back_and_forth: false,
+            resize_on_border: false,
             groupbar: termielle_wm::groupbar::GroupBar::default(),
             group_borders: termielle_wm::groupbar::GroupBorders::default(),
             border_width: 2,

@@ -569,6 +569,8 @@ pub struct DotfileImport {
     pub focus_ends_maximized: Option<bool>,
     pub auto_group: Option<bool>,
     pub workspace_back_and_forth: Option<bool>,
+    /// `general:resize_on_border`.
+    pub resize_on_border: Option<bool>,
     pub groupbar: Option<GroupBar>,
     pub group_borders: Option<GroupBorders>,
     pub border_width: Option<u32>,
@@ -927,6 +929,10 @@ fn parse_hyprland_into(
                     Some(v) => out.workspace_back_and_forth = Some(v),
                     None => skip = bad_value(),
                 },
+            },
+            ("general", "resize_on_border") => match parse_hypr_bool(&val) {
+                Some(v) => out.resize_on_border = Some(v),
+                None => skip = bad_value(),
             },
             ("group", "auto_group") => {
                 if let Some(v) = parse_hypr_bool(&val) {
@@ -1542,6 +1548,7 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
     take_opt!(focus_ends_maximized);
     take_opt!(auto_group);
     take_opt!(workspace_back_and_forth);
+    take_opt!(resize_on_border);
     take_opt!(groupbar);
     take_opt!(group_borders);
     take_opt!(border_width);
@@ -3732,8 +3739,10 @@ bind = Super, Page_Down, workspace, r+1
 bind = Ctrl+Super, Up, workspace, r-5
 bind = Super+Shift, U, movetoworkspace, special
 bindmd = Super, mouse:272, move window, movewindow
+general:resize_on_border = true
 ";
         let import = parse_hyprland_str(conf, ImportOptions::default());
+        assert_eq!(import.resize_on_border, Some(true));
         let binds: Vec<_> = import
             .keybinds
             .iter()
