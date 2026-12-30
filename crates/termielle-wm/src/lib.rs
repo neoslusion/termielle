@@ -8,6 +8,7 @@ pub mod animation;
 pub mod coverage;
 pub mod dotfiles;
 pub mod geometry;
+pub mod groupbar;
 #[cfg(feature = "lua")]
 pub mod hypr_lua;
 pub mod rules;
@@ -18,6 +19,7 @@ pub mod tree;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use geometry::{Direction, Rect, directional_score};
+use groupbar::{GroupBar, TabBar};
 use rules::{FloatEffects, RuleAction, WindowDescriptor, WindowRule, evaluate_rules};
 use serde::{Deserialize, Serialize};
 use snapshot::{
@@ -52,6 +54,7 @@ pub struct TilingSettings {
     pub maximized_gaps_out: Option<i32>,
     /// A new window joins the focused group (`group:auto_group`).
     pub auto_group: bool,
+    pub groupbar: GroupBar,
     pub workspace_count: u8,
     pub rules: Vec<WindowRule>,
 }
@@ -68,6 +71,7 @@ impl Default for TilingSettings {
             single_gaps_out: None,
             maximized_gaps_out: None,
             auto_group: true,
+            groupbar: GroupBar::default(),
             workspace_count: 5,
             rules: Vec::new(),
         }
@@ -1381,11 +1385,12 @@ impl WindowManager {
         }
 
         let mut placements = Vec::new();
+        let mut tabs = Vec::new();
         for &ws_id in &active_ws_ids {
             let area = self.workspace_work_area(ws_id);
             let (gaps_in, gaps_out) = self.workspace_gaps(ws_id);
             let ws = self.workspace(ws_id);
-            placements.extend(solve_workspace_layout(
+            let mut tiles = solve_workspace_layout(
                 ws.layout,
                 ws.tree.as_ref(),
                 ws.master_ratio,
@@ -1393,7 +1398,9 @@ impl WindowManager {
                 gaps_in,
                 gaps_out,
                 no_gaps_when_only,
-            ));
+            );
+            self.reserve_tab_bars(ws, &mut tiles, &mut tabs);
+            placements.extend(tiles);
         }
 
         // Special scratchpad workspaces: reveal active one in a centered overlay rect, cloak others.
@@ -1444,6 +1451,53 @@ impl WindowManager {
             cloaked,
             placements,
             focused,
+            tabs,
+        }
+    }
+
+    /// Makes room above each group's window for its tabs.
+    fn reserve_tab_bars(
+        &self,
+        ws: &WorkspaceState,
+        tiles: &mut [WindowPlacement],
+        tabs: &mut Vec<TabBar>,
+    ) {
+        let monitor = self.workspace_monitor_id(ws.id);
+        let reserved = self.scaled(monitor, self.settings.groupbar.reserved());
+        // Maximized windows lie on top of each other: only the front one's bar shows.
+        let front = ws
+            .focused
+            .filter(|f| ws.layout == LayoutMode::Monocle && tiles.iter().any(|t| t.window == *f));
+        for tile in tiles {
+            let Some(hidden) = ws.groups.get(&tile.window) else {
+                continue;
+            };
+            // A tile this low keeps its height for the window.
+            if reserved == 0 || tile.rect.height() < reserved * 3 {
+                continue;
+            }
+            let strip = Rect::new(
+                tile.rect.left,
+                tile.rect.top,
+                tile.rect.right,
+                tile.rect.top + reserved,
+            );
+            tile.rect.top = strip.bottom;
+            if front.is_some_and(|f| f != tile.window) {
+                continue;
+            }
+            let mut windows = vec![tile.window];
+            windows.extend(hidden);
+            // Cycling only turns the ring, so starting at the same window
+            // every time keeps each tab in its place.
+            let first = (0..windows.len()).min_by_key(|&i| windows[i]).unwrap_or(0);
+            windows.rotate_left(first);
+            tabs.push(TabBar {
+                rect: strip,
+                windows,
+                shown: tile.window,
+                locked: self.locked_groups.contains(&tile.window),
+            });
         }
     }
 
@@ -2386,6 +2440,44 @@ mod tests {
         wm.set_focused(c);
         assert_eq!(wm.compute_plan().visible, [c], "focus shows a hidden tab");
         assert!(wm.next_tab(c).is_some());
+    }
+
+    #[test]
+    fn a_group_gets_a_strip_for_its_tabs() {
+        let (a, b, c) = (WindowId(1), WindowId(2), WindowId(3));
+        let mut wm = test_wm();
+        for w in [a, b] {
+            wm.manage_window(w, &tileable("app.exe"));
+        }
+        wm.set_focused(a);
+        assert!(wm.compute_plan().tabs.is_empty());
+        let top = wm.compute_plan().placements[0].rect.top;
+        assert!(wm.toggle_group());
+        wm.manage_window(c, &tileable("app.exe"));
+
+        let plan = wm.compute_plan();
+        let [bar] = &plan.tabs[..] else {
+            panic!("one group, one bar: {:?}", plan.tabs)
+        };
+        // Hyprland's defaults: two gaps of 2, an indicator of 3, tabs of 14.
+        assert_eq!((bar.rect.top, bar.rect.height()), (top, 21));
+        assert_eq!(plan.placements[0].rect.top, bar.rect.bottom);
+        assert_eq!((bar.shown, bar.locked), (c, false));
+
+        let order = bar.windows.clone();
+        assert_eq!(order.len(), 3);
+        wm.lock_group(None);
+        let next = wm.cycle_group(1).unwrap();
+        let bar = wm.compute_plan().tabs.remove(0);
+        assert_eq!((bar.shown, bar.locked), (next, true));
+        assert_eq!(bar.windows, order, "cycling leaves every tab in its place");
+
+        let mut settings = wm.settings().clone();
+        settings.groupbar.enabled = false;
+        wm.update_settings(settings);
+        let plan = wm.compute_plan();
+        assert!(plan.tabs.is_empty());
+        assert_eq!(plan.placements[0].rect.top, top);
     }
 
     #[test]

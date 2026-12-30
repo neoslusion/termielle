@@ -1,6 +1,7 @@
 //! Immutable snapshots and action plans emitted by the tiling state machine.
 
 use crate::geometry::Rect;
+use crate::groupbar::TabBar;
 use serde::{Deserialize, Serialize};
 
 /// Opaque platform window identifier (wraps Win32 `HWND` as `isize`).
@@ -70,6 +71,8 @@ pub struct LayoutPlan {
     pub placements: Vec<WindowPlacement>,
     /// Currently focused window (used for active border highlight & focus restoration).
     pub focused: Option<WindowId>,
+    /// The tab bars of the groups on screen.
+    pub tabs: Vec<TabBar>,
 }
 
 /// Summary of one workspace for the Caelestia bar and `ctl status`.

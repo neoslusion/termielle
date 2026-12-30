@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::animation::Animations;
 use crate::coverage::{self, Coverage, Group, Skip};
 use crate::geometry::Direction;
+use crate::groupbar::{GroupBar, GroupBorders};
 use crate::rules::{Alpha, RuleAction, RuleLen, WindowAlphas, WindowRule};
 use crate::snapshot::{LayoutMode, WindowId};
 
@@ -349,6 +350,8 @@ pub struct DotfileImport {
     /// `input:focus_on_close = 1`: focus goes to the window under the pointer.
     pub focus_on_close_cursor: Option<bool>,
     pub auto_group: Option<bool>,
+    pub groupbar: Option<GroupBar>,
+    pub group_borders: Option<GroupBorders>,
     pub border_width: Option<u32>,
     pub border_radius: Option<u32>,
     pub frame_thickness: Option<u32>,
@@ -688,6 +691,37 @@ fn parse_hyprland_into(
                 if let Some(v) = parse_hypr_bool(&val) {
                     out.auto_group = Some(v);
                 } else {
+                    skip = bad_value();
+                }
+            }
+            // `group { groupbar { height` or `group:groupbar:height`.
+            ("group.groupbar" | "group", option)
+                if eff_sec == "group.groupbar" || option.starts_with("groupbar:") =>
+            {
+                let option = option.trim_start_matches("groupbar:");
+                match out.groupbar.get_or_insert_default().set(option, &val) {
+                    Some(true) => {}
+                    Some(false) => skip = bad_value(),
+                    None => skip = coverage::hyprland_option(&name, &val),
+                }
+            }
+            (
+                "group",
+                state @ ("col.border_active"
+                | "col.border_inactive"
+                | "col.border_locked_active"
+                | "col.border_locked_inactive"),
+            ) => {
+                // Windows draws one colour, so a gradient gives its first.
+                let color = val.split_whitespace().find_map(parse_hypr_color_bgra);
+                let borders = out.group_borders.get_or_insert_default();
+                *match state {
+                    "col.border_active" => &mut borders.active,
+                    "col.border_inactive" => &mut borders.inactive,
+                    "col.border_locked_active" => &mut borders.locked_active,
+                    _ => &mut borders.locked_inactive,
+                } = color;
+                if color.is_none() {
                     skip = bad_value();
                 }
             }
@@ -1249,6 +1283,8 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
     take_opt!(gaps_workspaces);
     take_opt!(focus_on_close_cursor);
     take_opt!(auto_group);
+    take_opt!(groupbar);
+    take_opt!(group_borders);
     take_opt!(border_width);
     take_opt!(border_radius);
     take_opt!(frame_thickness);
@@ -1636,13 +1672,13 @@ fn add_workspace_rule(val: &str, out: &mut DotfileImport) -> Option<(Group, Stri
     others.then(|| (Group::Yet, "only its gaps are used".to_owned()))
 }
 
-fn parse_first_i32(val: &str) -> Option<i32> {
+pub(crate) fn parse_first_i32(val: &str) -> Option<i32> {
     val.split(|c: char| c.is_whitespace() || c == ',')
         .find(|tok| !tok.is_empty())
         .and_then(|tok| tok.parse::<i32>().ok())
 }
 
-fn parse_hypr_bool(val: &str) -> Option<bool> {
+pub(crate) fn parse_hypr_bool(val: &str) -> Option<bool> {
     match val.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
@@ -3736,5 +3772,25 @@ bind = SUPER+ALT, L, global, caelestia:lock
         assert_eq!(read.gaps_workspaces, Some(30));
         assert_eq!(read.focus_on_close_cursor, Some(true));
         assert_eq!(read.coverage.skipped.len(), 1, "only workspace 3's rule");
+    }
+
+    #[test]
+    fn group_tabs_and_borders_follow_the_dotfiles() {
+        let nested = "group {\n col.border_active = rgba(11223344) rgba(ffffffff)\n groupbar {\n \
+             height = 25\n font_family = JetBrains Mono NF\n text_color = rgb(010203)\n \
+             col.locked_active = rgba(aabbccd4)\n text_color_inactive = -1\n blur = true\n \
+             gaps_in = wide\n }\n}\n";
+        let read = parse_hyprland_str(nested, ImportOptions::default());
+        let bar = read.groupbar.unwrap();
+        assert_eq!((bar.height, bar.gaps_in), (25, 2));
+        assert_eq!(bar.font_family, "JetBrains Mono NF");
+        assert_eq!(bar.text_color(false, true), [3, 2, 1, 255]);
+        assert_eq!(bar.colors.pick(true, true), [0xcc, 0xbb, 0xaa, 0xd4]);
+        let borders = read.group_borders.unwrap();
+        assert_eq!(borders.active, Some([0x33, 0x22, 0x11, 0x44]));
+        assert_eq!(borders.inactive, None);
+
+        let flat = parse_hyprland_str("group:groupbar:height = 30\n", ImportOptions::default());
+        assert_eq!(flat.groupbar.unwrap().height, 30);
     }
 }

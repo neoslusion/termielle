@@ -17,6 +17,8 @@ pub(super) struct TextKey {
     pub bold: bool,
     pub align: Align,
     pub label: bool,
+    /// Empty is the shell's own font.
+    pub family: String,
 }
 
 pub(super) type Coverage = Vec<(u16, u16, u8)>;
@@ -42,6 +44,7 @@ impl TextCache {
         bold: bool,
         align: Align,
         label: bool,
+        family: &str,
     ) -> Option<Rc<Coverage>> {
         let mut cache = self.entries.borrow_mut();
         let pos = cache.iter().position(|(k, _)| {
@@ -51,6 +54,7 @@ impl TextCache {
                 && k.bold == bold
                 && k.align == align
                 && k.label == label
+                && k.family == family
                 && k.text == text
         })?;
         let entry = cache.remove(pos)?;
@@ -83,8 +87,9 @@ pub(super) fn get(
     bold: bool,
     align: Align,
     label: bool,
+    family: &str,
 ) -> Option<Rc<Coverage>> {
-    THREAD_CACHE.with(|cache| cache.get(text, width, height, font_size, bold, align, label))
+    THREAD_CACHE.with(|cache| cache.get(text, width, height, font_size, bold, align, label, family))
 }
 
 pub(super) fn insert(key: TextKey, mask: Coverage) -> Rc<Coverage> {

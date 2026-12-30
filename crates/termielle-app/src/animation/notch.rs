@@ -245,7 +245,32 @@ pub fn draw_label(
     color: [u8; 4],
     align: Align,
 ) {
-    draw_aligned(frame, text, rect, font_size, bold, color, align, true);
+    draw_aligned(frame, text, rect, font_size, bold, color, align, true, "");
+}
+
+/// Centred text in an installed font of the user's choice; the shell's own
+/// when `family` is empty.
+pub fn draw_label_in(
+    frame: &mut FrameBuffer,
+    text: &str,
+    rect: (i32, i32, u32, u32),
+    font_size: i32,
+    color: [u8; 4],
+    family: &str,
+) {
+    // The adjustments a label gets are measured on the shell's fonts.
+    let label = family.is_empty();
+    draw_aligned(
+        frame,
+        text,
+        rect,
+        font_size,
+        false,
+        color,
+        Align::Centre,
+        label,
+        family,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -258,6 +283,7 @@ fn draw_aligned(
     color: [u8; 4],
     align: Align,
     label: bool,
+    family: &str,
 ) {
     let (x, y, max_w, height) = rect;
     if text.is_empty() || max_w == 0 || font_size <= 0 {
@@ -271,7 +297,7 @@ fn draw_aligned(
     );
     let h = su(frame, height);
     let w = max_w;
-    if let Some(mask) = super::text_cache::get(text, w, h, font_size, bold, align, label) {
+    if let Some(mask) = super::text_cache::get(text, w, h, font_size, bold, align, label, family) {
         paint_text_mask(frame, &mask, x, y, color);
         return;
     }
@@ -283,6 +309,7 @@ fn draw_aligned(
         bold,
         align,
         label,
+        family: family.to_owned(),
     };
     // Supersampled scratch dimensions. The 2x2 box average in the blend loop
     // below is what turns the extra raster into extra edge information.
@@ -294,7 +321,9 @@ fn draw_aligned(
     // same measurements with even digits.
     let number =
         label && text.chars().any(|c| c.is_ascii_digit()) && !text.chars().any(char::is_alphabetic);
-    let font_name = crate::win_util::encode_wide(if icons {
+    let font_name = crate::win_util::encode_wide(if !family.is_empty() {
+        family
+    } else if icons {
         "Segoe Fluent Icons"
     } else if number {
         "Segoe UI"

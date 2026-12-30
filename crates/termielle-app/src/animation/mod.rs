@@ -1,5 +1,6 @@
 //! Drawing into premultiplied BGRA frames, text, and springs.
 
+pub(crate) mod fonts;
 pub(crate) mod gif;
 pub mod notch;
 mod text_cache;

@@ -106,20 +106,17 @@ impl ActiveBorder {
     pub(crate) fn sync_inactive(
         &mut self,
         target: Option<HWND>,
-        windows: impl Iterator<Item = HWND>,
-        colorref: Option<u32>,
+        windows: impl Iterator<Item = (HWND, u32)>,
     ) {
         let mut before = std::mem::take(&mut self.inactive);
-        if let Some(colorref) = colorref {
-            for hwnd in windows {
-                if Some(hwnd) == target || unsafe { IsZoomed(hwnd) }.as_bool() {
-                    continue;
-                }
-                if before.remove(&(hwnd.0 as isize)) != Some(colorref) {
-                    set_border_color(hwnd, colorref);
-                }
-                self.inactive.insert(hwnd.0 as isize, colorref);
+        for (hwnd, colorref) in windows {
+            if Some(hwnd) == target || unsafe { IsZoomed(hwnd) }.as_bool() {
+                continue;
             }
+            if before.remove(&(hwnd.0 as isize)) != Some(colorref) {
+                set_border_color(hwnd, colorref);
+            }
+            self.inactive.insert(hwnd.0 as isize, colorref);
         }
         for raw in before.into_keys() {
             reset_border_color(HWND(raw as *mut c_void));
@@ -224,7 +221,7 @@ fn extended_frame_rect(hwnd: HWND) -> Option<RECT> {
 
 impl Drop for ActiveBorder {
     fn drop(&mut self) {
-        self.sync_inactive(None, std::iter::empty(), None);
+        self.sync_inactive(None, std::iter::empty());
         self.hide();
     }
 }

@@ -19,6 +19,7 @@ mod morph;
 mod mouse;
 mod opacity;
 mod slide;
+mod tabs;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -36,6 +37,7 @@ use slide::{Slider, Switch};
 use termielle_core::{IslandConfig, WmConfig};
 use termielle_wm::dotfiles::{BindAction, resolve_cross_env_command};
 use termielle_wm::geometry::{Direction, Rect};
+use termielle_wm::groupbar::TabBar;
 use termielle_wm::rules::{WindowAlphas, WindowDescriptor};
 use termielle_wm::snapshot::{
     ClientInfo, LayoutMode, MonitorId, MonitorSnapshot, WindowId, WmSnapshot,
@@ -59,17 +61,18 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow,
     DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, EndDeferWindowPos, EnumWindows, FindWindowExW, GA_ROOT, GW_OWNER,
-    GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MSG, OBJID_WINDOW,
-    PostThreadMessageW, RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOWNA, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EndDeferWindowPos, EnumWindows,
+    FindWindowExW, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, MSG, OBJID_WINDOW, PostThreadMessageW, RegisterClassW, SW_HIDE,
+    SW_RESTORE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -324,6 +327,7 @@ unsafe extern "system" fn win_event_proc(
             | EVENT_OBJECT_HIDE
             | EVENT_OBJECT_DESTROY
             | EVENT_OBJECT_LOCATIONCHANGE
+            | EVENT_OBJECT_NAMECHANGE
             | EVENT_OBJECT_CLOAKED
             | EVENT_OBJECT_UNCLOAKED
     );
@@ -490,7 +494,10 @@ fn spawn_wm_thread(initial_cfg: WmConfig) -> windows::core::Result<MessageThread
                         let hwnd = HWND(msg.lParam.0 as *mut c_void);
                         runtime.handle_winevent(event, time, hwnd, &mut border);
                     }
-                    MSG_SLIDE_SETTLED => runtime.hide_left_windows(msg.wParam.0),
+                    MSG_SLIDE_SETTLED => {
+                        runtime.hide_left_windows(msg.wParam.0);
+                        runtime.sync_tabs();
+                    }
                     MSG_MORPH_SETTLED => {
                         if runtime.morph == Some(msg.wParam.0) {
                             runtime.morph = None;
@@ -568,6 +575,9 @@ struct WmRuntime {
     /// Where the last plan put its windows. Not where they are: some apps
     /// refuse their size, and must not be animated again on every change.
     placed: HashMap<isize, Rect>,
+    /// The tab bars of the last plan.
+    bars: Vec<TabBar>,
+    tabs: tabs::Tabs,
     /// Members of `cloaked` still shown, because the slide needs their picture.
     leaving: HashSet<isize>,
     /// When windows were last hidden, on the clock window events use.
@@ -602,6 +612,8 @@ impl WmRuntime {
             closed: None,
             closing: Closing::default(),
             placed: HashMap::new(),
+            bars: Vec::new(),
+            tabs: tabs::Tabs::default(),
             leaving: HashSet::new(),
             hidden_at: 0,
             unfocused: None,
@@ -745,6 +757,11 @@ impl WmRuntime {
                 // Fast path: only update active border if the focused window moved.
                 if self.wm.focused_window() == Some(id) {
                     self.sync_border(border);
+                }
+            }
+            EVENT_OBJECT_NAMECHANGE => {
+                if self.bars.iter().any(|bar| bar.windows.contains(&id)) {
+                    self.sync_tabs();
                 }
             }
             EVENT_SYSTEM_FOREGROUND => {
@@ -1211,6 +1228,7 @@ impl WmRuntime {
 
         // 2. Apply exact tiled placements atomically via DeferWindowPos.
         apply_placements(&plan.placements);
+        self.bars = plan.tabs;
 
         // 3. Publish fresh snapshot, clients, and monitors to Caelestia bar + `--ctl`.
         if let Ok(mut guard) = hub().clients.write() {
@@ -1442,9 +1460,28 @@ impl WmRuntime {
         self.opacity.sync(wanted.into_iter());
     }
 
-    /// Brings the look of the windows, border and opacity, up to date.
+    /// Moving pictures cover the windows during an animation; the tabs come
+    /// back with the real ones.
+    fn sync_tabs(&mut self) {
+        let shown = self.config.enabled && !self.sliding && self.morph.is_none();
+        let bars: &[TabBar] = if shown { &self.bars } else { &[] };
+        self.tabs
+            .sync(bars, self.wm.focused_window(), &self.config.groupbar);
+    }
+
+    /// The border colour the dotfiles give a window's group, if it is in one.
+    fn group_border(&self, window: WindowId, active: bool) -> Option<[u8; 4]> {
+        if !self.wm.is_group(window) {
+            return None;
+        }
+        let locked = self.wm.is_group_locked(window);
+        self.config.group_borders.pick(active, locked)
+    }
+
+    /// Brings the look of the windows, border, tabs and opacity, up to date.
     fn sync_border(&mut self, border: &mut Option<ActiveBorder>) {
         self.sync_opacity();
+        self.sync_tabs();
         let Some(border) = border.as_mut() else {
             return;
         };
@@ -1453,22 +1490,28 @@ impl WmRuntime {
             border.hide();
             return;
         }
-        let target = self.wm.focused_window().map(|id| HWND(id.0 as *mut c_void));
+        let focused = self.wm.focused_window();
+        let target = focused.map(|id| HWND(id.0 as *mut c_void));
         let mut scheme = crate::theme::wallpaper::current_scheme(false);
         if let Some((c1, c2)) = self.config.active_border_colors {
             scheme.accent = c1;
             scheme.accent_secondary = c2;
         }
+        if let Some(color) = focused.and_then(|id| self.group_border(id, true)) {
+            scheme.accent = color;
+        }
         let enabled = self.config.enabled && self.config.active_border;
+        let usual = self.config.inactive_border_color;
         border.sync_inactive(
             target,
             self.wm
                 .managed_windows()
-                .map(|id| HWND(id.0 as *mut c_void)),
-            self.config
-                .inactive_border_color
                 .filter(|_| enabled && self.config.border_width > 0)
-                .map(|color| border::inactive_colorref(color, scheme.surface)),
+                .filter_map(|id| {
+                    let color = self.group_border(id, false).or(usual)?;
+                    let color = border::inactive_colorref(color, scheme.surface);
+                    Some((HWND(id.0 as *mut c_void), color))
+                }),
         );
         border.sync(
             target,
@@ -1758,17 +1801,19 @@ fn window_class(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len.min(buf.len())])
 }
 
+fn window_title(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let got = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..got.min(buf.len())])
+}
+
 fn inspect_window(hwnd: HWND) -> WindowDescriptor {
     let class_name = window_class(hwnd);
-
-    let title_len = unsafe { GetWindowTextLengthW(hwnd) };
-    let title = if title_len > 0 {
-        let mut buf = vec![0u16; title_len as usize + 1];
-        let got = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
-        String::from_utf16_lossy(&buf[..got.min(buf.len())])
-    } else {
-        String::new()
-    };
+    let title = window_title(hwnd);
 
     // Windows hosts a Store app's frame; the app itself owns the window inside.
     let app_window = if class_name == STORE_FRAME_CLASS {

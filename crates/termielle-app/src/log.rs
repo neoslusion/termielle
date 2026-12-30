@@ -30,6 +30,8 @@ pub enum LogEvent {
     PanelFallback,
     /// A panel's content could not be drawn.
     DrawFailed,
+    /// A font the dotfiles name is not installed; the shell's own is used.
+    FontMissing,
 }
 
 /// One log line.

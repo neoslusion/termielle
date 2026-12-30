@@ -84,6 +84,12 @@ impl AppConfig {
         if let Some(v) = import.auto_group {
             self.island.wm.auto_group = v;
         }
+        if let Some(bar) = &import.groupbar {
+            self.island.wm.groupbar = bar.clone();
+        }
+        if let Some(borders) = import.group_borders {
+            self.island.wm.group_borders = borders;
+        }
         if let Some(v) = import.border_width {
             self.island.wm.border_width = v;
         }

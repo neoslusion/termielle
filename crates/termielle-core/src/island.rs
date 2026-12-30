@@ -85,6 +85,10 @@ pub struct WmConfig {
     pub focus_on_close_cursor: bool,
     /// New windows join the focused group.
     pub auto_group: bool,
+    /// The tabs above a window group.
+    pub groupbar: termielle_wm::groupbar::GroupBar,
+    /// Border colours of window groups, where they differ from other windows.
+    pub group_borders: termielle_wm::groupbar::GroupBorders,
     /// Active window border width in logical pixels (0 hides border).
     pub border_width: u32,
     /// Active window border corner radius in logical pixels.
@@ -219,6 +223,8 @@ impl Default for WmConfig {
             gaps_workspaces: 0,
             focus_on_close_cursor: false,
             auto_group: true,
+            groupbar: termielle_wm::groupbar::GroupBar::default(),
+            group_borders: termielle_wm::groupbar::GroupBorders::default(),
             border_width: 2,
             border_radius: 15,
             active_border: true,
@@ -306,6 +312,7 @@ impl WmConfig {
             single_gaps_out: self.single_gaps_out,
             maximized_gaps_out: self.maximized_gaps_out,
             auto_group: self.auto_group,
+            groupbar: self.groupbar.clone(),
             default_layout: self.default_layout,
             default_split_ratio: self.default_split_ratio,
             no_gaps_when_only: self.no_gaps_when_only,
