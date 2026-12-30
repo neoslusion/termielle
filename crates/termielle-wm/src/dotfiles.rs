@@ -15,6 +15,9 @@ use crate::rules::{
 };
 use crate::snapshot::{LayoutMode, WindowId};
 
+/// Starts the note on a Lua config that failed before its end.
+pub const LUA_STOPPED: &str = "hyprland.lua stopped early";
+
 /// A portable WM keybinding parsed from Hyprland `bind = MOD, KEY, DISPATCHER, ARG`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Keybind {

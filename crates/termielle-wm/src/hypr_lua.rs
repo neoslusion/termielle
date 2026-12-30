@@ -186,7 +186,7 @@ pub fn lua_config_to_conf(path: &Path) -> Result<(String, Vec<String>), String> 
         .exec()
     {
         // What ran before the error is still used.
-        notes.push(format!("hyprland.lua stopped early: {err}"));
+        notes.push(format!("{}: {err}", crate::dotfiles::LUA_STOPPED));
     }
     let rec: Table = lua
         .globals()
