@@ -1,4 +1,4 @@
-//! Native Windows 11 DWM active window border styling.
+//! Native Windows 11 DWM window border styling.
 //!
 //! Instead of placing a topmost `WS_EX_LAYERED` overlay over the focused window
 //! (which forces DWM to alpha-composite over the app's entire bounding rect and
@@ -8,6 +8,7 @@
 //! Zero overlay windows, zero DWM overdraw, zero GPU/CPU overhead, and clean
 //! restoration to `DWMWA_COLOR_DEFAULT` on blur or shutdown.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 
@@ -21,6 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisibl
 
 /// Restores Windows' default border color (`DWMWA_COLOR_DEFAULT = 0xFFFFFFFF`).
 const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+/// Draws no border at all.
+const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
 /// `DWM_WINDOW_CORNER_PREFERENCE` values from `dwmapi.h`.
 const DWMWCP_DONOTROUND: u32 = 1;
@@ -31,6 +34,19 @@ const DWMWCP_ROUNDSMALL: u32 = 3;
 #[inline]
 pub(crate) fn bgra_to_colorref(bgra: [u8; 4]) -> u32 {
     u32::from(bgra[2]) | (u32::from(bgra[1]) << 8) | (u32::from(bgra[0]) << 16)
+}
+
+/// The border for windows without focus. Windows draws borders opaque, so a
+/// see-through colour is mixed with the scheme's surface instead.
+pub(crate) fn inactive_colorref(color: [u8; 4], surface: [u8; 4]) -> u32 {
+    let alpha = u32::from(color[3]);
+    if alpha == 0 {
+        return DWMWA_COLOR_NONE;
+    }
+    let mix = |i: usize| {
+        ((u32::from(color[i]) * alpha + u32::from(surface[i]) * (255 - alpha) + 127) / 255) as u8
+    };
+    bgra_to_colorref([mix(0), mix(1), mix(2), 255])
 }
 
 #[inline]
@@ -69,6 +85,8 @@ pub(crate) struct ActiveBorder {
     last_rect: Option<RECT>,
     last_colorref: Option<u32>,
     last_corner_pref: Option<u32>,
+    /// The windows without focus we coloured, and how.
+    inactive: HashMap<isize, u32>,
 }
 
 impl ActiveBorder {
@@ -78,12 +96,45 @@ impl ActiveBorder {
             last_rect: None,
             last_colorref: None,
             last_corner_pref: None,
+            inactive: HashMap::new(),
         })
+    }
+
+    /// Colours the borders of `windows` other than `target`, and gives those
+    /// coloured before but no longer listed their own border back. Call it
+    /// before [`Self::sync`], which then leaves the previous target alone.
+    pub(crate) fn sync_inactive(
+        &mut self,
+        target: Option<HWND>,
+        windows: impl Iterator<Item = HWND>,
+        colorref: Option<u32>,
+    ) {
+        let mut before = std::mem::take(&mut self.inactive);
+        if let Some(colorref) = colorref {
+            for hwnd in windows {
+                if Some(hwnd) == target || unsafe { IsZoomed(hwnd) }.as_bool() {
+                    continue;
+                }
+                if before.remove(&(hwnd.0 as isize)) != Some(colorref) {
+                    set_border_color(hwnd, colorref);
+                }
+                self.inactive.insert(hwnd.0 as isize, colorref);
+            }
+        }
+        for raw in before.into_keys() {
+            reset_border_color(HWND(raw as *mut c_void));
+        }
+    }
+
+    fn release(&self, hwnd: HWND) {
+        if !self.inactive.contains_key(&(hwnd.0 as isize)) {
+            reset_border_color(hwnd);
+        }
     }
 
     pub(crate) fn hide(&mut self) {
         if let Some(prev) = self.last_target.take() {
-            reset_border_color(prev);
+            self.release(prev);
         }
         self.last_rect = None;
         self.last_colorref = None;
@@ -130,7 +181,7 @@ impl ActiveBorder {
 
         if let Some(prev) = self.last_target {
             if prev != target {
-                reset_border_color(prev);
+                self.release(prev);
             }
         }
 
@@ -173,6 +224,7 @@ fn extended_frame_rect(hwnd: HWND) -> Option<RECT> {
 
 impl Drop for ActiveBorder {
     fn drop(&mut self) {
+        self.sync_inactive(None, std::iter::empty(), None);
         self.hide();
     }
 }
@@ -212,6 +264,20 @@ fn set_corner_preference(hwnd: HWND, pref: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_see_through_inactive_border_sinks_into_the_surface() {
+        let surface = [0x18, 0x13, 0x13, 0xff];
+        assert_eq!(
+            inactive_colorref([0xd1, 0xc5, 0xc8, 0xff], surface),
+            0x00d1_c5c8
+        );
+        assert_eq!(
+            inactive_colorref([0xd1, 0xc5, 0xc8, 0x11], surface),
+            0x0024_1f1f
+        );
+        assert_eq!(inactive_colorref([1, 2, 3, 0], surface), DWMWA_COLOR_NONE);
+    }
 
     #[test]
     fn bgra_converts_to_win32_colorref_bgr() {

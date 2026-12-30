@@ -90,6 +90,9 @@ impl AppConfig {
         if let Some(colors) = import.active_border_colors {
             self.island.wm.active_border_colors = Some(colors);
         }
+        if let Some(color) = import.inactive_border_color {
+            self.island.wm.inactive_border_color = Some(color);
+        }
         if let Some(layout) = import.default_layout {
             self.island.wm.default_layout = layout;
         }

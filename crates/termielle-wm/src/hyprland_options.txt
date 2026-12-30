@@ -9,6 +9,7 @@ decoration:rounding
 dwindle:default_split_ratio
 general:border_size
 general:col.active_border
+general:col.inactive_border
 general:gaps_in
 general:gaps_out
 general:layout
@@ -60,7 +61,6 @@ dwindle:special_scale_factor
 dwindle:split_bias
 dwindle:split_width_multiplier
 dwindle:use_active_for_splits
-general:col.inactive_border
 general:col.nogroup_border
 general:col.nogroup_border_active
 general:extend_border_grab_area
@@ -156,7 +156,7 @@ misc:disable_splash_rendering =1
 misc:enable_swallow
 misc:exit_window_retains_fullscreen
 misc:float_force_onscreen
-misc:focus_on_activate
+misc:focus_on_activate =1
 misc:force_default_wallpaper =0
 misc:initial_workspace_tracking
 misc:mouse_move_focuses_monitor

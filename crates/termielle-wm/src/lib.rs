@@ -337,6 +337,13 @@ impl WindowManager {
         self.window_workspace.contains_key(&window) || self.window_special.contains_key(&window)
     }
 
+    pub fn managed_windows(&self) -> impl Iterator<Item = WindowId> {
+        self.window_workspace
+            .keys()
+            .chain(self.window_special.keys())
+            .copied()
+    }
+
     pub fn is_ignored(&self, window: WindowId) -> bool {
         self.ignored.contains(&window)
     }
@@ -509,7 +516,8 @@ impl WindowManager {
         true
     }
 
-    /// Records OS focus change onto a managed window.
+    /// Records OS focus change onto a managed window. `true` when the layout or
+    /// the workspaces shown must be applied again.
     pub fn set_focused(&mut self, window: WindowId) -> bool {
         if let Some(special) = self.window_special.get(&window) {
             let changed = self.active_special.as_deref() != Some(special.as_str());
@@ -519,20 +527,16 @@ impl WindowManager {
         let Some(&ws_id) = self.window_workspace.get(&window) else {
             return false;
         };
+        let mut changed = ws_id != self.active_workspace;
+        self.active_workspace = ws_id;
         if let Some(&mon) = self.workspace_monitor.get(&ws_id) {
             self.focused_monitor = mon;
-            self.monitor_active_ws.insert(mon, ws_id);
-        }
-        if ws_id != self.active_workspace {
-            self.active_workspace = ws_id;
+            changed |= self.monitor_active_ws.insert(mon, ws_id) != Some(ws_id);
         }
         let ws = self.workspace_mut(ws_id);
-        if ws.focused != Some(window) {
-            ws.focused = Some(window);
-            true
-        } else {
-            false
-        }
+        changed |= ws.focused != Some(window);
+        ws.focused = Some(window);
+        changed
     }
 
     /// The other monitor a workspace belongs to: one it is shown on, or one it
@@ -2193,6 +2197,19 @@ mod tests {
         assert_eq!(wm.active_workspace(), 4);
         assert_eq!(wm.focused_window(), Some(w1));
         assert!(!wm.focus_window(WindowId(99)), "not managed");
+    }
+
+    #[test]
+    fn a_window_that_activates_itself_brings_its_workspace_along() {
+        let mut wm = test_wm();
+        let w1 = WindowId(1);
+        wm.manage_window(w1, &tileable("a.exe"));
+        wm.switch_workspace(2);
+        assert!(wm.compute_plan().cloaked.contains(&w1));
+        assert!(wm.set_focused(w1), "already last focused there, yet hidden");
+        assert_eq!(wm.active_workspace(), 1);
+        assert!(wm.compute_plan().visible.contains(&w1));
+        assert!(!wm.set_focused(w1), "nothing left to apply");
     }
 
     #[test]

@@ -155,6 +155,8 @@ pub struct WmConfig {
     /// Optional dual-tone gradient override for the active window border (BGRA pair),
     /// typically imported from Hyprland's `general:col.active_border`.
     pub active_border_colors: Option<([u8; 4], [u8; 4])>,
+    /// Border of the other windows as `[B, G, R, A]`; `None` leaves Windows' own.
+    pub inactive_border_color: Option<[u8; 4]>,
     /// Custom per-app tiling / floating / workspace rules.
     pub rules: Vec<termielle_wm::rules::WindowRule>,
     /// Custom keybindings imported from `hyprland.conf` (empty uses built-in defaults).
@@ -238,6 +240,7 @@ impl Default for WmConfig {
             modifier: "Win".to_string(),
             terminal: "wt.exe".to_string(),
             active_border_colors: None,
+            inactive_border_color: None,
             rules: Vec::new(),
             keybinds: Vec::new(),
             dotfiles: DotfilesConfig::default(),

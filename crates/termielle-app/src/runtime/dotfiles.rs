@@ -146,6 +146,7 @@ pub(crate) fn export_dotfiles(
         animations: &wm.animations,
         terminal: &wm.terminal,
         active_colors: wm.active_border_colors,
+        inactive_color: wm.inactive_border_color,
         rules: &wm.rules,
     });
     let shell_text = export_caelestia_shell_json(

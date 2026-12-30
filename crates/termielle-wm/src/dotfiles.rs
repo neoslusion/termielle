@@ -346,6 +346,7 @@ pub struct DotfileImport {
     pub transparency: Option<Transparency>,
     pub show_over_fullscreen: Option<bool>,
     pub active_border_colors: Option<([u8; 4], [u8; 4])>,
+    pub inactive_border_color: Option<[u8; 4]>,
     pub default_layout: Option<LayoutMode>,
     pub default_split_ratio: Option<f32>,
     pub no_gaps_when_only: Option<bool>,
@@ -677,6 +678,13 @@ fn parse_hyprland_into(
                 } else if colors.len() == 1 {
                     out.active_border_colors = Some((colors[0], colors[0]));
                 } else {
+                    skip = bad_value();
+                }
+            }
+            ("general", "col.inactive_border") => {
+                // Windows draws one colour, so a gradient gives its first.
+                out.inactive_border_color = val.split_whitespace().find_map(parse_hypr_color_bgra);
+                if out.inactive_border_color.is_none() {
                     skip = bad_value();
                 }
             }
@@ -1180,6 +1188,7 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
     take_opt!(transparency);
     take_opt!(show_over_fullscreen);
     take_opt!(active_border_colors);
+    take_opt!(inactive_border_color);
     take_opt!(default_layout);
     take_opt!(default_split_ratio);
     take_opt!(no_gaps_when_only);
@@ -1231,6 +1240,7 @@ pub struct HyprExport<'a> {
     pub animations: &'a Animations,
     pub terminal: &'a str,
     pub active_colors: Option<([u8; 4], [u8; 4])>,
+    pub inactive_color: Option<[u8; 4]>,
     pub rules: &'a [WindowRule],
 }
 
@@ -1255,6 +1265,12 @@ pub fn export_hyprland_conf(params: &HyprExport<'_>) -> String {
             "    col.active_border = {} {} 45deg\n",
             bgra_to_hypr_rgba(c1),
             bgra_to_hypr_rgba(c2)
+        ));
+    }
+    if let Some(color) = params.inactive_color {
+        out.push_str(&format!(
+            "    col.inactive_border = {}\n",
+            bgra_to_hypr_rgba(color)
         ));
     }
     out.push_str("}\n\n");
@@ -2821,12 +2837,17 @@ bind = $mainMod, Space, exec, caelestia shell drawers toggle launcher
             animations: &animations,
             terminal: "wt.exe",
             active_colors: Some(([0xff, 0xc5, 0xb4, 0xff], [0xdb, 0xbb, 0xe2, 0xff])),
+            inactive_color: Some([0xd1, 0xc5, 0xc8, 0x11]),
             rules: &[],
         });
         let reimported = parse_hyprland_str(&exported, ImportOptions::default());
         assert_eq!(reimported.gaps_in, Some(8));
         assert_eq!(reimported.gaps_out, Some(12));
         assert_eq!(reimported.border_width, Some(2));
+        assert_eq!(
+            reimported.inactive_border_color,
+            Some([0xd1, 0xc5, 0xc8, 0x11])
+        );
         assert_eq!(reimported.border_radius, Some(10));
         assert_eq!(reimported.no_gaps_when_only, Some(true));
         assert_eq!(reimported.minimal_animations, Some(true));
@@ -3058,7 +3079,7 @@ general {
 }
 input:repeat_rate = 35
 misc {
-    focus_on_activate = true
+    focus_on_activate = false
     disable_hyprland_logo = true
     no_such_thing = 1
 }

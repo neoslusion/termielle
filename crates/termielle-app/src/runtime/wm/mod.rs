@@ -46,6 +46,7 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{
@@ -301,7 +302,7 @@ unsafe extern "system" fn win_event_proc(
     id_object: i32,
     id_child: i32,
     _thread: u32,
-    _time: u32,
+    time: u32,
 ) {
     if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.0.is_null() {
         return;
@@ -329,7 +330,7 @@ unsafe extern "system" fn win_event_proc(
                 let _ = PostThreadMessageW(
                     tid,
                     MSG_WINEVENT,
-                    WPARAM(event as usize),
+                    WPARAM(event as usize | (time as usize) << 32),
                     LPARAM(hwnd.0 as isize),
                 );
             }
@@ -478,8 +479,9 @@ fn spawn_wm_thread(initial_cfg: WmConfig) -> windows::core::Result<MessageThread
                     }
                     MSG_WINEVENT => {
                         let event = msg.wParam.0 as u32;
+                        let time = (msg.wParam.0 >> 32) as u32;
                         let hwnd = HWND(msg.lParam.0 as *mut c_void);
-                        runtime.handle_winevent(event, hwnd, &mut border);
+                        runtime.handle_winevent(event, time, hwnd, &mut border);
                     }
                     MSG_SLIDE_SETTLED => runtime.hide_left_windows(msg.wParam.0),
                     _ => unsafe {
@@ -535,6 +537,8 @@ struct WmRuntime {
     slide_id: usize,
     /// Members of `cloaked` still shown, because the slide needs their picture.
     leaving: HashSet<isize>,
+    /// When windows were last hidden, on the clock window events use.
+    hidden_at: u32,
     /// What each monitor showed before the workspace switch being applied.
     before_switch: Option<Vec<MonitorSnapshot>>,
     /// The window the previous command of a sequence resized, with its new place.
@@ -554,6 +558,7 @@ impl WmRuntime {
             slide_count: 0,
             slide_id: 0,
             leaving: HashSet::new(),
+            hidden_at: 0,
             before_switch: None,
             just_resized: None,
             own_pid: unsafe { GetCurrentProcessId() },
@@ -665,7 +670,13 @@ impl WmRuntime {
         }
     }
 
-    fn handle_winevent(&mut self, event: u32, hwnd: HWND, border: &mut Option<ActiveBorder>) {
+    fn handle_winevent(
+        &mut self,
+        event: u32,
+        time: u32,
+        hwnd: HWND,
+        border: &mut Option<ActiveBorder>,
+    ) {
         if hwnd.0.is_null() {
             return;
         }
@@ -693,6 +704,11 @@ impl WmRuntime {
             EVENT_SYSTEM_FOREGROUND => {
                 if !self.wm.is_managed(id) && self.try_manage(hwnd) {
                     self.apply_and_publish(border);
+                    return;
+                }
+                // Focus from before we hid the window: following it would undo
+                // a workspace switch made right after another.
+                if self.cloaked.contains(&id.0) && !is_after(time, self.hidden_at) {
                     return;
                 }
                 if self.wm.set_focused(id) {
@@ -1110,6 +1126,7 @@ impl WmRuntime {
         }
         for &win in &plan.cloaked {
             if self.cloaked.insert(win.0) {
+                self.hidden_at = unsafe { GetTickCount() };
                 if sliding {
                     self.leaving.insert(win.0);
                 } else {
@@ -1219,9 +1236,20 @@ impl WmRuntime {
             scheme.accent = c1;
             scheme.accent_secondary = c2;
         }
+        let enabled = self.config.enabled && self.config.active_border;
+        border.sync_inactive(
+            target,
+            self.wm
+                .managed_windows()
+                .map(|id| HWND(id.0 as *mut c_void)),
+            self.config
+                .inactive_border_color
+                .filter(|_| enabled && self.config.border_width > 0)
+                .map(|color| border::inactive_colorref(color, scheme.surface)),
+        );
         border.sync(
             target,
-            self.config.enabled && self.config.active_border,
+            enabled,
             self.config.border_width,
             self.config.border_radius,
             scheme,
@@ -1234,6 +1262,11 @@ impl WmRuntime {
         }
         persist_cloak_journal(&self.cloaked);
     }
+}
+
+/// Whether event time `a` is later than `b`; the clock wraps every 49 days.
+fn is_after(a: u32, b: u32) -> bool {
+    a.wrapping_sub(b) as i32 > 0
 }
 
 fn publish_snapshot(snapshot: WmSnapshot) {
