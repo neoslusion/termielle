@@ -219,6 +219,7 @@ fn handle_ctl_line(line: &str, on_wake: &dyn Fn()) -> String {
         "toggle-float" => format!(r#"{{"ok":{}}}"#, wm::dispatch(WmCommand::ToggleFloat)),
         "toggle-monocle" => format!(r#"{{"ok":{}}}"#, wm::dispatch(WmCommand::ToggleMonocle)),
         "toggle-split" => format!(r#"{{"ok":{}}}"#, wm::dispatch(WmCommand::ToggleSplit)),
+        "lock-group" => format!(r#"{{"ok":{}}}"#, wm::dispatch(WmCommand::LockGroup(None))),
         "toggle-group" => format!(r#"{{"ok":{}}}"#, wm::dispatch(WmCommand::ToggleGroup)),
         "ungroup" => format!(r#"{{"ok":{}}}"#, wm::dispatch(WmCommand::Ungroup)),
         "cycle-group" => {

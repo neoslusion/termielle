@@ -122,7 +122,7 @@ fn drag_modifier_held() -> bool {
     }
 }
 
-fn target_root_window(pt: POINT) -> Option<(HWND, RECT)> {
+pub(super) fn target_root_window(pt: POINT) -> Option<(HWND, RECT)> {
     let raw = unsafe { WindowFromPoint(pt) };
     if raw.0.is_null() {
         return None;

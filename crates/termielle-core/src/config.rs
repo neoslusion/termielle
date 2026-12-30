@@ -69,6 +69,21 @@ impl AppConfig {
         if let Some(v) = import.gaps_out {
             self.island.wm.gaps_out = v;
         }
+        if let Some(v) = import.single_gaps_out {
+            self.island.wm.single_gaps_out = Some(v);
+        }
+        if let Some(v) = import.maximized_gaps_out {
+            self.island.wm.maximized_gaps_out = Some(v);
+        }
+        if let Some(v) = import.gaps_workspaces {
+            self.island.wm.gaps_workspaces = v;
+        }
+        if let Some(v) = import.focus_on_close_cursor {
+            self.island.wm.focus_on_close_cursor = v;
+        }
+        if let Some(v) = import.auto_group {
+            self.island.wm.auto_group = v;
+        }
         if let Some(v) = import.border_width {
             self.island.wm.border_width = v;
         }

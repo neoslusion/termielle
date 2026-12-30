@@ -15,6 +15,10 @@ general:col.active_border
 general:col.inactive_border
 general:gaps_in
 general:gaps_out
+group:auto_group
+workspace
+input:focus_on_close
+general:gaps_workspaces
 general:layout
 master:mfact
 
@@ -65,7 +69,6 @@ general:col.nogroup_border
 general:col.nogroup_border_active
 general:extend_border_grab_area
 general:float_gaps
-general:gaps_workspaces
 general:hover_icon_on_border
 general:no_focus_fallback
 general:resize_corner
@@ -75,7 +78,6 @@ general:snap:enabled
 general:snap:monitor_gap
 general:snap:respect_gaps
 general:snap:window_gap
-group:auto_group
 group:col.border_active
 group:col.border_inactive
 group:col.border_locked_active
@@ -118,12 +120,11 @@ group:groupbar:text_color_locked_active
 group:groupbar:text_color_locked_inactive
 group:groupbar:text_offset
 group:groupbar:text_padding
-group:insert_after_current
+group:insert_after_current =1
 group:merge_floated_into_tiled_on_groupbar
 group:merge_groups_on_drag
 group:merge_groups_on_groupbar
 input:float_switch_override_focus
-input:focus_on_close
 input:follow_mouse
 input:follow_mouse_shrink
 input:follow_mouse_threshold
@@ -178,7 +179,6 @@ exec
 exec-shutdown
 execr-once
 submap
-workspace
 unbind
 
 @windows Windows handles touchpad gestures itself

@@ -68,6 +68,8 @@ pub enum BindAction {
     MoveWorkspaceToMonitor(Direction),
     CycleWindow(i8),
     ToggleGroup,
+    /// Hyprland's `lockactivegroup`; `None` toggles.
+    LockGroup(Option<bool>),
     Ungroup,
     CycleGroup(i8),
     ToggleFloat,
@@ -339,6 +341,14 @@ impl Default for StatusToasts {
 pub struct DotfileImport {
     pub gaps_in: Option<i32>,
     pub gaps_out: Option<i32>,
+    /// `workspace = w[tv1], gapsout:N`: around a single tiled window.
+    pub single_gaps_out: Option<i32>,
+    /// `workspace = f[1], gapsout:N`: around a maximized window.
+    pub maximized_gaps_out: Option<i32>,
+    pub gaps_workspaces: Option<i32>,
+    /// `input:focus_on_close = 1`: focus goes to the window under the pointer.
+    pub focus_on_close_cursor: Option<bool>,
+    pub auto_group: Option<bool>,
     pub border_width: Option<u32>,
     pub border_radius: Option<u32>,
     pub frame_thickness: Option<u32>,
@@ -656,6 +666,32 @@ fn parse_hyprland_into(
                     skip = bad_value();
                 }
             }
+            ("general", "gaps_workspaces") => {
+                if let Some(v) = parse_first_i32(&val) {
+                    out.gaps_workspaces = Some(v.clamp(0, 100));
+                } else {
+                    skip = bad_value();
+                }
+            }
+            ("input", "focus_on_close") => match val.trim() {
+                "0" => {
+                    out.focus_on_close_cursor = Some(false);
+                    let why = "Windows picks the most recent window instead";
+                    skip = Some((Group::Yet, why.to_owned()));
+                }
+                "1" => out.focus_on_close_cursor = Some(true),
+                // Windows itself goes back to the most recent window.
+                "2" => out.focus_on_close_cursor = Some(false),
+                _ => skip = bad_value(),
+            },
+            ("group", "auto_group") => {
+                if let Some(v) = parse_hypr_bool(&val) {
+                    out.auto_group = Some(v);
+                } else {
+                    skip = bad_value();
+                }
+            }
+            ("", "workspace") => skip = add_workspace_rule(&val, out),
             ("general", "border_size") => {
                 if let Some(v) = parse_first_i32(&val) {
                     out.border_width = Some(v.clamp(0, 8) as u32);
@@ -1208,6 +1244,11 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
     }
     take_opt!(gaps_in);
     take_opt!(gaps_out);
+    take_opt!(single_gaps_out);
+    take_opt!(maximized_gaps_out);
+    take_opt!(gaps_workspaces);
+    take_opt!(focus_on_close_cursor);
+    take_opt!(auto_group);
     take_opt!(border_width);
     take_opt!(border_radius);
     take_opt!(frame_thickness);
@@ -1566,6 +1607,33 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         }
     }
     rest.is_empty()
+}
+
+/// Reads `workspace = <selector>, <rules>`. Built so far: the outer gap of a
+/// workspace with a single tiled or a maximized window.
+fn add_workspace_rule(val: &str, out: &mut DotfileImport) -> Option<(Group, String)> {
+    let yet = |why: &str| Some((Group::Yet, why.to_owned()));
+    let (selector, rules) = val.split_once(',').unwrap_or((val, ""));
+    // The scratchpads never tile, so leaving them out changes nothing.
+    let selector = selector.replace(' ', "").replace("s[false]", "");
+    let gap = match selector.as_str() {
+        "w[t1]" | "w[tv1]" | "w[vt1]" | "w[tg1]" | "w[gt1]" | "w[tvg1]" => &mut out.single_gaps_out,
+        "f[1]" => &mut out.maximized_gaps_out,
+        _ => return yet("rules for these workspaces aren't built yet"),
+    };
+    let mut others = false;
+    for rule in rules.split(',') {
+        match rule.split_once(':').map(|(k, v)| (k.trim(), v)) {
+            Some(("gapsout", v)) => match parse_first_i32(v) {
+                Some(v) => *gap = Some(v.clamp(0, 96)),
+                None => return Some((Group::Yet, format!("`{}` isn't a gap", v.trim()))),
+            },
+            // One window has nothing to keep a gap from.
+            Some(("gapsin", _)) => {}
+            _ => others = true,
+        }
+    }
+    others.then(|| (Group::Yet, "only its gaps are used".to_owned()))
 }
 
 fn parse_first_i32(val: &str) -> Option<i32> {
@@ -2307,6 +2375,11 @@ pub fn parse_dispatcher(dispatcher: &str, arg: &str) -> Option<BindAction> {
             BindAction::CycleWindow(delta)
         }
         "togglegroup" => BindAction::ToggleGroup,
+        "lockactivegroup" => BindAction::LockGroup(match arg.trim() {
+            "lock" => Some(true),
+            "unlock" => Some(false),
+            _ => None,
+        }),
         "moveoutofgroup" => BindAction::Ungroup,
         "changegroupactive" => {
             let delta = if arg.eq_ignore_ascii_case("b") || arg.eq_ignore_ascii_case("prev") {
@@ -3648,5 +3721,20 @@ bind = SUPER+ALT, L, global, caelestia:lock
                 &BindAction::Exec(SNIP_RECORD.to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn workspace_rules_give_single_windows_their_own_gap() {
+        let read = parse_hyprland_str(
+            "$gap = 20\nworkspace = w[tv1]s[false], gapsout:$gap\n\
+             workspace = f[1]s[false], gapsout:5\nworkspace = 3, gapsout:9\n\
+             general {\n gaps_workspaces = 30\n}\ninput {\n focus_on_close = 1\n}\n",
+            ImportOptions::default(),
+        );
+        assert_eq!(read.single_gaps_out, Some(20));
+        assert_eq!(read.maximized_gaps_out, Some(5));
+        assert_eq!(read.gaps_workspaces, Some(30));
+        assert_eq!(read.focus_on_close_cursor, Some(true));
+        assert_eq!(read.coverage.skipped.len(), 1, "only workspace 3's rule");
     }
 }

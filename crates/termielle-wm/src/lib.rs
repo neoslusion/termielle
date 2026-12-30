@@ -46,6 +46,12 @@ pub struct TilingSettings {
     pub default_layout: LayoutMode,
     pub default_split_ratio: f32,
     pub no_gaps_when_only: bool,
+    /// Outer gap of a workspace showing one tiled window (`workspace = w[tv1]`).
+    pub single_gaps_out: Option<i32>,
+    /// Outer gap of a workspace with a maximized window (`workspace = f[1]`).
+    pub maximized_gaps_out: Option<i32>,
+    /// A new window joins the focused group (`group:auto_group`).
+    pub auto_group: bool,
     pub workspace_count: u8,
     pub rules: Vec<WindowRule>,
 }
@@ -59,6 +65,9 @@ impl Default for TilingSettings {
             default_layout: LayoutMode::Dwindle,
             default_split_ratio: 0.5,
             no_gaps_when_only: false,
+            single_gaps_out: None,
+            maximized_gaps_out: None,
+            auto_group: true,
             workspace_count: 5,
             rules: Vec::new(),
         }
@@ -142,6 +151,50 @@ impl WorkspaceState {
         self.hidden_group_windows(out);
     }
 
+    /// Takes `window` out. In a group, the next tab takes over its tile.
+    fn detach(&mut self, window: WindowId) {
+        if let Some(mut tabs) = self.groups.remove(&window).filter(|t| !t.is_empty()) {
+            let next = tabs.remove(0);
+            if let Some(tree) = self.tree.as_mut() {
+                let _ = tree.replace_leaf(window, next);
+            }
+            if !tabs.is_empty() {
+                self.groups.insert(next, tabs);
+            }
+            if self.focused == Some(window) {
+                self.focused = Some(next);
+            }
+            return;
+        }
+        for tabs in self.groups.values_mut() {
+            tabs.retain(|&id| id != window);
+        }
+        self.groups.retain(|_, tabs| !tabs.is_empty());
+        if let Some(tree) = self.tree.take() {
+            self.tree = tree.remove(window).0;
+        }
+        self.floating.retain(|&id| id != window);
+        if self.focused == Some(window) {
+            self.focused = self.first_window();
+        }
+    }
+
+    /// Shows `window` if it is a hidden tab, keeping the order of the tabs.
+    fn raise_tab(&mut self, window: WindowId) {
+        let Some((&leader, _)) = self.groups.iter().find(|(_, t)| t.contains(&window)) else {
+            return;
+        };
+        let mut ring = vec![leader];
+        ring.extend(self.groups.remove(&leader).unwrap_or_default());
+        let at = ring.iter().position(|&w| w == window).unwrap_or(0);
+        ring.rotate_left(at);
+        ring.remove(0);
+        if let Some(tree) = self.tree.as_mut() {
+            let _ = tree.replace_leaf(leader, window);
+        }
+        self.groups.insert(window, ring);
+    }
+
     fn first_window(&self) -> Option<WindowId> {
         let mut leaves = Vec::new();
         if let Some(tree) = &self.tree {
@@ -195,6 +248,8 @@ pub struct WindowManager {
     ignored: HashSet<WindowId>,
     /// Floating windows shown on every workspace (Hyprland `pin`).
     pinned: HashSet<WindowId>,
+    /// Every window of the groups that take no new ones.
+    locked_groups: HashSet<WindowId>,
 }
 
 impl WindowManager {
@@ -222,6 +277,7 @@ impl WindowManager {
             last_rects: HashMap::new(),
             ignored: HashSet::new(),
             pinned: HashSet::new(),
+            locked_groups: HashSet::new(),
         };
         mgr.update_monitors(monitors);
         mgr
@@ -312,17 +368,39 @@ impl WindowManager {
 
     /// Inner and outer gap on monitor `id`, in device pixels.
     fn monitor_gaps(&self, id: MonitorId) -> (i32, i32) {
+        (
+            self.scaled(id, self.settings.gaps_in),
+            self.scaled(id, self.settings.gaps_out),
+        )
+    }
+
+    /// `length` in the device pixels of monitor `id`.
+    pub fn scaled(&self, id: MonitorId, length: i32) -> i32 {
         let scale = self
             .monitors
             .iter()
             .find(|m| m.id == id)
             .map_or(1.0, |m| m.scale);
-        let px = |gap: i32| (gap as f32 * scale).round() as i32;
-        (px(self.settings.gaps_in), px(self.settings.gaps_out))
+        (length as f32 * scale).round() as i32
     }
 
+    /// The gaps of a workspace; Hyprland's `w[tv1]` and `f[1]` workspace
+    /// rules give one with a single tile or a maximized window its own.
     fn workspace_gaps(&self, ws_id: u8) -> (i32, i32) {
-        self.monitor_gaps(self.workspace_monitor_id(ws_id))
+        let ws = self.workspace(ws_id);
+        let own = if ws.layout == LayoutMode::Monocle {
+            self.settings.maximized_gaps_out
+        } else if ws.tree.as_ref().is_some_and(|t| t.leaf_count() == 1) {
+            self.settings.single_gaps_out
+        } else {
+            None
+        };
+        let monitor = self.workspace_monitor_id(ws_id);
+        let (gaps_in, gaps_out) = self.monitor_gaps(monitor);
+        (
+            gaps_in,
+            own.map_or(gaps_out, |gap| self.scaled(monitor, gap)),
+        )
     }
 
     pub fn active_workspace(&self) -> u8 {
@@ -422,17 +500,24 @@ impl WindowManager {
         let work_area = self.workspace_work_area(target_ws);
         let default_ratio = self.settings.default_split_ratio;
         let (gaps_in, _) = self.workspace_gaps(target_ws);
+        self.locked_groups.remove(&window);
+        let group = self
+            .workspace(target_ws)
+            .focused
+            .filter(|_| self.settings.auto_group && target_ws == self.active_workspace)
+            .filter(|&f| self.is_group(f) && !self.is_group_locked(f));
         let ws = self.workspace_mut(target_ws);
         match disposition.action {
             RuleAction::Tile => {
-                match &mut ws.tree {
-                    Some(tree) => {
-                        let anchor = ws.focused.filter(|f| tree.contains(*f));
-                        tree.insert_dwindle(anchor, window, work_area, default_ratio, gaps_in);
-                    }
-                    None => {
-                        ws.tree = Some(BspNode::Leaf(window));
-                    }
+                if let Some(leader) = group {
+                    // Beside the shown tab, and shown instead of it.
+                    ws.groups.entry(leader).or_default().insert(0, window);
+                    ws.raise_tab(window);
+                } else if let Some(tree) = &mut ws.tree {
+                    let anchor = ws.focused.filter(|f| tree.contains(*f));
+                    tree.insert_dwindle(anchor, window, work_area, default_ratio, gaps_in);
+                } else {
+                    ws.tree = Some(BspNode::Leaf(window));
                 }
                 ws.focused = Some(window);
             }
@@ -486,44 +571,8 @@ impl WindowManager {
         let Some(ws_id) = self.window_workspace.remove(&window) else {
             return false;
         };
-        let ws = self.workspace_mut(ws_id);
-        // If `window` was a leader of a tabbed group, promote the next hidden tab into its tile.
-        if let Some(mut hidden) = ws.groups.remove(&window) {
-            if !hidden.is_empty() {
-                let next_leader = hidden.remove(0);
-                if let Some(tree) = ws.tree.as_mut() {
-                    let _ = tree.replace_leaf(window, next_leader);
-                }
-                if !hidden.is_empty() {
-                    ws.groups.insert(next_leader, hidden);
-                }
-                if ws.focused == Some(window) {
-                    ws.focused = Some(next_leader);
-                }
-                return true;
-            }
-        }
-        // If `window` was a hidden sibling tab inside some group, remove it cleanly.
-        let mut removed_hidden = false;
-        ws.groups.retain(|_, tabs| {
-            let before = tabs.len();
-            tabs.retain(|&id| id != window);
-            if tabs.len() != before {
-                removed_hidden = true;
-            }
-            !tabs.is_empty()
-        });
-        if removed_hidden {
-            return true;
-        }
-        if let Some(tree) = ws.tree.take() {
-            let (remaining, _) = tree.remove(window);
-            ws.tree = remaining;
-        }
-        ws.floating.retain(|&id| id != window);
-        if ws.focused == Some(window) {
-            ws.focused = ws.first_window();
-        }
+        self.locked_groups.remove(&window);
+        self.workspace_mut(ws_id).detach(window);
         true
     }
 
@@ -546,6 +595,7 @@ impl WindowManager {
         }
         let ws = self.workspace_mut(ws_id);
         changed |= ws.focused != Some(window);
+        ws.raise_tab(window);
         ws.focused = Some(window);
         changed
     }
@@ -661,15 +711,7 @@ impl WindowManager {
 
         // Remove from any previous regular or special workspace.
         if let Some(prev_ws) = self.window_workspace.remove(&win) {
-            let src = self.workspace_mut(prev_ws);
-            if let Some(tree) = src.tree.take() {
-                let (remaining, _) = tree.remove(win);
-                src.tree = remaining;
-            }
-            src.floating.retain(|&id| id != win);
-            if src.focused == Some(win) {
-                src.focused = src.first_window();
-            }
+            self.workspace_mut(prev_ws).detach(win);
         } else if let Some(prev_sp) = self.window_special.remove(&win) {
             if let Some(list) = self.special_workspaces.get_mut(&prev_sp) {
                 list.retain(|&id| id != win);
@@ -940,6 +982,8 @@ impl WindowManager {
         let work_area = self.workspace_work_area(ws_id);
         let ratio = self.settings.default_split_ratio;
         let (gaps_in, _) = self.workspace_gaps(ws_id);
+        let locked = self.locked_groups.clone();
+        self.locked_groups.remove(&focused);
         let ws = self.workspace_mut(ws_id);
         if ws.is_floating(focused) {
             return false;
@@ -967,7 +1011,7 @@ impl WindowManager {
         }
         let pos = leaves.iter().position(|&w| w == focused).unwrap_or(0);
         let partner = leaves[(pos + 1) % leaves.len()];
-        if partner == focused {
+        if partner == focused || (ws.groups.contains_key(&partner) && locked.contains(&partner)) {
             return false;
         }
         // Absorb any tabs that were already stacked under `partner`.
@@ -980,6 +1024,46 @@ impl WindowManager {
         entry.push(partner);
         entry.append(&mut partner_tabs);
         ws.focused = Some(focused);
+        true
+    }
+
+    pub fn is_group(&self, window: WindowId) -> bool {
+        self.window_workspace
+            .get(&window)
+            .is_some_and(|&ws| self.workspace(ws).groups.contains_key(&window))
+    }
+
+    pub fn is_group_locked(&self, window: WindowId) -> bool {
+        self.is_group(window) && self.locked_groups.contains(&window)
+    }
+
+    /// The tab that takes over when `window` closes, if it is a shown tab.
+    pub fn next_tab(&self, window: WindowId) -> Option<WindowId> {
+        let ws = self.workspace(*self.window_workspace.get(&window)?);
+        ws.groups.get(&window)?.first().copied()
+    }
+
+    /// Hyprland `lockactivegroup`: a locked group takes no new windows.
+    /// `None` toggles.
+    pub fn lock_group(&mut self, lock: Option<bool>) -> bool {
+        let Some(focused) = self.focused_window().filter(|&f| self.is_group(f)) else {
+            return false;
+        };
+        let lock = lock.unwrap_or(!self.is_group_locked(focused));
+        let ws = self.workspace(self.window_workspace[&focused]);
+        let members: Vec<WindowId> = ws.groups[&focused]
+            .iter()
+            .copied()
+            .chain([focused])
+            .collect();
+        for window in members {
+            // Every tab is marked, since any of them can become the shown one.
+            if lock {
+                self.locked_groups.insert(window);
+            } else {
+                self.locked_groups.remove(&window);
+            }
+        }
         true
     }
 
@@ -1062,18 +1146,10 @@ impl WindowManager {
             return false;
         }
         let was_floating = self.workspace(from_ws).is_floating(win);
-        // Remove from source workspace.
-        {
-            let src = self.workspace_mut(from_ws);
-            if let Some(tree) = src.tree.take() {
-                let (remaining, _) = tree.remove(win);
-                src.tree = remaining;
-            }
-            src.floating.retain(|&id| id != win);
-            if src.focused == Some(win) {
-                src.focused = src.first_window();
-            }
-        }
+        // A group moves as one, as in Hyprland.
+        let src = self.workspace_mut(from_ws);
+        let tabs = src.groups.remove(&win).unwrap_or_default();
+        src.detach(win);
         // Insert into destination workspace, split to suit its monitor.
         let work_area = self.workspace_work_area(target);
         let default_ratio = self.settings.default_split_ratio;
@@ -1092,8 +1168,13 @@ impl WindowManager {
                 }
             }
             dst.focused = Some(win);
+            if !tabs.is_empty() {
+                dst.groups.insert(win, tabs.clone());
+            }
         }
-        self.window_workspace.insert(win, target);
+        for moved in tabs.into_iter().chain([win]) {
+            self.window_workspace.insert(moved, target);
+        }
         if follow {
             self.switch_workspace(target);
         }
@@ -1182,10 +1263,7 @@ impl WindowManager {
                 None => ws.tree = Some(BspNode::Leaf(win)),
             }
         } else {
-            if let Some(tree) = ws.tree.take() {
-                let (remaining, _) = tree.remove(win);
-                ws.tree = remaining;
-            }
+            ws.detach(win);
             ws.floating.push(win);
         }
         ws.focused = Some(win);
@@ -1584,9 +1662,8 @@ mod tests {
             gaps_out: 20,
             default_layout: LayoutMode::Dwindle,
             default_split_ratio: 0.5,
-            no_gaps_when_only: false,
             workspace_count: 5,
-            rules: Vec::new(),
+            ..Default::default()
         };
         let monitors = vec![MonitorWorkArea {
             id: MonitorId(1),
@@ -2280,6 +2357,54 @@ mod tests {
         let custom = Rect::new(200, 150, 1000, 750);
         wm.record_float_rect(w1, custom);
         assert_eq!(wm.float_rect_for(w1), custom);
+    }
+
+    #[test]
+    fn groups_take_new_windows_unless_locked_and_move_as_one() {
+        let (a, b, c, d) = (WindowId(1), WindowId(2), WindowId(3), WindowId(4));
+        let mut wm = test_wm();
+        for w in [a, b] {
+            wm.manage_window(w, &tileable("app.exe"));
+        }
+        assert!(!wm.lock_group(None), "not a group");
+        wm.set_focused(a);
+        assert!(wm.toggle_group());
+
+        wm.manage_window(c, &tileable("app.exe"));
+        assert_eq!(wm.compute_plan().visible, [c], "it opens as the shown tab");
+        assert!(wm.lock_group(None));
+        assert_eq!(wm.cycle_group(1), Some(b));
+        assert!(wm.is_group_locked(b), "the lock stays with the group");
+        wm.manage_window(d, &tileable("app.exe"));
+        assert_eq!(wm.compute_plan().visible.len(), 2);
+
+        wm.set_focused(b);
+        assert!(wm.move_to_workspace(None, 2, false));
+        assert_eq!(wm.compute_plan().visible, [d]);
+        assert!(wm.switch_workspace(2));
+        assert_eq!(wm.compute_plan().visible, [b]);
+        wm.set_focused(c);
+        assert_eq!(wm.compute_plan().visible, [c], "focus shows a hidden tab");
+        assert!(wm.next_tab(c).is_some());
+    }
+
+    #[test]
+    fn a_single_window_has_its_own_outer_gap() {
+        let mut wm = test_wm();
+        let mut settings = wm.settings().clone();
+        settings.single_gaps_out = Some(50);
+        settings.maximized_gaps_out = Some(5);
+        wm.update_settings(settings);
+        let left = |wm: &mut WindowManager| {
+            let plan = wm.compute_plan();
+            plan.placements.iter().map(|p| p.rect.left).min().unwrap()
+        };
+        wm.manage_window(WindowId(1), &tileable("a.exe"));
+        assert_eq!(left(&mut wm), 50);
+        wm.manage_window(WindowId(2), &tileable("b.exe"));
+        assert_eq!(left(&mut wm), 20);
+        wm.toggle_monocle();
+        assert_eq!(left(&mut wm), 5);
     }
 
     #[test]

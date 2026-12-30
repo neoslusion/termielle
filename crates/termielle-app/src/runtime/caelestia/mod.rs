@@ -460,6 +460,8 @@ pub(crate) fn with_game_mode(island: &IslandConfig) -> std::borrow::Cow<'_, Isla
     let wm = &mut out.wm;
     wm.gaps_in = 0;
     wm.gaps_out = 0;
+    wm.single_gaps_out = None;
+    wm.maximized_gaps_out = None;
     wm.border_radius = 0;
     wm.frame_rounding = 0;
     wm.minimal_animations = true;

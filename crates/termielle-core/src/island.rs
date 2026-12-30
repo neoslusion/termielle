@@ -75,6 +75,16 @@ pub struct WmConfig {
     pub gaps_in: i32,
     /// Outer gap between tiled windows and monitor work area edges (logical pixels).
     pub gaps_out: i32,
+    /// Outer gap around a single tiled window; `None` is `gaps_out`.
+    pub single_gaps_out: Option<i32>,
+    /// Outer gap around a maximized window; `None` is `gaps_out`.
+    pub maximized_gaps_out: Option<i32>,
+    /// Gap between workspaces while they slide.
+    pub gaps_workspaces: i32,
+    /// Closing the focused window focuses the one under the pointer.
+    pub focus_on_close_cursor: bool,
+    /// New windows join the focused group.
+    pub auto_group: bool,
     /// Active window border width in logical pixels (0 hides border).
     pub border_width: u32,
     /// Active window border corner radius in logical pixels.
@@ -204,6 +214,11 @@ impl Default for WmConfig {
             enabled: true,
             gaps_in: 6,
             gaps_out: 10,
+            single_gaps_out: None,
+            maximized_gaps_out: None,
+            gaps_workspaces: 0,
+            focus_on_close_cursor: false,
+            auto_group: true,
             border_width: 2,
             border_radius: 15,
             active_border: true,
@@ -255,6 +270,7 @@ impl WmConfig {
     pub fn clamp(&mut self) {
         self.gaps_in = self.gaps_in.clamp(0, 64);
         self.gaps_out = self.gaps_out.clamp(0, 96);
+        self.gaps_workspaces = self.gaps_workspaces.clamp(0, 100);
         self.border_width = self.border_width.min(8);
         self.border_radius = self.border_radius.min(24);
         self.bar_width = self.bar_width.clamp(36, 72);
@@ -287,6 +303,9 @@ impl WmConfig {
             enabled: self.enabled,
             gaps_in: self.gaps_in,
             gaps_out: self.gaps_out,
+            single_gaps_out: self.single_gaps_out,
+            maximized_gaps_out: self.maximized_gaps_out,
+            auto_group: self.auto_group,
             default_layout: self.default_layout,
             default_split_ratio: self.default_split_ratio,
             no_gaps_when_only: self.no_gaps_when_only,

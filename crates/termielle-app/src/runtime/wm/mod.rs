@@ -108,6 +108,7 @@ pub(crate) enum WmCommand {
     Swap(Direction),
     CycleWindow(i8),
     ToggleGroup,
+    LockGroup(Option<bool>),
     Ungroup,
     CycleGroup(i8),
     ToggleFloat,
@@ -538,6 +539,9 @@ fn spawn_wm_thread(initial_cfg: WmConfig) -> windows::core::Result<MessageThread
     })
 }
 
+/// How long before its close a window may have lost the focus because of it.
+const CLOSE_FOCUS_MS: u32 = 200;
+
 struct WmRuntime {
     config: WmConfig,
     wm: WindowManager,
@@ -568,6 +572,8 @@ struct WmRuntime {
     leaving: HashSet<isize>,
     /// When windows were last hidden, on the clock window events use.
     hidden_at: u32,
+    /// The window that had focus before the present one, and when it lost it.
+    unfocused: Option<(WindowId, u32)>,
     /// What each monitor showed before the workspace switch being applied.
     before_switch: Option<Vec<MonitorSnapshot>>,
     /// The window the previous command of a sequence resized, with its new place.
@@ -598,6 +604,7 @@ impl WmRuntime {
             placed: HashMap::new(),
             leaving: HashSet::new(),
             hidden_at: 0,
+            unfocused: None,
             before_switch: None,
             just_resized: None,
             own_pid: unsafe { GetCurrentProcessId() },
@@ -751,6 +758,9 @@ impl WmRuntime {
                 if self.cloaked.contains(&id.0) && !is_after(time, self.hidden_at) {
                     return;
                 }
+                if let Some(before) = self.wm.focused_window().filter(|&w| w != id) {
+                    self.unfocused = Some((before, time));
+                }
                 if self.wm.set_focused(id) {
                     self.apply_and_publish(border);
                 } else {
@@ -768,10 +778,19 @@ impl WmRuntime {
                 if self.cloaked.contains(&id.0) && event == EVENT_OBJECT_HIDE {
                     return;
                 }
+                // Windows may move the focus on before it reports the close.
+                let had_focus = self.wm.focused_window() == Some(id)
+                    || self.unfocused.is_some_and(|(window, at)| {
+                        window == id && time.wrapping_sub(at) < CLOSE_FOCUS_MS
+                    });
+                let next_tab = self.wm.next_tab(id);
                 if self.wm.unmanage_window(id) {
                     self.cloaked.remove(&id.0);
                     self.closed = self.closing.take(id.0);
                     self.apply_and_publish(border);
+                    if had_focus {
+                        self.focus_after_close(next_tab, border);
+                    }
                 }
             }
             // A closed Store app keeps its window, cloaked. Other windows are
@@ -914,6 +933,7 @@ impl WmRuntime {
                 focus_target = self.wm.cycle_window(delta);
                 focus_target.is_some()
             }
+            WmCommand::LockGroup(lock) => self.wm.lock_group(lock),
             WmCommand::ToggleGroup => {
                 let ok = self.wm.toggle_group();
                 if ok {
@@ -1245,6 +1265,7 @@ impl WmRuntime {
             Switch {
                 id,
                 area: Rect::new(now.x, now.y, now.x + now.width, now.y + now.height),
+                gap: self.wm.scaled(now.id, self.config.gaps_workspaces),
                 from: from.active_workspace,
                 to: now.active_workspace,
                 outgoing,
@@ -1261,6 +1282,21 @@ impl WmRuntime {
             self.sliding = true;
         }
         covered
+    }
+
+    /// A closed tab hands the focus to the next one. Otherwise Windows picks
+    /// the window, unless `input:focus_on_close` wants the one at the pointer.
+    fn focus_after_close(&mut self, next_tab: Option<WindowId>, border: &mut Option<ActiveBorder>) {
+        let target = next_tab.or_else(|| {
+            let (x, y) = current_cursor_point().filter(|_| self.config.focus_on_close_cursor)?;
+            mouse::target_root_window(windows::Win32::Foundation::POINT { x, y })
+                .map(|(hwnd, _)| WindowId(hwnd.0 as isize))
+        });
+        if let Some(target) = target {
+            self.wm.set_focused(target);
+            force_foreground(HWND(target.0 as *mut c_void));
+            self.sync_border(border);
+        }
     }
 
     fn animates(&self) -> bool {
@@ -1860,6 +1896,7 @@ pub(super) fn bind_action_to_cmd(action: &BindAction) -> WmCommand {
         BindAction::MoveWorkspaceToMonitor(d) => WmCommand::MoveWorkspaceToMonitor(*d),
         BindAction::CycleWindow(delta) => WmCommand::CycleWindow(*delta),
         BindAction::ToggleGroup => WmCommand::ToggleGroup,
+        BindAction::LockGroup(lock) => WmCommand::LockGroup(*lock),
         BindAction::Ungroup => WmCommand::Ungroup,
         BindAction::CycleGroup(delta) => WmCommand::CycleGroup(*delta),
         BindAction::ToggleFloat => WmCommand::ToggleFloat,

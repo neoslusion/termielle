@@ -49,6 +49,8 @@ const HIDE_WAIT: Duration = Duration::from_millis(200);
 pub(super) struct Switch {
     pub(super) id: usize,
     pub(super) area: Rect,
+    /// Between the two workspaces, in pixels.
+    pub(super) gap: i32,
     pub(super) from: u8,
     pub(super) to: u8,
     pub(super) outgoing: Vec<isize>,
@@ -469,12 +471,13 @@ impl Cover {
         self.draw(
             &Strip::new(switch.from, switch.motion_out.style),
             Instant::now(),
+            switch.gap,
         );
         self.raise(above)
     }
 
     /// Puts every picture where its real window is, moved along with its page.
-    fn draw(&mut self, strip: &Strip, now: Instant) {
+    fn draw(&mut self, strip: &Strip, now: Instant, gap: i32) {
         let waiting = &mut self.waiting;
         self.pictures.retain(|p| match p.page {
             Some(page) if !unsafe { IsWindowVisible(p.source).as_bool() } => {
@@ -495,7 +498,7 @@ impl Cover {
             let Some(real) = super::current_visible_rect(picture.source) else {
                 continue;
             };
-            let size = (self.area.width(), self.area.height());
+            let size = (self.area.width() + gap, self.area.height() + gap);
             let (x, y, opacity) = picture
                 .page
                 .map_or((0, 0, u8::MAX), |ws| strip.look(ws, now, size));
@@ -528,6 +531,7 @@ fn run<F: Fn(usize)>(
     cover.show(&first.0)?;
     let mut strip = Strip::new(first.0.from, first.0.motion_out.style);
     let mut current = first.0.to;
+    let mut gap = first.0.gap;
     let mut next = Some(first);
     let mut settled_at: Option<Instant> = None;
     loop {
@@ -539,6 +543,7 @@ fn run<F: Fn(usize)>(
         {
             done.id = Some(switch.id);
             current = switch.to;
+            gap = switch.gap;
             settled_at = None;
             if let Some(gone) = strip.go(
                 Instant::now(),
@@ -558,7 +563,7 @@ fn run<F: Fn(usize)>(
         }
 
         let now = Instant::now();
-        cover.draw(&strip, now);
+        cover.draw(&strip, now, gap);
         let half_pixel = 0.5 / cover.area.width().max(cover.area.height()).max(1) as f32;
         if strip.settled(now, half_pixel) {
             let since = *settled_at.get_or_insert_with(|| {
