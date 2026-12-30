@@ -331,6 +331,12 @@ impl ClipboardHistory {
         }
     }
 
+    pub fn remove(id: u64) {
+        if let Ok(mut s) = SHARED_STATE.lock() {
+            s.entries.retain(|e| e.id != id);
+        }
+    }
+
     pub fn copy_entry(id: u64) -> bool {
         let text = SHARED_STATE.lock().ok().and_then(|mut s| {
             let pos = s.entries.iter().position(|e| e.id == id)?;

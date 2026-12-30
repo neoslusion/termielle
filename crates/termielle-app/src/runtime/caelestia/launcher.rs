@@ -146,6 +146,8 @@ enum LauncherAction {
     FocusWindow(termielle_wm::snapshot::WindowId),
     /// Copies a previous clipboard history entry back to the clipboard.
     CopyClipboard(u64),
+    /// Removes one entry from the clipboard history.
+    DeleteClipboard(u64),
     /// Clears the in-memory clipboard history.
     ClearClipboard,
     /// Launches the non-blocking screen color picker.
@@ -1090,6 +1092,7 @@ impl CaelestiaLauncher {
                 | LauncherAction::CycleLayout
                 | LauncherAction::SyncDotfiles
                 | LauncherAction::CopyClipboard(_)
+                | LauncherAction::DeleteClipboard(_)
                 | LauncherAction::ClearClipboard
                 | LauncherAction::StartColorPicker
                 | LauncherAction::StartTimer { .. }
@@ -1189,6 +1192,10 @@ impl CaelestiaLauncher {
                     super::push_notification("Clipboard", "Copied entry to clipboard");
                 }
             }
+            LauncherAction::DeleteClipboard(id) => {
+                termielle_platform::clipboard::ClipboardHistory::remove(id);
+                super::push_notification("Clipboard", "Entry deleted");
+            }
             LauncherAction::ClearClipboard => {
                 termielle_platform::clipboard::ClipboardHistory::clear();
                 super::push_notification("Clipboard", "History cleared");
@@ -1272,11 +1279,18 @@ impl CaelestiaLauncher {
         let cmd_mode = raw.starts_with('>');
         let cmd_query = raw.strip_prefix('>').unwrap_or(raw).trim().to_lowercase();
         if cmd_mode {
-            // `>clip [filter]` searches live clipboard history.
+            // `>clip [filter]` searches live clipboard history; `>clip -d
+            // [filter]` picks an entry to delete.
             if let Some(filter_raw) = cmd_query.strip_prefix("clip") {
                 if filter_raw.is_empty() || filter_raw.starts_with(' ') {
                     let filter = filter_raw.trim();
-                    if filter == "clear" {
+                    let (delete, filter) = match filter.strip_prefix("-d") {
+                        Some(rest) if rest.is_empty() || rest.starts_with(' ') => {
+                            (true, rest.trim())
+                        }
+                        _ => (false, filter),
+                    };
+                    if filter == "clear" && !delete {
                         out.push(LauncherEntry {
                             title: "Clear Clipboard History".to_owned(),
                             subtitle: "Remove all saved clipboard entries".to_owned(),
@@ -1290,13 +1304,19 @@ impl CaelestiaLauncher {
                             {
                                 out.push(LauncherEntry {
                                     title: entry.preview,
-                                    subtitle: if entry.is_image {
+                                    subtitle: if delete {
+                                        "Press Enter to delete".to_owned()
+                                    } else if entry.is_image {
                                         "Image snapshot (text paste unavailable)".to_owned()
                                     } else {
                                         "Press Enter to copy".to_owned()
                                     },
                                     badge: "Clip",
-                                    action: LauncherAction::CopyClipboard(entry.id),
+                                    action: if delete {
+                                        LauncherAction::DeleteClipboard(entry.id)
+                                    } else {
+                                        LauncherAction::CopyClipboard(entry.id)
+                                    },
                                 });
                                 if out.len() >= max_rows {
                                     break;

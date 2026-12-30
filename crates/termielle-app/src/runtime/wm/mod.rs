@@ -127,6 +127,7 @@ pub(crate) enum WmCommand {
     },
     CenterWindow,
     ResizeExact(u8, u8),
+    PictureInPicture,
     /// Several binds on one chord, run in order.
     Sequence(Vec<WmCommand>),
     Pin,
@@ -141,6 +142,7 @@ pub(crate) enum WmCommand {
     ToggleLauncher,
     ToggleOverview,
     OpenClipboard,
+    DeleteClipboard,
     ToggleDashboard,
     ToggleSession,
     Lock,
@@ -1043,12 +1045,15 @@ impl WmRuntime {
                     None => false,
                 }
             }
-            WmCommand::ResizeExact(w, h) => {
+            command @ (WmCommand::ResizeExact(..) | WmCommand::PictureInPicture) => {
                 let current = self
                     .wm
                     .focused_window()
                     .and_then(|w| current_visible_rect(HWND(w.0 as *mut c_void)));
-                self.just_resized = self.wm.resize_floating(current, (w, h));
+                self.just_resized = match command {
+                    WmCommand::ResizeExact(w, h) => self.wm.resize_floating(current, (w, h)),
+                    _ => self.wm.shrink_to_corner(current),
+                };
                 if let Some((window, rect)) = self.just_resized {
                     apply_placements(&[termielle_wm::snapshot::WindowPlacement { window, rect }]);
                 }
@@ -1096,8 +1101,9 @@ impl WmRuntime {
                 let _ = crate::runtime::caelestia::toggle_overview();
                 false
             }
-            WmCommand::OpenClipboard => {
-                let _ = crate::runtime::caelestia::open_clipboard_launcher();
+            command @ (WmCommand::OpenClipboard | WmCommand::DeleteClipboard) => {
+                let delete = matches!(command, WmCommand::DeleteClipboard);
+                let _ = crate::runtime::caelestia::open_clipboard_launcher(delete);
                 false
             }
             WmCommand::ToggleDashboard => {
@@ -2044,6 +2050,7 @@ pub(super) fn bind_action_to_cmd(action: &BindAction) -> WmCommand {
         },
         BindAction::CenterWindow => WmCommand::CenterWindow,
         BindAction::ResizeExact(w, h) => WmCommand::ResizeExact(*w, *h),
+        BindAction::PictureInPicture => WmCommand::PictureInPicture,
         BindAction::HoldDrag { resize } => WmCommand::HoldDrag { resize: *resize },
         BindAction::Pin => WmCommand::Pin,
         BindAction::ToggleSpecialWorkspace(name) => WmCommand::ToggleSpecialWorkspace(name.clone()),
@@ -2072,6 +2079,7 @@ pub(super) fn bind_action_to_cmd(action: &BindAction) -> WmCommand {
         BindAction::Lock => WmCommand::Lock,
         BindAction::Sleep => WmCommand::Sleep,
         BindAction::OpenClipboard => WmCommand::OpenClipboard,
+        BindAction::DeleteClipboard => WmCommand::DeleteClipboard,
         BindAction::ToggleSidebar => WmCommand::ToggleSidebar,
         BindAction::ClearNotifs => WmCommand::ClearNotifs,
         BindAction::MediaToggle => WmCommand::MediaToggle,

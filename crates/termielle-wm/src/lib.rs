@@ -1265,6 +1265,26 @@ impl WindowManager {
         Some((win, rect))
     }
 
+    /// Caelestia's `resizer pip`: shrinks the focused floating window to a
+    /// quarter of the screen's height, keeping its shape, and puts it in the
+    /// bottom right corner.
+    pub fn shrink_to_corner(&mut self, current: Option<Rect>) -> Option<(WindowId, Rect)> {
+        let win = self.focused_window()?;
+        let &ws_id = self.window_workspace.get(&win)?;
+        if !self.is_floating(win) {
+            return None;
+        }
+        let from = current.unwrap_or_else(|| self.float_rect_for(win));
+        let area = self.workspace_work_area(ws_id);
+        let height = area.height() / 4;
+        let width = height * from.width() / from.height().max(1);
+        let gap = area.width().min(area.height()) * 3 / 100;
+        let (right, bottom) = (area.right - gap, area.bottom - gap);
+        let rect = Rect::new(right - width, bottom - height, right, bottom);
+        self.record_float_rect(win, rect);
+        Some((win, rect))
+    }
+
     /// Toggles the focused window between tiled and floating on its workspace.
     pub fn toggle_float(&mut self, window: Option<WindowId>) -> bool {
         let Some(win) = window.or_else(|| self.focused_window()) else {
@@ -2052,6 +2072,10 @@ mod tests {
         assert_eq!((rect.width(), rect.height()), (400, 300));
         let area = wm.monitor_work_area(wm.focused_monitor);
         assert_eq!(rect.left - area.left, area.right - rect.right);
+        let (_, small) = wm.shrink_to_corner(Some(rect)).unwrap();
+        assert_eq!(small.height(), area.height() / 4);
+        assert!((small.width() * 3 - small.height() * 4).abs() <= 4);
+        assert_eq!(area.right - small.right, area.bottom - small.bottom);
         assert!(
             wm.center_floating(Some(w1), None).is_none(),
             "tiled windows stay put"

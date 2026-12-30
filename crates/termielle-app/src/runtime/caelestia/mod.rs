@@ -227,7 +227,9 @@ impl ShellParams {
 enum ShellMsg {
     Reconfigure(Box<ShellParams>),
     ToggleLauncher,
-    OpenClipboard,
+    OpenClipboard {
+        delete: bool,
+    },
     ToggleOverview,
     ToggleDashboard,
     ToggleSession,
@@ -326,8 +328,8 @@ pub(crate) fn toggle_launcher() -> bool {
 }
 
 /// Opens the Launcher prefilled with `>clip ` for clipboard history search.
-pub(crate) fn open_clipboard_launcher() -> bool {
-    send_to_shell(ShellMsg::OpenClipboard)
+pub(crate) fn open_clipboard_launcher(delete: bool) -> bool {
+    send_to_shell(ShellMsg::OpenClipboard { delete })
 }
 
 /// Toggles the live rounded Workspace Overview (`Super+Tab`).
@@ -1905,7 +1907,7 @@ impl Shell {
                         }
                     }
                 }
-                ShellMsg::OpenClipboard => {
+                ShellMsg::OpenClipboard { delete } => {
                     self.hide_drawers_except(Drawer::Launcher);
                     self.services.follow_pointer();
                     let (left, bottom) = (self.left_inset_dp(), self.launcher_bottom_dp());
@@ -1916,7 +1918,7 @@ impl Shell {
                         l.set_size(self.params.launcher_size);
                         let details = &self.params.details;
                         l.set_app_lists(&details.hidden_apps, &details.favourite_apps);
-                        l.open_with_query(">clip ");
+                        l.open_with_query(if delete { ">clip -d " } else { ">clip " });
                         l.present(s.panel.0, s.panel.1, left, bottom, s.scheme, true);
                     }
                 }

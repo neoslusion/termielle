@@ -56,6 +56,8 @@ pub enum BindAction {
     CenterWindow,
     /// `resizeactive exact W% H%`: a floating window's share of its monitor.
     ResizeExact(u8, u8),
+    /// `caelestia resizer pip`: a small floating window in the corner.
+    PictureInPicture,
     /// `bindm` on a key: while it's held, the mouse moves or resizes the window
     /// under it.
     HoldDrag {
@@ -96,6 +98,8 @@ pub enum BindAction {
     Sleep,
     /// The launcher's clipboard history.
     OpenClipboard,
+    /// `caelestia clipboard -d`: picks a clipboard entry to delete.
+    DeleteClipboard,
     ToggleSidebar,
     ClearNotifs,
     MediaToggle,
@@ -1084,8 +1088,14 @@ fn unplayed_animation(val: &str) -> Option<Skip> {
     {
         return None;
     }
-    let reason = "only workspace, window and border animations play so far".to_owned();
-    Some((Group::Yet, reason))
+    Some(match leaf.as_str() {
+        "layers" | "layersin" | "layersout" | "fadelayers" | "fadelayersin" | "fadelayersout" => (
+            Group::Cannot,
+            "it animates Linux panels; Termielle's own move as Caelestia's do".to_owned(),
+        ),
+        "fadedim" => (Group::Yet, "dimming windows isn't built yet".to_owned()),
+        _ => (Group::Yet, "this animation isn't built yet".to_owned()),
+    })
 }
 
 /// Reads one window rule into `rules`; returns what of it isn't used.
@@ -2376,7 +2386,13 @@ fn parse_exec_bind_action(arg: &str) -> Option<BindAction> {
             return Some(BindAction::Sleep);
         }
     }
-    // `pkill fuzzel || caelestia clipboard`; with `-d` it deletes entries instead.
+    if lower.ends_with("caelestia resizer pip") {
+        return Some(BindAction::PictureInPicture);
+    }
+    if lower.ends_with("caelestia clipboard -d") {
+        return Some(BindAction::DeleteClipboard);
+    }
+    // `pkill fuzzel || caelestia clipboard`
     if lower.ends_with("caelestia clipboard") {
         return Some(BindAction::OpenClipboard);
     }
@@ -3556,6 +3572,8 @@ bind = Ctrl+Super+Alt, Backslash, resizeactive, exact 55% 70%
 bind = Ctrl+Super+Alt, Backslash, centerwindow, 1
 bind = Super, V, exec, pkill fuzzel || caelestia clipboard
 bindl = , Print, exec, caelestia screenshot
+bind = Super+Alt, Backslash, exec, caelestia resizer pip
+bind = Super+Alt, V, exec, pkill fuzzel || caelestia clipboard -d
 bind = , A, killactive
 bind = Super, Q, killactive
 bind = Super, W, killactive
@@ -3579,6 +3597,8 @@ bind = Super, Q, togglefloating
                 ("Ctrl+Win+Alt", "Backslash", BindAction::CenterWindow),
                 ("Win", "V", BindAction::OpenClipboard),
                 ("", "Print", BindAction::Exec(SNIP_SCREENSHOT.to_owned())),
+                ("Win+Alt", "Backslash", BindAction::PictureInPicture),
+                ("Win+Alt", "V", BindAction::DeleteClipboard),
                 ("Win", "W", BindAction::CloseActive),
                 ("Win", "Q", BindAction::ToggleFloat),
             ]
@@ -3646,7 +3666,7 @@ windowrule {
                 (9, Group::Yet),
                 (11, Group::Unknown),
                 (15, Group::Cannot),
-                (19, Group::Yet),
+                (19, Group::Cannot),
                 (21, Group::Yet),
                 (22, Group::Cannot),
                 (25, Group::Windows),
