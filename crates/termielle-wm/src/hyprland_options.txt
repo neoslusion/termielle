@@ -48,6 +48,7 @@ input:focus_on_close
 general:gaps_workspaces
 general:layout
 master:mfact
+misc:on_focus_under_fullscreen
 
 @yet
 animations:workspace_wraparound
@@ -63,7 +64,7 @@ binds:ignore_group_lock
 binds:movefocus_cycles_fullscreen
 binds:movefocus_cycles_groupfirst
 binds:pass_mouse_when_bound
-binds:scroll_event_delay
+binds:scroll_event_delay =0
 binds:window_direction_monitor_fallback
 binds:workspace_back_and_forth
 binds:workspace_center_on
@@ -162,7 +163,6 @@ misc:force_default_wallpaper =0
 misc:initial_workspace_tracking
 misc:mouse_move_focuses_monitor
 misc:new_float_force_onscreen
-misc:on_focus_under_fullscreen
 misc:size_limits_tiled
 misc:swallow_exception_regex
 misc:swallow_regex

@@ -81,6 +81,9 @@ impl AppConfig {
         if let Some(v) = import.focus_on_close_cursor {
             self.island.wm.focus_on_close_cursor = v;
         }
+        if let Some(v) = import.focus_ends_maximized {
+            self.island.wm.focus_ends_maximized = v;
+        }
         if let Some(v) = import.auto_group {
             self.island.wm.auto_group = v;
         }

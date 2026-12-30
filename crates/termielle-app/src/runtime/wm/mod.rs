@@ -555,7 +555,9 @@ struct WmRuntime {
     cloaked: HashSet<isize>,
     opacity: opacity::Opacity,
     /// What the rules say about each window: matching them is slow.
-    alphas: HashMap<isize, WindowAlphas>,
+    looks: HashMap<isize, (WindowAlphas, Option<u8>)>,
+    /// Windows seen since they were created: rules place only new ones.
+    known: HashSet<isize>,
     slider: Slider,
     /// Counts the slides asked for, so each has its own id.
     slide_count: usize,
@@ -600,7 +602,8 @@ impl WmRuntime {
             wm,
             cloaked: HashSet::new(),
             opacity: opacity::Opacity::default(),
-            alphas: HashMap::new(),
+            looks: HashMap::new(),
+            known: HashSet::new(),
             slider: Slider::default(),
             slide_count: 0,
             slide_id: 0,
@@ -651,6 +654,8 @@ impl WmRuntime {
             if !self.wm.is_managed(WindowId(hwnd.0 as isize)) {
                 let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
                 self.wm.focus_monitor_id(MonitorId(monitor.0 as isize));
+                // It was open before us, so it keeps its place.
+                self.known.insert(hwnd.0 as isize);
                 self.try_manage(hwnd);
             }
         }
@@ -676,7 +681,11 @@ impl WmRuntime {
             return false;
         }
         // Rules may size or place a new floating window (`size`, `move`, `center`).
-        if let Some(rect) = current_visible_rect(hwnd).and_then(|r| self.wm.rule_float_rect(id, r))
+        let fills = unsafe { IsZoomed(hwnd) }.as_bool() || covers_its_monitor(hwnd);
+        if self.known.insert(id.0)
+            && !fills
+            && let Some(now) = current_visible_rect(hwnd)
+            && let Some(rect) = self.wm.rule_float_rect(id, now)
         {
             apply_placements(&[termielle_wm::snapshot::WindowPlacement { window: id, rect }]);
         }
@@ -791,6 +800,9 @@ impl WmRuntime {
                 }
             }
             EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE | EVENT_SYSTEM_MINIMIZESTART => {
+                if event == EVENT_OBJECT_DESTROY {
+                    self.known.remove(&id.0);
+                }
                 // Ignore hide events caused by our own cloaking.
                 if self.cloaked.contains(&id.0) && event == EVENT_OBJECT_HIDE {
                     return;
@@ -1152,7 +1164,7 @@ impl WmRuntime {
                 self.config = *next;
                 self.wm.update_settings(self.config.to_tiling_settings());
                 self.wm.update_monitors(enumerate_monitors(&self.config));
-                self.alphas.clear();
+                self.looks.clear();
                 true
             }
             WmCommand::RefreshTheme => {
@@ -1437,13 +1449,12 @@ impl WmRuntime {
         let mut now = HashMap::new();
         let mut wanted = Vec::new();
         for id in self.wm.managed_windows().filter(|_| self.config.enabled) {
-            let alphas = self
-                .alphas
-                .get(&id.0)
-                .copied()
-                .unwrap_or_else(|| self.wm.window_alphas(id, self.config.window_opacity));
-            now.insert(id.0, alphas);
-            let [active, inactive, fullscreen] = alphas;
+            let look = self.looks.get(&id.0).copied().unwrap_or_else(|| {
+                let alphas = self.wm.window_alphas(id, self.config.window_opacity);
+                (alphas, self.wm.window_rounding(id))
+            });
+            now.insert(id.0, look);
+            let ([active, inactive, fullscreen], _) = look;
             let usual = if focused == Some(id) {
                 active
             } else {
@@ -1456,7 +1467,7 @@ impl WmRuntime {
             };
             wanted.push((id.0, alpha));
         }
-        self.alphas = now;
+        self.looks = now;
         self.opacity.sync(wanted.into_iter());
     }
 
@@ -1513,13 +1524,10 @@ impl WmRuntime {
                     Some((HWND(id.0 as *mut c_void), color))
                 }),
         );
-        border.sync(
-            target,
-            enabled,
-            self.config.border_width,
-            self.config.border_radius,
-            scheme,
-        );
+        let radius = focused
+            .and_then(|id| self.looks.get(&id.0)?.1)
+            .map_or(self.config.border_radius, u32::from);
+        border.sync(target, enabled, self.config.border_width, radius, scheme);
     }
 
     fn uncloak_all(&mut self) {

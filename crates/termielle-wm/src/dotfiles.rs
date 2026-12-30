@@ -349,6 +349,9 @@ pub struct DotfileImport {
     pub gaps_workspaces: Option<i32>,
     /// `input:focus_on_close = 1`: focus goes to the window under the pointer.
     pub focus_on_close_cursor: Option<bool>,
+    /// `misc:on_focus_under_fullscreen = 2`: another tile getting the focus
+    /// ends the maximized state.
+    pub focus_ends_maximized: Option<bool>,
     pub auto_group: Option<bool>,
     pub groupbar: Option<GroupBar>,
     pub group_borders: Option<GroupBorders>,
@@ -687,6 +690,15 @@ fn parse_hyprland_into(
                 "2" => out.focus_on_close_cursor = Some(false),
                 _ => skip = bad_value(),
             },
+            ("misc", "on_focus_under_fullscreen") => match val.trim() {
+                "0" => {
+                    let why = "Windows lets the other window have the focus";
+                    skip = Some((Group::Cannot, why.to_owned()));
+                }
+                "1" => out.focus_ends_maximized = Some(false),
+                "2" => out.focus_ends_maximized = Some(true),
+                _ => skip = bad_value(),
+            },
             ("group", "auto_group") => {
                 if let Some(v) = parse_hypr_bool(&val) {
                     out.auto_group = Some(v);
@@ -906,6 +918,10 @@ fn add_window_rule(
     }
     if ignored.is_empty() {
         return None;
+    }
+    if ignored.iter().any(|name| name == ONLY_XWAYLAND) {
+        let reason = "it names only XWayland windows, which Windows doesn't have".to_owned();
+        return Some((Group::Cannot, reason));
     }
     let linux = ignored.iter().all(|name| {
         matches!(
@@ -1282,6 +1298,7 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
     take_opt!(maximized_gaps_out);
     take_opt!(gaps_workspaces);
     take_opt!(focus_on_close_cursor);
+    take_opt!(focus_ends_maximized);
     take_opt!(auto_group);
     take_opt!(groupbar);
     take_opt!(group_borders);
@@ -1448,6 +1465,9 @@ pub fn export_hyprland_conf(params: &HyprExport<'_>) -> String {
             if let Some(on) = rule.fullscreen {
                 conds.push(format!("fullscreen:{}", u8::from(on)));
             }
+            if conds.is_empty() && arranges(rule) {
+                conds.push("floating:1".to_owned());
+            }
             if conds.is_empty() {
                 continue;
             }
@@ -1495,6 +1515,9 @@ pub fn export_hyprland_conf(params: &HyprExport<'_>) -> String {
             }
             if let Some(on) = rule.opaque {
                 out.push_str(&format!("windowrulev2 = opaque {on}, {cond_str}\n"));
+            }
+            if let Some(radius) = rule.rounding {
+                out.push_str(&format!("windowrulev2 = rounding {radius}, {cond_str}\n"));
             }
         }
     }
@@ -2491,6 +2514,9 @@ struct ParsedRule {
     effect: WindowRule,
 }
 
+/// What [`parse_window_rule`] ignores in a rule for XWayland windows: all of it.
+const ONLY_XWAYLAND: &str = "xwayland";
+
 /// Reads one window rule, in any of Hyprland's forms: `float, ^(kitty)$`,
 /// `float, class:^(kitty)$, title:x` or `match:class kitty, float on, size
 /// 800 600`. `Ok(None)` when it does nothing Termielle acts on; `Err` when it
@@ -2507,6 +2533,7 @@ fn parse_window_rule(
     let mut unsupported: Option<String> = None;
     let mut effects: Vec<&str> = Vec::new();
     let mut bare: Vec<&str> = Vec::new();
+    let mut floating = None;
     for part in val.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         // `match:class a match:title b` holds two conditions in one part.
         let mut rest = part;
@@ -2545,6 +2572,15 @@ fn parse_window_rule(
                 "tag" => rule.tag = Some(value.trim_start_matches('+').to_owned()),
                 "fullscreen" if parse_hypr_bool(value).is_some() => {
                     rule.effect.fullscreen = parse_hypr_bool(value);
+                }
+                "float" | "floating" if parse_hypr_bool(value).is_some() => {
+                    floating = parse_hypr_bool(value);
+                }
+                "xwayland" if parse_hypr_bool(value).is_some() => {
+                    if parse_hypr_bool(value) == Some(true) {
+                        ignored.push(ONLY_XWAYLAND.to_owned());
+                        return Ok(None);
+                    }
                 }
                 other => unsupported = Some(format!("a match on `{other}`")),
             }
@@ -2597,6 +2633,12 @@ fn parse_window_rule(
                     .map(str::to_owned)
             }
             "opaque" => e.opaque = Some(flag),
+            "rounding" => {
+                e.rounding = args.first().and_then(|v| v.parse().ok());
+                if e.rounding.is_none() {
+                    ignored.push(lower.clone());
+                }
+            }
             "opacity" => {
                 e.opacity = parse_opacity(&args);
                 if e.opacity.is_none() {
@@ -2613,10 +2655,24 @@ fn parse_window_rule(
     if fullscreen && (arranges(&rule.effect) || rule.adds_tag.is_some()) {
         unsupported = Some("a match on `fullscreen`".to_owned());
     }
+    // `size`, `move`, `center` and `pin` act on floating windows alone, so
+    // there this condition says nothing new.
+    let implied = floating == Some(true)
+        && rule.adds_tag.is_none()
+        && !has_effect(&WindowRule {
+            size: None,
+            position: None,
+            center: false,
+            pin: false,
+            ..rule.effect.clone()
+        });
+    if floating.is_some() && !implied {
+        unsupported = Some("a match on `float`".to_owned());
+    }
     if let (true, Some(why)) = (acts, unsupported) {
         return Err(format!("skipped window rule with {why}: {val}"));
     }
-    let names_windows = !rule.conds.is_empty() || rule.tag.is_some() || fullscreen;
+    let names_windows = !rule.conds.is_empty() || rule.tag.is_some() || fullscreen || implied;
     Ok((acts && names_windows).then_some(rule))
 }
 
@@ -2651,7 +2707,7 @@ fn parse_opacity(args: &[&str]) -> Option<[Alpha; 3]> {
 }
 
 fn has_effect(r: &WindowRule) -> bool {
-    arranges(r) || r.opacity.is_some() || r.opaque.is_some()
+    arranges(r) || r.opacity.is_some() || r.opaque.is_some() || r.rounding.is_some()
 }
 
 /// Whether the rule does more than change how opaque a window is.
@@ -3360,7 +3416,7 @@ windowrule {
     name = both
     match:class = foot
     float = on
-    rounding = 4
+    no_dim = on
 }
 ";
         let c = parse_hyprland_str(conf, ImportOptions::default()).coverage;
@@ -3384,7 +3440,7 @@ windowrule {
             c.skipped
         );
         assert_eq!(c.used, 6);
-        assert!(c.skipped[10].reason.contains("`rounding`"));
+        assert!(c.skipped[10].reason.contains("`no_dim`"));
 
         let json = r#"{"border":{"thickness":4},"lock":{"enabled":true},
             "appearance":{"font":{"body":{"family":"x"}}},"nope":{"a":1}}"#;
@@ -3792,5 +3848,21 @@ bind = SUPER+ALT, L, global, caelestia:lock
 
         let flat = parse_hyprland_str("group:groupbar:height = 30\n", ImportOptions::default());
         assert_eq!(flat.groupbar.unwrap().height, 30);
+    }
+
+    #[test]
+    fn rules_on_floating_and_xwayland_windows() {
+        let read = parse_hyprland_str(
+            "windowrule = center true, match:float true, match:xwayland false\n\
+             windowrule = opacity 0.5, match:float true\n\
+             windowrule = rounding 10, match:class steam\n\
+             windowrule = rounding 3, match:xwayland 1, match:title win[0-9]+\n\
+             misc:on_focus_under_fullscreen = 1\n",
+            ImportOptions::default(),
+        );
+        assert_eq!(read.rules.len(), 2, "{:?}", read.rules);
+        assert!(read.rules[0].center && read.rules[0].process.is_none());
+        assert_eq!(read.rules[1].rounding, Some(10));
+        assert_eq!(read.focus_ends_maximized, Some(false));
     }
 }

@@ -116,6 +116,12 @@ pub fn window_alphas(
     })
 }
 
+/// The corner radius the rules give a window; later rules win.
+pub fn window_rounding(desc: &WindowDescriptor, rules: &[WindowRule]) -> Option<u8> {
+    let mut rules = rules.iter().rev().filter(|r| r.rounding.is_some());
+    rules.find(|r| r.matches(desc)).and_then(|r| r.rounding)
+}
+
 /// Declarative window matching rule (case-insensitive substring / exact match).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -138,6 +144,8 @@ pub struct WindowRule {
     pub opacity: Option<[Alpha; 3]>,
     /// `opaque`: ignores every opacity.
     pub opaque: Option<bool>,
+    /// `rounding`: the corner radius.
+    pub rounding: Option<u8>,
     /// `match:fullscreen`, checked for `opacity` and `opaque` alone: the
     /// importer refuses rules that do anything else on this condition.
     pub fullscreen: Option<bool>,

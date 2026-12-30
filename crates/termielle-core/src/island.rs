@@ -83,6 +83,8 @@ pub struct WmConfig {
     pub gaps_workspaces: i32,
     /// Closing the focused window focuses the one under the pointer.
     pub focus_on_close_cursor: bool,
+    /// Another tile getting the focus ends the maximized state.
+    pub focus_ends_maximized: bool,
     /// New windows join the focused group.
     pub auto_group: bool,
     /// The tabs above a window group.
@@ -222,6 +224,7 @@ impl Default for WmConfig {
             maximized_gaps_out: None,
             gaps_workspaces: 0,
             focus_on_close_cursor: false,
+            focus_ends_maximized: true,
             auto_group: true,
             groupbar: termielle_wm::groupbar::GroupBar::default(),
             group_borders: termielle_wm::groupbar::GroupBorders::default(),
@@ -312,6 +315,7 @@ impl WmConfig {
             single_gaps_out: self.single_gaps_out,
             maximized_gaps_out: self.maximized_gaps_out,
             auto_group: self.auto_group,
+            focus_ends_maximized: self.focus_ends_maximized,
             groupbar: self.groupbar.clone(),
             default_layout: self.default_layout,
             default_split_ratio: self.default_split_ratio,

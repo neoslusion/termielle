@@ -54,6 +54,9 @@ pub struct TilingSettings {
     pub maximized_gaps_out: Option<i32>,
     /// A new window joins the focused group (`group:auto_group`).
     pub auto_group: bool,
+    /// Another tile getting the focus ends the maximized state
+    /// (`misc:on_focus_under_fullscreen = 2`); otherwise it takes it over.
+    pub focus_ends_maximized: bool,
     pub groupbar: GroupBar,
     pub workspace_count: u8,
     pub rules: Vec<WindowRule>,
@@ -71,6 +74,7 @@ impl Default for TilingSettings {
             single_gaps_out: None,
             maximized_gaps_out: None,
             auto_group: true,
+            focus_ends_maximized: true,
             groupbar: GroupBar::default(),
             workspace_count: 5,
             rules: Vec::new(),
@@ -95,6 +99,8 @@ impl TilingSettings {
 struct WorkspaceState {
     id: u8,
     layout: LayoutMode,
+    /// The layout is Monocle because a window was maximized.
+    maximized: bool,
     master_ratio: f32,
     tree: Option<BspNode>,
     /// Tabbed window groups keyed by the currently active visible leader in `tree`,
@@ -109,6 +115,7 @@ impl WorkspaceState {
         Self {
             id,
             layout,
+            maximized: false,
             master_ratio: ratio.clamp(0.2, 0.8),
             tree: None,
             groups: HashMap::new(),
@@ -437,6 +444,11 @@ impl WindowManager {
         })
     }
 
+    /// The corner radius the rules give a window.
+    pub fn window_rounding(&self, window: WindowId) -> Option<u8> {
+        rules::window_rounding(self.descriptors.get(&window)?, &self.settings.rules)
+    }
+
     pub fn is_ignored(&self, window: WindowId) -> bool {
         self.ignored.contains(&window)
     }
@@ -510,6 +522,9 @@ impl WindowManager {
             .focused
             .filter(|_| self.settings.auto_group && target_ws == self.active_workspace)
             .filter(|&f| self.is_group(f) && !self.is_group_locked(f));
+        if disposition.action == RuleAction::Tile && group.is_none() {
+            self.end_maximized_for(target_ws, window);
+        }
         let ws = self.workspace_mut(target_ws);
         match disposition.action {
             RuleAction::Tile => {
@@ -597,6 +612,7 @@ impl WindowManager {
             self.focused_monitor = mon;
             changed |= self.monitor_active_ws.insert(mon, ws_id) != Some(ws_id);
         }
+        changed |= self.end_maximized_for(ws_id, window);
         let ws = self.workspace_mut(ws_id);
         changed |= ws.focused != Some(window);
         ws.raise_tab(window);
@@ -1279,6 +1295,7 @@ impl WindowManager {
         let ws = self.workspace_mut(self.active_workspace);
         if ws.layout != mode {
             ws.layout = mode;
+            ws.maximized = false;
             true
         } else {
             false
@@ -1293,12 +1310,33 @@ impl WindowManager {
         } else {
             LayoutMode::Monocle
         };
+        ws.maximized = ws.layout == LayoutMode::Monocle;
+        true
+    }
+
+    /// Ends the maximized state of workspace `ws_id` if `window`, about to get
+    /// the focus there, is another tile. Tabs of one group share the state.
+    fn end_maximized_for(&mut self, ws_id: u8, window: WindowId) -> bool {
+        if !self.settings.focus_ends_maximized {
+            return false;
+        }
+        let default_layout = self.settings.default_layout;
+        let ws = self.workspace_mut(ws_id);
+        let same = ws.focused.is_none_or(|f| {
+            f == window || ws.groups.get(&f).is_some_and(|tabs| tabs.contains(&window))
+        });
+        if !ws.maximized || same || ws.floating.contains(&window) {
+            return false;
+        }
+        ws.layout = default_layout;
+        ws.maximized = false;
         true
     }
 
     pub fn cycle_layout(&mut self) -> LayoutMode {
         let ws = self.workspace_mut(self.active_workspace);
         ws.layout = ws.layout.cycle();
+        ws.maximized = false;
         ws.layout
     }
 
@@ -2002,6 +2040,30 @@ mod tests {
             wm.compute_plan().cloaked.contains(&float),
             "unpinned, it stays on workspace 2"
         );
+    }
+
+    #[test]
+    fn another_tile_ends_the_maximized_state_unless_told_to_take_it_over() {
+        for ends in [true, false] {
+            let mut wm = test_wm();
+            let mut settings = wm.settings().clone();
+            settings.focus_ends_maximized = ends;
+            wm.update_settings(settings);
+            let (a, b, c) = (WindowId(1), WindowId(2), WindowId(3));
+            wm.manage_window(a, &tileable("a.exe"));
+            wm.manage_window(b, &tileable("b.exe"));
+            let maximized = |wm: &WindowManager| wm.snapshot().active_layout == LayoutMode::Monocle;
+            wm.toggle_monocle();
+            wm.set_focused(b);
+            assert!(maximized(&wm), "its own focus changes nothing");
+            wm.set_focused(a);
+            assert_eq!(maximized(&wm), !ends);
+            if ends {
+                wm.toggle_monocle();
+            }
+            wm.manage_window(c, &tileable("c.exe"));
+            assert_eq!(maximized(&wm), !ends);
+        }
     }
 
     #[test]
