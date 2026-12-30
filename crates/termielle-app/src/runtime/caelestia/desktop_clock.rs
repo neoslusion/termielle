@@ -14,7 +14,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::ui;
-use crate::animation::FrameBuffer;
+use crate::animation::notch::Face;
+use crate::animation::{FrameBuffer, dwrite};
 use crate::runtime::layered::present_layered;
 use crate::theme::wallpaper::CaelestiaScheme;
 
@@ -79,6 +80,7 @@ struct Key {
     ink: [u8; 4],
     shadow: [u8; 4],
     cfg: DesktopClock,
+    fonts: u32,
 }
 
 pub(crate) struct DesktopClockWidget {
@@ -159,6 +161,7 @@ impl DesktopClockWidget {
             ink: scheme.primary,
             shadow: scheme.bar_tint,
             cfg: cfg.clone(),
+            fonts: dwrite::look_id(),
         };
         if self.shown.as_ref() == Some(&key) {
             return;
@@ -187,16 +190,18 @@ impl DesktopClockWidget {
         let width = w_dp as u32;
         // A soft offset copy under the text keeps it readable on any wallpaper.
         for (dx, ink) in [(2, shadow), (0, scheme.primary)] {
-            ui::centred(
+            ui::centred_in(
                 &mut self.frame,
+                Face::Clock,
                 &time,
                 (dx, dx, width, time_h),
                 time_px,
                 true,
                 ink,
             );
-            ui::centred(
+            ui::centred_in(
                 &mut self.frame,
+                Face::Clock,
                 &date,
                 (dx, time_h as i32 + dx, width, date_h),
                 date_px,

@@ -3,6 +3,13 @@
 
 @used
 appearance.anim.durations.scale
+appearance.font.body
+appearance.font.clock
+appearance.font.headline
+appearance.font.label
+appearance.font.scale
+appearance.font.title
+appearance.font.workspaces
 appearance.transparency.base
 appearance.transparency.enabled
 appearance.transparency.layers
@@ -66,11 +73,6 @@ services.weatherUnits
 
 @yet
 appearance.deformScale
-appearance.font
-appearance.font.clock
-appearance.font.icon.family
-appearance.font.scale
-appearance.font.workspaces
 appearance.padding.scale
 appearance.rounding.scale
 appearance.spacing.scale
@@ -205,6 +207,12 @@ utilities.toasts.kbLimit
 utilities.vpn.enabled =false
 utilities.vpn.provider
 utilities.vpn.selectedProvider
+
+@yet the icons come from Windows' own icon font
+appearance.font.icon
+
+@yet no panel shows code-style text
+appearance.font.mono
 
 @windows Windows has its own power and sleep settings
 general.idle.inhibitWhenAudio

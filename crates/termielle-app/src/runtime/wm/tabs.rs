@@ -22,8 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::{WmCommand, dispatch, morph, win_event_proc, window_title};
-use crate::animation::FrameBuffer;
 use crate::animation::notch::{draw_label_in, draw_rounded_rect};
+use crate::animation::{FrameBuffer, dwrite};
 use crate::runtime::layered::{dpi_scale_for_monitor, present_layered};
 
 const TABS_CLASS: PCWSTR = w!("TermielleWmTabs");
@@ -53,6 +53,7 @@ struct Key {
     focused: Option<WindowId>,
     style: GroupBar,
     scale: f32,
+    fonts: u32,
 }
 
 struct Strip {
@@ -162,6 +163,7 @@ impl Strip {
             focused: focused.filter(|f| bar.windows.contains(f)),
             style: style.clone(),
             scale: dpi_scale_for_monitor(monitor),
+            fonts: dwrite::look_id(),
         };
         if self.shown.as_ref() != Some(&key) {
             let mut frame = FrameBuffer::default();

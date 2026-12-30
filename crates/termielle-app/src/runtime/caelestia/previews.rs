@@ -7,6 +7,7 @@
 
 use std::path::Path;
 
+use termielle_wm::fonts::Fonts;
 use termielle_wm::snapshot::{WmSnapshot, WorkspaceInfo};
 use windows::Win32::Foundation::RECT;
 
@@ -21,7 +22,7 @@ use super::sidebar::SidebarDrawer;
 use super::weather::{Day, Weather};
 use super::window_info::WindowInfoDrawer;
 use super::{backdrop, notifications, weather};
-use crate::animation::FrameBuffer;
+use crate::animation::{FrameBuffer, dwrite};
 use crate::bar::volume::VolumeSnapshot;
 use crate::tasks::{MediaInfo, MediaTimeline, RepeatMode, ThumbBitmap};
 use crate::theme::wallpaper::scheme_from_hue;
@@ -64,6 +65,8 @@ fn previews() {
     let dir =
         std::env::var_os("TERMIELLE_PREVIEWS").expect("TERMIELLE_PREVIEWS names the output folder");
     let dir = Path::new(&dir);
+    // Caelestia's own fonts, when they are installed.
+    dwrite::set_fonts(Some(&Fonts::read(&serde_json::Value::Null)));
     for (mode, light) in [("dark", false), ("light", true)] {
         let out = dir.join(mode);
         std::fs::create_dir_all(&out).unwrap();

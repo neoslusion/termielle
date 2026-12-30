@@ -552,6 +552,16 @@ fn dotfiles_report_cli(config_path: &Path) -> i32 {
         println!("WARNING: the settings after this error were not read, nor counted above.");
         println!("  {}", note.lines().next().unwrap_or(note));
     }
+    if let Some(fonts) = &report.import.fonts {
+        match crate::animation::dwrite::missing(fonts) {
+            Ok(missing) if missing.is_empty() => {}
+            Ok(missing) => println!(
+                "WARNING: these fonts are not installed, so all text keeps Windows' own font: {}",
+                missing.join(", ")
+            ),
+            Err(error) => println!("WARNING: could not look up the fonts: {error}"),
+        }
+    }
     let mut groups: BTreeMap<Group, BTreeMap<&str, Vec<&SkippedLine>>> = BTreeMap::new();
     for skipped in &coverage.skipped {
         groups

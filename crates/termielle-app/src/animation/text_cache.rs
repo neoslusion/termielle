@@ -19,6 +19,8 @@ pub(super) struct TextKey {
     pub label: bool,
     /// Empty is the shell's own font.
     pub family: String,
+    /// The `dwrite::Style`, 0 for none.
+    pub style: u32,
 }
 
 pub(super) type Coverage = Vec<(u16, u16, u8)>;
@@ -45,6 +47,7 @@ impl TextCache {
         align: Align,
         label: bool,
         family: &str,
+        style: u32,
     ) -> Option<Rc<Coverage>> {
         let mut cache = self.entries.borrow_mut();
         let pos = cache.iter().position(|(k, _)| {
@@ -55,6 +58,7 @@ impl TextCache {
                 && k.align == align
                 && k.label == label
                 && k.family == family
+                && k.style == style
                 && k.text == text
         })?;
         let entry = cache.remove(pos)?;
@@ -88,8 +92,13 @@ pub(super) fn get(
     align: Align,
     label: bool,
     family: &str,
+    style: u32,
 ) -> Option<Rc<Coverage>> {
-    THREAD_CACHE.with(|cache| cache.get(text, width, height, font_size, bold, align, label, family))
+    THREAD_CACHE.with(|cache| {
+        cache.get(
+            text, width, height, font_size, bold, align, label, family, style,
+        )
+    })
 }
 
 pub(super) fn insert(key: TextKey, mask: Coverage) -> Rc<Coverage> {

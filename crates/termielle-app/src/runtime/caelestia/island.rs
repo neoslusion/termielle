@@ -18,10 +18,10 @@ use super::frame::{Corner, paint_concave_corner};
 use super::input::InputQueue;
 use super::panel_window::PanelWindow;
 use super::ui::{self, icon};
-use crate::animation::FrameBuffer;
 use crate::animation::notch::{
     blend_frame_over, blit_rounded_pixels, draw_rounded_rect, smoothstep, sx,
 };
+use crate::animation::{FrameBuffer, dwrite};
 use crate::bar::volume::VolumeSnapshot;
 use crate::runtime::layered::present_layered;
 use crate::tasks::ThumbBitmap;
@@ -281,6 +281,8 @@ pub(crate) struct Island {
     last_step: Instant,
     placement: Option<Placement>,
     scheme: CaelestiaScheme,
+    /// The fonts the last drawing used.
+    fonts: u32,
     frame: FrameBuffer,
     content_scratch: FrameBuffer,
     corner_scratch: FrameBuffer,
@@ -321,6 +323,7 @@ impl Island {
             level: None,
             alert: None,
             dismissed_alert: 0,
+            fonts: 0,
             expanded: false,
             size: view.size(false),
             view,
@@ -478,6 +481,7 @@ impl Island {
         let with_character = self.character.frame().is_some();
         let moved = self.placement != Some(placement)
             || self.scheme != scheme
+            || self.fonts != dwrite::look_id()
             || self.backdrop != backdrop::island_generation()
             || self.with_character != with_character
             || self.rendered_privacy_dots != self.privacy_dots;
@@ -519,6 +523,7 @@ impl Island {
         self.with_character = with_character;
         self.placement = Some(placement);
         self.scheme = scheme;
+        self.fonts = dwrite::look_id();
         self.backdrop = backdrop::island_generation();
         self.rendered_privacy_dots = self.privacy_dots;
         self.present();
@@ -1470,6 +1475,7 @@ mod tests {
             level: None,
             alert: None,
             dismissed_alert: 0,
+            fonts: 0,
             expanded: false,
             size: view.size(false),
             view,

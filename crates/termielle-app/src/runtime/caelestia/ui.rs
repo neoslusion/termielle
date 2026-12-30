@@ -2,7 +2,7 @@
 //! corner scale, and icons from Windows' own icon font.
 
 use crate::animation::FrameBuffer;
-use crate::animation::notch::{Align, draw_label, draw_progress_bar, draw_rounded_rect};
+use crate::animation::notch::{Align, Face, draw_label, draw_progress_bar, draw_rounded_rect};
 use crate::theme::wallpaper::CaelestiaScheme;
 
 /// `x, y, w, h` in dp.
@@ -15,12 +15,7 @@ pub(super) const DANGER_FILL: [u8; 4] = [111, 116, 250, 255];
 pub(super) const PANEL_RADIUS: u32 = 22;
 pub(super) const CARD_RADIUS: u32 = 16;
 
-/// The text sizes, in dp.
-pub(super) const CAPTION: i32 = 11;
-pub(super) const BODY: i32 = 12;
-pub(super) const TITLE: i32 = 14;
-pub(super) const LARGE: i32 = 20;
-pub(super) const HERO: i32 = 32;
+pub(super) use crate::animation::fonts::{BODY, CAPTION, HERO, LARGE, TITLE};
 
 /// The icon sizes, in dp: a close button, beside text, leading a row or tile,
 /// alone in an empty panel, and the current weather.
@@ -116,7 +111,7 @@ pub(super) fn card(f: &mut FrameBuffer, rect: Rect, scheme: CaelestiaScheme) {
 
 /// Left-aligned text, centred on the height of `rect`.
 pub(super) fn text(f: &mut FrameBuffer, s: &str, rect: Rect, size: i32, bold: bool, ink: [u8; 4]) {
-    draw_label(f, s, rect, size, bold, ink, Align::Left);
+    draw_label(f, s, rect, size, bold, ink, Align::Left, Face::Text);
 }
 
 pub(super) fn centred(
@@ -127,12 +122,25 @@ pub(super) fn centred(
     bold: bool,
     ink: [u8; 4],
 ) {
-    draw_label(f, s, rect, size, bold, ink, Align::Centre);
+    draw_label(f, s, rect, size, bold, ink, Align::Centre, Face::Text);
+}
+
+/// Centred text in the family the dotfiles give to `face`.
+pub(super) fn centred_in(
+    f: &mut FrameBuffer,
+    face: Face,
+    s: &str,
+    rect: Rect,
+    size: i32,
+    bold: bool,
+    ink: [u8; 4],
+) {
+    draw_label(f, s, rect, size, bold, ink, Align::Centre, face);
 }
 
 /// Text ending at the right edge of `rect`.
 pub(super) fn right(f: &mut FrameBuffer, s: &str, rect: Rect, size: i32, bold: bool, ink: [u8; 4]) {
-    draw_label(f, s, rect, size, bold, ink, Align::Right);
+    draw_label(f, s, rect, size, bold, ink, Align::Right, Face::Text);
 }
 
 /// The left edge and width of column `i` of `n` that together fill `w` exactly.

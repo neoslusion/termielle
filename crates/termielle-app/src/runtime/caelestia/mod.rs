@@ -90,6 +90,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
+use crate::animation::dwrite;
 use crate::bar::volume::{VolumeNotify, VolumeSnapshot, VolumeWatcher, watch_mic, watch_volume};
 use crate::live_wallpaper::Screen;
 use crate::runtime::dotfiles;
@@ -161,6 +162,7 @@ struct ShellParams {
     frame_thickness: u32,
     frame_rounding: u32,
     transparency: termielle_wm::dotfiles::Transparency,
+    fonts: Option<termielle_wm::fonts::Fonts>,
     show_over_fullscreen: bool,
     reserve_space: bool,
     watch_dotfiles: bool,
@@ -198,6 +200,7 @@ impl ShellParams {
                 cfg.wm.border_radius,
             ),
             transparency: cfg.wm.transparency,
+            fonts: cfg.wm.fonts.clone(),
             show_over_fullscreen: cfg.wm.show_over_fullscreen,
             reserve_space: cfg.bar.reserve_space,
             watch_dotfiles: cfg.wm.watch_dotfiles && cfg.wm.dotfiles.enabled,
@@ -834,6 +837,7 @@ impl Shell {
             eprintln!("volume change events unavailable: {error}");
         }
         backdrop::set_look(params.transparency);
+        dwrite::set_fonts(params.fonts.as_ref());
         let dash = DashboardDrawer::new().ok();
         Self {
             params,
@@ -1886,6 +1890,7 @@ impl Shell {
                     self.params = *next;
                     sync_module_settings(&self.params);
                     backdrop::set_look(self.params.transparency);
+                    dwrite::set_fonts(self.params.fonts.as_ref());
                     let _ = self.services.refresh();
                     self.sync_mic_watch();
                     self.sync_net_watch();

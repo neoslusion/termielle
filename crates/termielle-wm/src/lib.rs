@@ -7,6 +7,7 @@
 pub mod animation;
 pub mod coverage;
 pub mod dotfiles;
+pub mod fonts;
 pub mod geometry;
 pub mod groupbar;
 #[cfg(feature = "lua")]

@@ -7,6 +7,14 @@ use windows::Win32::Graphics::Gdi::{
     DEFAULT_CHARSET, EnumFontFamiliesExW, GetDC, LOGFONTW, ReleaseDC, TEXTMETRICW,
 };
 
+/// The shell's text sizes, in dp. Each names a text style; the fonts of the
+/// dotfiles bring their own sizes for them.
+pub(crate) const CAPTION: i32 = 11;
+pub(crate) const BODY: i32 = 12;
+pub(crate) const TITLE: i32 = 14;
+pub(crate) const LARGE: i32 = 20;
+pub(crate) const HERO: i32 = 32;
+
 /// The installed family `wanted` stands for.
 pub(crate) fn installed_family(wanted: &str) -> Option<String> {
     let mut families: Vec<String> = Vec::new();
@@ -45,7 +53,7 @@ unsafe extern "system" fn collect(
     1
 }
 
-fn best_match(wanted: &str, families: Vec<String>) -> Option<String> {
+pub(super) fn best_match(wanted: &str, families: Vec<String>) -> Option<String> {
     let plain = |name: &str| {
         let name: String = name
             .chars()

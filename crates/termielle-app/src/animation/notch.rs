@@ -3,7 +3,7 @@
 //! Coordinates are logical pixels; every operation scales them by the frame's
 //! own scale, so the result has full device resolution.
 
-use crate::animation::FrameBuffer;
+use crate::animation::{FrameBuffer, dwrite};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, CreateFontW,
@@ -231,11 +231,13 @@ pub fn blit_rounded_pixels(
 /// width, and size read logical; glyphs rasterize from the scaled size (at
 /// 2x scratch and downsampled on blend), so text lands at full device
 /// resolution instead of being filtered up afterwards.
+pub use super::dwrite::Face;
 pub use super::text_cache::Align;
 
 /// Text for the shell's panels: digits all take the same width, so a changing
 /// number stays put, and capitals sit on the middle of `rect`, level with an
 /// icon beside them.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_label(
     frame: &mut FrameBuffer,
     text: &str,
@@ -244,8 +246,11 @@ pub fn draw_label(
     bold: bool,
     color: [u8; 4],
     align: Align,
+    face: Face,
 ) {
-    draw_aligned(frame, text, rect, font_size, bold, color, align, true, "");
+    draw_aligned(
+        frame, text, rect, font_size, bold, color, align, true, "", face,
+    );
 }
 
 /// Centred text in an installed font of the user's choice; the shell's own
@@ -270,6 +275,7 @@ pub fn draw_label_in(
         Align::Centre,
         label,
         family,
+        Face::Text,
     );
 }
 
@@ -284,20 +290,30 @@ fn draw_aligned(
     align: Align,
     label: bool,
     family: &str,
+    face: Face,
 ) {
     let (x, y, max_w, height) = rect;
     if text.is_empty() || max_w == 0 || font_size <= 0 {
         return;
     }
+    // Icon glyphs live in the private-use area, which text fonts leave empty.
+    let icons = text.chars().all(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
+    let style = (label && !icons)
+        .then(|| dwrite::style(face, font_size, bold))
+        .flatten();
+    let size_dp = style.as_ref().map_or(font_size as f32, |(_, size)| *size);
+    let style_id = style.as_ref().map_or(0, |(style, _)| style.id);
     let (x, y, max_w, font_size) = (
         sx(frame, x),
         sx(frame, y),
         su(frame, max_w),
-        su(frame, font_size as u32) as i32,
+        (size_dp * frame.scale).round() as i32,
     );
     let h = su(frame, height);
     let w = max_w;
-    if let Some(mask) = super::text_cache::get(text, w, h, font_size, bold, align, label, family) {
+    if let Some(mask) =
+        super::text_cache::get(text, w, h, font_size, bold, align, label, family, style_id)
+    {
         paint_text_mask(frame, &mask, x, y, color);
         return;
     }
@@ -310,13 +326,19 @@ fn draw_aligned(
         align,
         label,
         family: family.to_owned(),
+        style: style_id,
     };
+    if let Some((style, _)) = style
+        && let Some(mask) = dwrite::mask(text, (w, h), &style, font_size, align)
+    {
+        let mask = super::text_cache::insert(key, mask);
+        paint_text_mask(frame, &mask, x, y, color);
+        return;
+    }
     // Supersampled scratch dimensions. The 2x2 box average in the blend loop
     // below is what turns the extra raster into extra edge information.
     let (sw, sh) = (w * 2, h * 2);
 
-    // Icon glyphs live in the private-use area, which text fonts leave empty.
-    let icons = text.chars().all(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
     // Segoe UI Variable's 1 is narrower than its other digits. Segoe UI has the
     // same measurements with even digits.
     let number =

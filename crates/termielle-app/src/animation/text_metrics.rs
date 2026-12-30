@@ -5,12 +5,17 @@ use windows::{
     Win32::{Foundation::SIZE, Graphics::Gdi::*},
     core::w,
 };
+
+use super::dwrite::{self, Face};
+
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
     text: String,
     font: i32,
     bold: bool,
     scale: u32,
+    /// The `dwrite::Style`, 0 for none.
+    style: u32,
 }
 
 /// Explicit text-metrics memoization cache (pure, bounded to 128 entries).
@@ -21,11 +26,15 @@ struct MetricsCache {
 }
 
 impl MetricsCache {
-    fn get(&self, text: &str, font: i32, bold: bool, scale_bits: u32) -> Option<u32> {
+    fn get(&self, text: &str, font: i32, bold: bool, scale_bits: u32, style: u32) -> Option<u32> {
         self.entries
             .iter()
             .find(|(k, _)| {
-                k.text == text && k.font == font && k.bold == bold && k.scale == scale_bits
+                k.text == text
+                    && k.font == font
+                    && k.bold == bold
+                    && k.scale == scale_bits
+                    && k.style == style
             })
             .map(|(_, v)| *v)
     }
@@ -57,8 +66,13 @@ pub fn width(text: &str, font_size: i32, bold: bool, scale: f32) -> u32 {
         .unwrap_or(text.len());
     let bounded = &text[..end];
     let font = font_size.clamp(1, 128);
+    let style = dwrite::style(Face::Text, font_size, bold);
+    let style_id = style.as_ref().map_or(0, |(style, _)| style.id);
     // The hot path borrows the label: no font/DC creation or String allocation.
-    if let Some(w) = CACHE.with(|c| c.borrow().get(bounded, font, bold, scale.to_bits())) {
+    if let Some(w) = CACHE.with(|c| {
+        c.borrow()
+            .get(bounded, font, bold, scale.to_bits(), style_id)
+    }) {
         return w;
     }
     let key = Key {
@@ -66,10 +80,15 @@ pub fn width(text: &str, font_size: i32, bold: bool, scale: f32) -> u32 {
         font,
         bold,
         scale: scale.to_bits(),
+        style: style_id,
     };
     let physical_font = (key.font as f32 * scale).round().max(1.0) as i32;
     let wide: Vec<u16> = key.text.encode_utf16().collect();
-    let measured = unsafe {
+    let styled = style.and_then(|(style, size)| {
+        let size = (size * scale).round() as i32;
+        Some(dwrite::width(&key.text, &style, size)? / scale)
+    });
+    let measured = styled.or_else(|| unsafe {
         let dc = CreateCompatibleDC(None);
         if dc.is_invalid() {
             None
@@ -103,7 +122,7 @@ pub fn width(text: &str, font_size: i32, bold: bool, scale: f32) -> u32 {
             let _ = DeleteDC(dc);
             result
         }
-    };
+    });
     // Small rounding guard prevents fractional advances clipping the last glyph.
     let value = (measured
         .unwrap_or(key.text.chars().count() as f32 * key.font as f32)

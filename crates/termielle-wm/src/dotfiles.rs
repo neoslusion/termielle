@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::MasterCommand;
 use crate::animation::Animations;
 use crate::coverage::{self, Coverage, Group, Skip};
+use crate::fonts::Fonts;
 use crate::geometry::Direction;
 use crate::groupbar::{GroupBar, GroupBorders};
 use crate::rules::{
@@ -608,6 +609,7 @@ pub struct DotfileImport {
     pub frame_thickness: Option<u32>,
     pub frame_rounding: Option<u32>,
     pub transparency: Option<Transparency>,
+    pub fonts: Option<Fonts>,
     pub show_over_fullscreen: Option<bool>,
     pub active_border_colors: Option<([u8; 4], [u8; 4])>,
     pub inactive_border_color: Option<[u8; 4]>,
@@ -1314,6 +1316,7 @@ pub fn parse_caelestia_shell_str(json: &str) -> Result<DotfileImport, String> {
                 .ok()
                 .map(Transparency::clamped);
         }
+        out.fonts = app.get("font").filter(|f| f.is_object()).map(Fonts::read);
         if let Some(scale) = app
             .pointer("/anim/durations/scale")
             .and_then(serde_json::Value::as_f64)
@@ -1649,6 +1652,7 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
     take_opt!(frame_thickness);
     take_opt!(frame_rounding);
     take_opt!(transparency);
+    take_opt!(fonts);
     take_opt!(show_over_fullscreen);
     take_opt!(active_border_colors);
     take_opt!(inactive_border_color);
@@ -4035,22 +4039,48 @@ windowrule {
         assert!(c.skipped[10].reason.contains("`no_dim`"));
 
         let json = r#"{"border":{"thickness":4},"lock":{"enabled":true},
-            "appearance":{"font":{"body":{"family":"x"}}},"nope":{"a":1}}"#;
+            "appearance":{"font":{"body":{"family":"x"},"icon":{"family":"y"}}},"nope":{"a":1}}"#;
         let c = parse_caelestia_shell_str(json).unwrap().coverage;
         let skipped: Vec<_> = c
             .skipped
             .iter()
             .map(|s| (s.text.as_str(), s.group))
             .collect();
-        assert_eq!(c.used, 1);
+        assert_eq!(c.used, 2);
         assert_eq!(skipped.len(), 3);
         for want in [
             ("lock.enabled", Group::Windows),
-            ("appearance.font", Group::Yet),
+            ("appearance.font.icon", Group::Yet),
             ("nope.a", Group::Unknown),
         ] {
             assert!(skipped.contains(&want), "{skipped:?}");
         }
+    }
+
+    #[test]
+    fn reads_the_fonts_with_caelestias_defaults() {
+        let none = parse_caelestia_shell_str(r#"{"appearance":{}}"#).unwrap();
+        assert_eq!(none.fonts, None, "no section keeps the shell's own look");
+        let fonts = parse_caelestia_shell_str(
+            r#"{"appearance":{"font":{"scale":1.5,"clock":"Arial","label":{
+                "family":"Inter","small":{"size":10,"vaxes":{"slnt":-4,"bad":1}},
+                "medium":{"weight":650}}}}}"#,
+        )
+        .unwrap()
+        .fonts
+        .unwrap();
+        assert_eq!(
+            (fonts.clock.as_str(), fonts.workspaces.as_str()),
+            ("Arial", "Rubik")
+        );
+        let caption = &fonts.caption_strong;
+        assert_eq!(
+            (caption.family.as_str(), caption.size, caption.weight),
+            ("Inter", 15.0, 650)
+        );
+        assert_eq!(caption.axes, [("slnt".to_owned(), -4.0)].into());
+        assert_eq!(fonts.large.size, 33.0);
+        assert_eq!(fonts.large.axes, [("ROND".to_owned(), 25.0)].into());
     }
 
     #[test]

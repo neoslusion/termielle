@@ -19,8 +19,8 @@ use super::panel_window::PanelWindow;
 use super::popout::PopoutKind;
 use super::services::{Clock, SystemStats};
 use super::ui::{self, icon};
-use crate::animation::FrameBuffer;
-use crate::animation::notch::draw_rounded_rect;
+use crate::animation::notch::{Face, draw_rounded_rect};
+use crate::animation::{FrameBuffer, dwrite};
 use crate::runtime::layered::present_layered;
 use crate::runtime::wm::{self, WmCommand};
 use crate::theme::wallpaper::CaelestiaScheme;
@@ -268,6 +268,7 @@ struct BarKey {
     privacy: termielle_platform::privacy::PrivacyState,
     window_icons: u64,
     backdrop: u64,
+    fonts: u32,
 }
 
 /// Manages the interactive 1:1 Caelestia left vertical bar + `ABE_LEFT` AppBar reservation.
@@ -690,6 +691,7 @@ impl VerticalBar {
             privacy: self.privacy.clone(),
             window_icons: super::window_icons::generation(),
             backdrop: backdrop::generation(),
+            fonts: dwrite::look_id(),
         };
         if !animating && self.visible && self.last_key.as_ref() == Some(&key) {
             return false;
@@ -878,8 +880,9 @@ impl VerticalBar {
             } else {
                 input.scheme.primary
             };
-            ui::centred(
+            ui::centred_in(
                 &mut self.frame,
+                Face::Workspaces,
                 &letter,
                 (inner_x, sy, inner_w, 24),
                 ui::CAPTION,
@@ -938,8 +941,9 @@ impl VerticalBar {
                 );
             }
             let number_h = (ws_base_height(active, occupied) as u32).min(sh);
-            ui::centred(
+            ui::centred_in(
                 &mut self.frame,
+                Face::Workspaces,
                 &id.to_string(),
                 (inner_x, sy, inner_w, number_h),
                 ui::CAPTION,
@@ -1254,8 +1258,9 @@ impl VerticalBar {
         let ink = input.scheme.accent_secondary;
         let mut y = bot_y + PAD;
         let mut line = |frame: &mut FrameBuffer, text: &str, size: i32, step: i32| {
-            ui::centred(
+            ui::centred_in(
                 frame,
+                Face::Clock,
                 text,
                 (PAD_X, y, pill_w, LINE as u32),
                 size,

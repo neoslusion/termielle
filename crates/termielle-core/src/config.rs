@@ -123,6 +123,9 @@ impl AppConfig {
         if let Some(v) = import.transparency {
             self.island.wm.transparency = v;
         }
+        if let Some(v) = &import.fonts {
+            self.island.wm.fonts = Some(v.clone());
+        }
         if let Some(v) = import.show_over_fullscreen {
             self.island.wm.show_over_fullscreen = v;
         }
