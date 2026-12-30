@@ -29,9 +29,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
     VK_F1, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NEXT,
-    VK_NUMLOCK, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
-    VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
+    VK_NUMLOCK, VK_NUMPAD0, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
+    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RCONTROL, VK_RETURN,
+    VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
@@ -334,6 +334,9 @@ pub(crate) fn parse_hypr_vk(key: &str) -> Option<u32> {
         "insert" => Some(u32::from(VK_INSERT.0)),
         "print" => Some(u32::from(VK_SNAPSHOT.0)),
         other => {
+            if let Some(&[digit @ b'0'..=b'9']) = other.strip_prefix("kp_").map(str::as_bytes) {
+                return Some(u32::from(VK_NUMPAD0.0) + u32::from(digit - b'0'));
+            }
             if let Some(num) = other.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()) {
                 if (1..=12).contains(&num) {
                     return Some(u32::from(VK_F1.0) + (num - 1));

@@ -1778,7 +1778,11 @@ pub fn export_caelestia_shell_json(
 // ---- Helpers --------------------------------------------------------------
 
 fn strip_hypr_comment(line: &str) -> &str {
-    // Hyprland uses `#` for comments (`##` escapes literal `#`).
+    // Hyprland uses `#` for comments (`##` escapes literal `#`, but not at the
+    // start of a line).
+    if line.trim_start().starts_with('#') {
+        return "";
+    }
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -2184,7 +2188,14 @@ fn is_supported_bind_key(key: &str) -> bool {
     ) {
         return true;
     }
-    is_function_key(&lower)
+    is_function_key(&lower) || is_numpad_digit(&lower)
+}
+
+/// `kp_0`..`kp_9`; Windows sends these only while Num Lock is on.
+fn is_numpad_digit(lower: &str) -> bool {
+    lower
+        .strip_prefix("kp_")
+        .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
 }
 
 fn is_function_key(lower: &str) -> bool {
@@ -2503,9 +2514,6 @@ fn parse_hypr_bind(
     if val.to_ascii_lowercase().contains("launcherinterrupt") {
         return Ok(None);
     }
-    if is_built_in_mouse_bind(val) {
-        return Ok(None);
-    }
     let Some(flags) = flags else {
         return Err(yet("Termielle doesn't know this kind of bind"));
     };
@@ -2519,6 +2527,10 @@ fn parse_hypr_bind(
     }
     let dispatcher = parts.next().ok_or_else(incomplete)?.to_ascii_lowercase();
     let arg = parts.next().unwrap_or("").trim();
+    if is_built_in_mouse_bind(mods_raw, key_raw, &dispatcher) {
+        return Ok(None);
+    }
+    let key_raw = key_from_code(key_raw).unwrap_or(key_raw);
 
     if !is_supported_bind_key(key_raw) {
         let key = key_raw.to_ascii_lowercase();
@@ -2578,13 +2590,40 @@ fn parse_hypr_bind(
 }
 
 /// Super with a drag, which the mouse hook always handles.
-fn is_built_in_mouse_bind(val: &str) -> bool {
-    let lower = val.to_ascii_lowercase();
-    let parts: Vec<&str> = lower.split(',').map(str::trim).collect();
-    matches!(
-        parts.as_slice(),
-        ["super", "mouse:272", "movewindow"] | ["super", "mouse:273", "resizewindow"]
-    )
+fn is_built_in_mouse_bind(mods: &str, key: &str, dispatcher: &str) -> bool {
+    mods.eq_ignore_ascii_case("super")
+        && matches!(
+            (key.to_ascii_lowercase().as_str(), dispatcher),
+            ("mouse:272", "movewindow") | ("mouse:273", "resizewindow")
+        )
+}
+
+/// The key at an X11 keycode (`code:10` is the `1` key), named as on a US keyboard.
+fn key_from_code(key: &str) -> Option<&'static str> {
+    const ROWS: [(usize, &[&str]); 6] = [
+        (
+            10,
+            &[
+                "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "minus", "equal",
+            ],
+        ),
+        (24, &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"]),
+        (38, &["a", "s", "d", "f", "g", "h", "j", "k", "l"]),
+        (52, &["z", "x", "c", "v", "b", "n", "m"]),
+        (79, &["kp_7", "kp_8", "kp_9"]),
+        (83, &["kp_4", "kp_5", "kp_6"]),
+    ];
+    let lower = key.trim().to_ascii_lowercase();
+    let code: usize = lower.strip_prefix("code:")?.trim().parse().ok()?;
+    match code {
+        87 => Some("kp_1"),
+        88 => Some("kp_2"),
+        89 => Some("kp_3"),
+        90 => Some("kp_0"),
+        _ => ROWS
+            .iter()
+            .find_map(|(first, keys)| keys.get(code.checked_sub(*first)?).copied()),
+    }
 }
 
 /// Maps a Hyprland dispatcher and its argument (`movetoworkspace`, `+1`) to a
@@ -3033,18 +3072,22 @@ fn parse_relative_workspace(arg: &str) -> Option<i8> {
     let num_str = trimmed
         .strip_prefix("e")
         .or_else(|| trimmed.strip_prefix("m"))
+        .or_else(|| trimmed.strip_prefix("r"))
         .unwrap_or(&trimmed);
     if !(num_str.starts_with('+') || num_str.starts_with('-')) {
         return None;
     }
     let delta = num_str.parse::<i8>().ok()?;
     // Small steps stay in the group; tens jump between groups.
-    let jumps = delta % crate::WORKSPACE_GROUP as i8 == 0;
-    (delta != 0 && (delta.abs() <= 4 || jumps)).then_some(delta)
+    let group = crate::WORKSPACE_GROUP as i8;
+    (delta != 0 && (delta.abs() < group || delta % group == 0)).then_some(delta)
 }
 
 fn parse_special_workspace_arg(arg: &str) -> Option<String> {
     let trimmed = arg.trim();
+    if trimmed.eq_ignore_ascii_case("special") {
+        return Some("special".to_owned());
+    }
     let rest = trimmed
         .strip_prefix("special:")
         .or_else(|| trimmed.strip_prefix("SPECIAL:"))?;
@@ -3603,6 +3646,40 @@ bind = Super, Q, togglefloating
                 ("Win", "Q", BindAction::ToggleFloat),
             ]
         );
+    }
+
+    #[test]
+    fn forms_other_dotfiles_use_are_read() {
+        let conf = "\
+##
+#### KEYS ####
+bindd = Super, code:10, workspace 1, workspace, 1
+bind = Super, code:90, workspace, 10
+bind = Super, Page_Down, workspace, r+1
+bind = Ctrl+Super, Up, workspace, r-5
+bind = Super+Shift, U, movetoworkspace, special
+bindmd = Super, mouse:272, move window, movewindow
+";
+        let import = parse_hyprland_str(conf, ImportOptions::default());
+        let binds: Vec<_> = import
+            .keybinds
+            .iter()
+            .map(|b| (b.key.as_str(), b.action.clone()))
+            .collect();
+        assert_eq!(
+            binds,
+            [
+                ("1", BindAction::Workspace(1)),
+                ("kp_0", BindAction::Workspace(10)),
+                ("Page_Down", BindAction::WorkspaceRelative(1)),
+                ("Up", BindAction::WorkspaceRelative(-5)),
+                (
+                    "U",
+                    BindAction::MoveToSpecialWorkspace("special".to_owned())
+                ),
+            ]
+        );
+        assert!(import.coverage.skipped.is_empty(), "{:#?}", import.coverage);
     }
 
     #[test]
