@@ -11,14 +11,18 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::time::Instant;
 
 use crate::theme::wallpaper::CaelestiaScheme;
+use termielle_motion::{Timing, Track};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
-use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible, IsZoomed};
+use windows::Win32::UI::WindowsAndMessaging::{
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, SetTimer,
+};
 
 /// Restores Windows' default border color (`DWMWA_COLOR_DEFAULT = 0xFFFFFFFF`).
 const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
@@ -79,6 +83,103 @@ pub(crate) fn frame_radius_dp(frame_dp: u32, window_dp: u32) -> u32 {
     frame_dp.saturating_sub(lost).max(drawn.min(frame_dp))
 }
 
+/// Milliseconds between two steps of a fade. Windows can't fade borders by
+/// itself; a one pixel line needs no more than this.
+const FADE_STEP_MS: u32 = 16;
+
+/// A border on its way from one colour to another.
+struct Fade {
+    from: u32,
+    to: u32,
+    track: Track,
+}
+
+impl Fade {
+    fn at(&self, now: Instant) -> u32 {
+        let t = self.track.at(now).clamp(0.0, 1.0);
+        let mix = |shift: u32| {
+            let part = |c: u32| ((c >> shift) & 0xff) as f32;
+            ((part(self.from) + (part(self.to) - part(self.from)) * t).round() as u32) << shift
+        };
+        mix(0) | mix(8) | mix(16)
+    }
+}
+
+/// Sets border colours, fading between them when the dotfiles ask for it.
+#[derive(Default)]
+struct Painter {
+    timing: Option<Timing>,
+    /// The colour each window is heading for, unless it has Windows' own.
+    colors: HashMap<isize, u32>,
+    fades: HashMap<isize, Fade>,
+    timer: usize,
+}
+
+impl Painter {
+    fn paint(&mut self, hwnd: HWND, colorref: u32) {
+        let key = hwnd.0 as isize;
+        if self.colors.get(&key) == Some(&colorref) {
+            return;
+        }
+        let now = Instant::now();
+        let shown = match self.fades.remove(&key) {
+            Some(fade) => Some(fade.at(now)),
+            None => self.colors.get(&key).copied(),
+        };
+        self.colors.insert(key, colorref);
+        // "None" is not a colour, so there is nothing to mix it with.
+        let from = shown.filter(|c| *c != DWMWA_COLOR_NONE && colorref != DWMWA_COLOR_NONE);
+        if let (Some(from), Some(timing)) = (from, self.timing) {
+            let mut track = Track::new(0.0);
+            track.go(now, 1.0, Some(timing));
+            self.fades.insert(
+                key,
+                Fade {
+                    from,
+                    to: colorref,
+                    track,
+                },
+            );
+            if self.timer == 0 {
+                self.timer = unsafe { SetTimer(None, 0, FADE_STEP_MS, None) };
+            }
+            if self.timer != 0 {
+                return;
+            }
+            self.fades.clear();
+        }
+        set_border_color(hwnd, colorref);
+    }
+
+    fn step(&mut self) {
+        let now = Instant::now();
+        self.fades.retain(|key, fade| {
+            let running = !fade.track.left(now, 0.004).is_zero();
+            let color = if running { fade.at(now) } else { fade.to };
+            set_border_color(HWND(*key as *mut c_void), color);
+            running
+        });
+        self.stop_if_idle();
+    }
+
+    fn reset(&mut self, hwnd: HWND) {
+        let key = hwnd.0 as isize;
+        self.fades.remove(&key);
+        self.colors.remove(&key);
+        reset_border_color(hwnd);
+        self.stop_if_idle();
+    }
+
+    fn stop_if_idle(&mut self) {
+        if self.fades.is_empty() && self.timer != 0 {
+            unsafe {
+                let _ = KillTimer(None, self.timer);
+            }
+            self.timer = 0;
+        }
+    }
+}
+
 /// Applies native DWM active border colors without creating any overlay window.
 pub(crate) struct ActiveBorder {
     last_target: Option<HWND>,
@@ -87,6 +188,7 @@ pub(crate) struct ActiveBorder {
     last_corner_pref: Option<u32>,
     /// The windows without focus we coloured, and how.
     inactive: HashMap<isize, u32>,
+    painter: Painter,
 }
 
 impl ActiveBorder {
@@ -97,7 +199,22 @@ impl ActiveBorder {
             last_colorref: None,
             last_corner_pref: None,
             inactive: HashMap::new(),
+            painter: Painter::default(),
         })
+    }
+
+    /// How colours change from now on; `None` jumps.
+    pub(crate) fn set_timing(&mut self, timing: Option<Timing>) {
+        self.painter.timing = timing;
+    }
+
+    /// Moves the fades on if `timer` is theirs.
+    pub(crate) fn on_timer(&mut self, timer: usize) -> bool {
+        let ours = timer != 0 && timer == self.painter.timer;
+        if ours {
+            self.painter.step();
+        }
+        ours
     }
 
     /// Colours the borders of `windows` other than `target`, and gives those
@@ -113,19 +230,29 @@ impl ActiveBorder {
             if Some(hwnd) == target || unsafe { IsZoomed(hwnd) }.as_bool() {
                 continue;
             }
-            if before.remove(&(hwnd.0 as isize)) != Some(colorref) {
-                set_border_color(hwnd, colorref);
-            }
+            before.remove(&(hwnd.0 as isize));
+            self.painter.paint(hwnd, colorref);
             self.inactive.insert(hwnd.0 as isize, colorref);
         }
         for raw in before.into_keys() {
-            reset_border_color(HWND(raw as *mut c_void));
+            // The new target keeps its colour, so `sync` can fade from it.
+            if target.is_none_or(|t| t.0 as isize != raw) {
+                self.painter.reset(HWND(raw as *mut c_void));
+            }
         }
     }
 
-    fn release(&self, hwnd: HWND) {
+    fn release(&mut self, hwnd: HWND) {
         if !self.inactive.contains_key(&(hwnd.0 as isize)) {
-            reset_border_color(hwnd);
+            self.painter.reset(hwnd);
+        }
+    }
+
+    /// Clears what [`Self::sync_inactive`] left on a target that gets no
+    /// border after all.
+    fn release_painted(&mut self, hwnd: HWND) {
+        if self.painter.colors.contains_key(&(hwnd.0 as isize)) {
+            self.release(hwnd);
         }
     }
 
@@ -147,14 +274,15 @@ impl ActiveBorder {
         corner_radius_dp: u32,
         scheme: CaelestiaScheme,
     ) {
-        if !enabled || border_width_dp == 0 {
-            self.hide();
-            return;
-        }
         let Some(target) = target else {
             self.hide();
             return;
         };
+        if !enabled || border_width_dp == 0 {
+            self.hide();
+            self.release_painted(target);
+            return;
+        }
         unsafe {
             if !IsWindow(Some(target)).as_bool()
                 || !IsWindowVisible(target).as_bool()
@@ -162,6 +290,7 @@ impl ActiveBorder {
                 || IsZoomed(target).as_bool()
             {
                 self.hide();
+                self.release_painted(target);
                 return;
             }
         }
@@ -196,7 +325,7 @@ impl ActiveBorder {
             );
         }
 
-        set_border_color(target, colorref);
+        self.painter.paint(target, colorref);
         set_corner_preference(target, corner_pref);
         self.last_target = Some(target);
         self.last_rect = next_rect;
@@ -274,6 +403,37 @@ mod tests {
             0x0024_1f1f
         );
         assert_eq!(inactive_colorref([1, 2, 3, 0], surface), DWMWA_COLOR_NONE);
+    }
+
+    #[test]
+    fn a_border_fades_from_what_it_shows_and_its_timer_then_stops() {
+        use std::time::Duration;
+        use termielle_motion::CubicBezier;
+        let linear = CubicBezier::new([0.0, 0.0, 1.0, 1.0]);
+        // Not a real window, so nothing is drawn.
+        let hwnd = HWND(3 as *mut c_void);
+        let mut painter = Painter {
+            timing: Some(Timing::Curve(linear, Duration::from_millis(30))),
+            ..Painter::default()
+        };
+        painter.paint(hwnd, 0x0000_0000);
+        assert_eq!(
+            painter.timer, 0,
+            "the first colour has nothing to fade from"
+        );
+        painter.paint(hwnd, 0x0064_c832);
+        assert_ne!(painter.timer, 0);
+        let Track::Curve { start, .. } = painter.fades[&3].track else {
+            panic!("a curve was asked for");
+        };
+        let half = start + Duration::from_millis(15);
+        assert_eq!(painter.fades[&3].at(half), 0x0032_6419);
+        std::thread::sleep(Duration::from_millis(40));
+        painter.step();
+        assert!(painter.fades.is_empty());
+        assert_eq!(painter.timer, 0);
+        painter.paint(hwnd, DWMWA_COLOR_NONE);
+        assert!(painter.fades.is_empty(), "no border is not a colour");
     }
 
     #[test]

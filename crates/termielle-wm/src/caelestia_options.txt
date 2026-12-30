@@ -1,5 +1,5 @@
 # Every option in Caelestia's shell.json, in the format of hyprland_options.txt.
-# `@used` must match what `parse_caelestia_shell_str` reads.
+# `@used` must match what `parse_caelestia_shell_str` and the app's `weather.rs` read.
 
 @used
 appearance.anim.durations.scale
@@ -42,6 +42,8 @@ utilities.toasts.kbLayoutChanged
 utilities.toasts.nowPlaying
 utilities.toasts.numLockChanged
 utilities.toasts.vpnChanged
+services.weatherLocation
+services.weatherUnits
 
 @yet
 appearance.deformScale
@@ -175,8 +177,6 @@ services.maxVolume
 services.playerAliases
 services.sensorUnits
 services.smartScheme
-services.weatherLocation
-services.weatherUnits
 session.commands.hibernate
 session.commands.logout
 session.commands.reboot

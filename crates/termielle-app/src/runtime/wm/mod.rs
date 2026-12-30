@@ -72,7 +72,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
     ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
     WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, w};
@@ -511,6 +511,9 @@ fn spawn_wm_thread(initial_cfg: WmConfig) -> windows::core::Result<MessageThread
                             runtime.sync_border(&mut border);
                         }
                     }
+                    WM_TIMER
+                        if msg.hwnd.is_invalid()
+                            && border.as_mut().is_some_and(|b| b.on_timer(msg.wParam.0)) => {}
                     _ => unsafe {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
@@ -1545,6 +1548,13 @@ impl WmRuntime {
             border.hide();
             return;
         }
+        // Unlike the slides, no setting means no fade.
+        let animations = &self.config.animations;
+        border.set_timing(
+            (self.animates() && animations.get("border").is_some())
+                .then(|| slide::timing(animations, "border"))
+                .flatten(),
+        );
         let focused = self.wm.focused_window();
         let target = focused.map(|id| HWND(id.0 as *mut c_void));
         let mut scheme = crate::theme::wallpaper::current_scheme(false);

@@ -902,11 +902,12 @@ fn unplayed_animation(val: &str) -> Option<Skip> {
                 | "fade"
                 | "fadein"
                 | "fadeout"
+                | "border"
         )
     {
         return None;
     }
-    let reason = "only workspace and window animations play so far".to_owned();
+    let reason = "only workspace, window and border animations play so far".to_owned();
     Some((Group::Yet, reason))
 }
 
