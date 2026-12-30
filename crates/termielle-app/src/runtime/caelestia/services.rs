@@ -104,6 +104,13 @@ pub(super) fn shown_hour(hour: u16) -> u16 {
     }
 }
 
+/// `am` or `pm` under a 12-hour clock.
+pub(super) fn half_of_day(hour: u16) -> Option<&'static str> {
+    TWELVE_HOUR
+        .load(Ordering::Relaxed)
+        .then_some(if hour < 12 { "am" } else { "pm" })
+}
+
 impl Clock {
     pub(super) fn now() -> Self {
         let st = unsafe { GetLocalTime() };

@@ -961,7 +961,7 @@ impl DashboardDrawer {
                 scheme.accent_secondary,
             ),
             (
-                icon::BATTERY,
+                icon::BATTERY[10],
                 if t.charging { "Charging" } else { "Power" },
                 power,
                 ratio,
@@ -1164,7 +1164,7 @@ impl DashboardDrawer {
                 t.mem_pct as f32 / 100.0,
                 scheme.accent_secondary,
             ),
-            (icon::BATTERY, "Power", power, ratio, scheme.accent),
+            (icon::BATTERY[10], "Power", power, ratio, scheme.accent),
         ];
         for (i, (glyph, label, value, ratio, color)) in rows.into_iter().enumerate() {
             let rect = (x, top + i as i32 * 56, w, 48);
@@ -1420,7 +1420,7 @@ fn format_mmss(ms: u64) -> String {
     format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
 }
 
-fn weekday_short(dow: u16) -> &'static str {
+pub(super) fn weekday_short(dow: u16) -> &'static str {
     match dow {
         0 => "Sun",
         1 => "Mon",

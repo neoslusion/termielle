@@ -200,6 +200,9 @@ impl AppConfig {
         if let Some(scroll) = import.bar_scroll {
             self.island.wm.bar_scroll = scroll;
         }
+        if let Some(clock) = import.bar_clock {
+            self.island.wm.bar_clock = clock;
+        }
         if let Some(hover) = import.hover_panels {
             self.island.wm.hover_panels = hover;
         }

@@ -170,6 +170,7 @@ struct ShellParams {
     desktop_clock: termielle_wm::dotfiles::DesktopClock,
     visualiser: termielle_wm::dotfiles::Visualiser,
     status_icons: bar::StatusIcons,
+    bar_clock: termielle_wm::dotfiles::BarClock,
     hover_panels: termielle_wm::dotfiles::HoverPanels,
     minimal_animations: bool,
     motion_scale: f32,
@@ -206,6 +207,7 @@ impl ShellParams {
             desktop_clock: cfg.wm.desktop_clock.clone(),
             visualiser: cfg.wm.visualiser,
             status_icons: bar::StatusIcons::from_ids(&cfg.wm.status_icons),
+            bar_clock: cfg.wm.bar_clock,
             hover_panels: cfg.wm.hover_panels,
             minimal_animations: cfg.wm.minimal_animations,
             motion_scale: cfg.wm.motion_scale,
@@ -1042,6 +1044,7 @@ impl Shell {
                 system: s.system,
                 title: &s.active.title,
                 icons: p.status_icons,
+                bar_clock: p.bar_clock,
                 link,
             });
         }
@@ -1485,6 +1488,7 @@ impl Shell {
                     system: s.system,
                     title: &s.active.title,
                     icons: p.status_icons,
+                    bar_clock: p.bar_clock,
                     link,
                 })
             });
@@ -2861,6 +2865,7 @@ impl Shell {
                 system: s.system,
                 title: &s.active.title,
                 icons: p.status_icons,
+                bar_clock: p.bar_clock,
                 link,
             });
         }

@@ -2,7 +2,7 @@
 //! without opening the shell. The windows sit far outside every screen.
 //!
 //! `TERMIELLE_PREVIEWS=<folder> cargo test -p termielle-app --lib
-//! --no-default-features --features shell previews -- --ignored`
+//! previews -- --ignored`
 //! writes `<name>_<width>x<height>.bgra` files (premultiplied BGRA).
 
 use std::path::Path;
@@ -245,6 +245,7 @@ fn render_all(dir: &Path, light: bool) {
         system,
         title: "termielle - Editor",
         icons,
+        bar_clock: Default::default(),
         link: termielle_platform::link::NetworkLink::Lan,
     }) {}
     save(dir, "bar", &bar.frame);

@@ -351,6 +351,25 @@ impl Default for BarScroll {
     }
 }
 
+/// The clock in the bar (`shell.json` `bar.clock`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarClock {
+    pub background: bool,
+    pub show_date: bool,
+    pub show_icon: bool,
+}
+
+impl Default for BarClock {
+    fn default() -> Self {
+        Self {
+            background: false,
+            show_date: false,
+            show_icon: true,
+        }
+    }
+}
+
 /// A warning as the battery runs down (`general.battery.warnLevels`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatteryWarning {
@@ -613,6 +632,7 @@ pub struct DotfileImport {
     pub visualiser: Option<Visualiser>,
     pub hover_panels: Option<HoverPanels>,
     pub bar_scroll: Option<BarScroll>,
+    pub bar_clock: Option<BarClock>,
     pub status_toasts: Option<StatusToasts>,
     /// `osd.enableMicrophone`: the microphone level in the volume pop-up.
     pub osd_microphone: Option<bool>,
@@ -1503,6 +1523,22 @@ pub fn parse_caelestia_shell_str(json: &str) -> Result<DotfileImport, String> {
         });
     }
 
+    // `bar.clock`
+    if let Some(clock) = root.pointer("/bar/clock") {
+        let d = BarClock::default();
+        let on = |key: &str, default: bool| {
+            clock
+                .get(key)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(default)
+        };
+        out.bar_clock = Some(BarClock {
+            background: on("background", d.background),
+            show_date: on("showDate", d.show_date),
+            show_icon: on("showIcon", d.show_icon),
+        });
+    }
+
     // `<panel>.showOnHover`
     let hover = |panel: &str| {
         root.pointer(&format!("/{panel}/showOnHover"))
@@ -1636,6 +1672,7 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
     take_opt!(visualiser);
     take_opt!(hover_panels);
     take_opt!(bar_scroll);
+    take_opt!(bar_clock);
     take_opt!(status_toasts);
     take_opt!(osd_microphone);
     take_opt!(workspace_windows);
@@ -4356,6 +4393,19 @@ bind = SUPER+ALT, L, global, caelestia:lock
                 workspaces: true,
                 volume: true,
                 brightness: false
+            })
+        );
+    }
+
+    #[test]
+    fn reads_the_bar_clock_with_caelestias_defaults() {
+        let parsed = parse_caelestia_shell_str(r#"{"bar":{"clock":{"showDate":true}}}"#).unwrap();
+        assert_eq!(
+            parsed.bar_clock,
+            Some(BarClock {
+                background: false,
+                show_date: true,
+                show_icon: true
             })
         );
     }

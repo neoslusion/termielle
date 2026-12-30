@@ -32,10 +32,19 @@ pub(super) const ICON_HERO: i32 = 32;
 
 /// Segoe Fluent Icons; `draw_label` picks that font for them.
 pub(super) mod icon {
-    pub(crate) const BATTERY: &str = "\u{E83F}";
+    /// Upright, from empty to full in tenths.
+    pub(crate) const BATTERY: [&str; 11] = [
+        "\u{F5F2}", "\u{F5F3}", "\u{F5F4}", "\u{F5F5}", "\u{F5F6}", "\u{F5F7}", "\u{F5F8}",
+        "\u{F5F9}", "\u{F5FA}", "\u{F5FB}", "\u{F5FC}",
+    ];
+    pub(crate) const BATTERY_CHARGING: [&str; 11] = [
+        "\u{F5FD}", "\u{F5FE}", "\u{F5FF}", "\u{F600}", "\u{F601}", "\u{F602}", "\u{F603}",
+        "\u{F604}", "\u{F605}", "\u{F606}", "\u{F607}",
+    ];
     pub(crate) const BELL: &str = "\u{EA8F}";
     pub(crate) const BLUETOOTH: &str = "\u{E702}";
     pub(crate) const BRIGHTNESS: &str = "\u{E706}";
+    pub(crate) const CALENDAR: &str = "\u{E787}";
     pub(crate) const CALCULATOR: &str = "\u{E8EF}";
     pub(crate) const CAMERA: &str = "\u{E722}";
     pub(crate) const CLOSE: &str = "\u{E711}";

@@ -12,6 +12,9 @@ background.desktopClock.scale
 background.visualiser.autoHide
 background.visualiser.centerGap
 background.visualiser.enabled
+bar.clock.background
+bar.clock.showDate
+bar.clock.showIcon
 bar.scrollActions.brightness
 bar.scrollActions.volume
 bar.scrollActions.workspaces
@@ -87,9 +90,6 @@ background.wallpaperTransition
 bar.activeWindow.compact
 bar.activeWindow.inverted
 bar.activeWindow.showOnHover
-bar.clock.background
-bar.clock.showDate =false
-bar.clock.showIcon
 bar.clock.showSeconds
 bar.dragThreshold
 bar.entries

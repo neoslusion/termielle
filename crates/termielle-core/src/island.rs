@@ -127,6 +127,8 @@ pub struct WmConfig {
     pub hover_panels: termielle_wm::dotfiles::HoverPanels,
     /// What the mouse wheel does over the Caelestia bar.
     pub bar_scroll: termielle_wm::dotfiles::BarScroll,
+    /// The clock in the bar (`bar.clock`).
+    pub bar_clock: termielle_wm::dotfiles::BarClock,
     /// Launcher actions from Caelestia's `shell.json`.
     pub launcher_actions: Vec<termielle_wm::dotfiles::LauncherActionDef>,
     /// App icons under each workspace number in the Caelestia bar.
@@ -262,6 +264,7 @@ impl Default for WmConfig {
                 .to_vec(),
             hover_panels: termielle_wm::dotfiles::HoverPanels::default(),
             bar_scroll: termielle_wm::dotfiles::BarScroll::default(),
+            bar_clock: termielle_wm::dotfiles::BarClock::default(),
             status_toasts: termielle_wm::dotfiles::StatusToasts::default(),
             shell_details: termielle_wm::dotfiles::ShellDetails::default(),
             osd_microphone: false,

@@ -4,8 +4,7 @@
 //! - Launcher / Logo pill (click toggles launcher)
 //! - Spring-morphing vertical workspace rail (click or mouse-wheel to switch)
 //! - Hyprland layout badge (`BSP` / `MST` / `MON` / `FLT`, click to cycle)
-//! - Stacked vertical clock (`HH` over `MM` in accent)
-//! - System telemetry pills (RAM %, Battery %, Audio level + scroll)
+//! - Tray, clock (`HH` over `MM`) and status icons, the battery among them
 //! - Power / Lock button at the bottom edge
 //!
 //! Reserves the left screen edge via Win32 `SHAppBarMessage(ABE_LEFT)` and
@@ -212,16 +211,26 @@ pub(super) struct BarInput<'a> {
     pub(super) system: SystemStats,
     pub(super) title: &'a str,
     pub(super) icons: StatusIcons,
+    pub(super) bar_clock: termielle_wm::dotfiles::BarClock,
     pub(super) link: NetworkLink,
 }
 
 impl BarInput<'_> {
-    fn battery(&self) -> Option<u8> {
-        if self.icons.battery {
-            self.system.battery
-        } else {
-            None
-        }
+    /// The battery's symbol, and whether it is low; `None` when it isn't shown.
+    fn battery(&self) -> Option<(&'static str, bool)> {
+        let pct = self.system.battery.filter(|_| self.icons.battery)?;
+        let charging = self.system.charging;
+        Some((battery_icon(pct, charging), pct <= 20 && !charging))
+    }
+}
+
+/// An upright battery filled in tenths, with a bolt while plugged in.
+fn battery_icon(pct: u8, charging: bool) -> &'static str {
+    let tenth = usize::from((pct.min(100) + 5) / 10);
+    if charging {
+        icon::BATTERY_CHARGING[tenth]
+    } else {
+        icon::BATTERY[tenth]
     }
 }
 
@@ -248,8 +257,9 @@ struct BarKey {
     snap: WmSnapshot,
     scheme: CaelestiaScheme,
     hovered: Option<HitTarget>,
-    clock: (u16, u16),
-    telemetry: (u32, Option<u8>, bool),
+    clock: Clock,
+    bar_clock: termielle_wm::dotfiles::BarClock,
+    battery: Option<(&'static str, bool)>,
     title: String,
     tray: u64,
     icons: StatusIcons,
@@ -657,8 +667,6 @@ impl VerticalBar {
         let ws_icons = self.workspace_icons();
         let animating = self.settle_workspace_heights(input, &ws_icons);
 
-        let (mem_pct, charging) = (input.system.mem_pct, input.system.charging);
-        let (hh, mm) = (input.clock.hour, input.clock.minute);
         let key = BarKey {
             monitor: (
                 input.monitor.left,
@@ -671,8 +679,9 @@ impl VerticalBar {
             snap: input.wm_snap.clone(),
             scheme: input.scheme,
             hovered: self.hovered,
-            clock: (hh, mm),
-            telemetry: (mem_pct, input.battery(), charging),
+            clock: input.clock,
+            bar_clock: input.bar_clock,
+            battery: input.battery(),
             title: input.title.to_owned(),
             tray: super::tray::generation(),
             icons: input.icons,
@@ -698,9 +707,8 @@ impl VerticalBar {
         let bot_y = height_dp as i32 - 12;
         let bot_y = self.draw_power(input, pill_w, bot_y);
         let bot_y = self.draw_status_icons(input, pill_w, bot_y);
-        let bot_y = self.draw_tray(input, pill_w, bot_y);
-        let bot_y = self.draw_telemetry(input, pill_w, bot_y);
         let bot_y = self.draw_clock(input, pill_w, bot_y);
+        let bot_y = self.draw_tray(input, pill_w, bot_y);
 
         self.draw_title(input, pill_w, cur_y, bot_y);
         self.present(input, active_pill);
@@ -1053,11 +1061,12 @@ impl VerticalBar {
         bot_y
     }
 
-    /// Status icons (privacy dot, lock keys, sound, network)
+    /// Status icons (privacy dot, lock keys, sound, network, battery)
     fn draw_status_icons(&mut self, input: &BarInput, pill_w: u32, mut bot_y: i32) -> i32 {
         let (caps, num) = self.locks;
         let has_mic = !self.privacy.microphone.is_empty();
         let has_cam = !self.privacy.camera.is_empty();
+        let (battery, low) = input.battery().unwrap_or_default();
         let rows: Vec<(Option<HitTarget>, &str, [u8; 4])> = [
             (
                 has_mic || has_cam,
@@ -1092,6 +1101,16 @@ impl VerticalBar {
                 Some(HitTarget::Network),
                 link_icon(input.link),
                 input.scheme.primary,
+            ),
+            (
+                !battery.is_empty(),
+                Some(HitTarget::System),
+                battery,
+                if low {
+                    ui::danger(input.scheme)
+                } else {
+                    input.scheme.primary
+                },
             ),
         ]
         .into_iter()
@@ -1207,125 +1226,81 @@ impl VerticalBar {
         bot_y
     }
 
-    /// Compact System Telemetry Pill (RAM + Battery)
-    fn draw_telemetry(&mut self, input: &BarInput, pill_w: u32, mut bot_y: i32) -> i32 {
-        let bat_pct = input.battery();
-        let mem_pct = input.system.mem_pct;
-        let charging = input.system.charging;
-        let h = if bat_pct.is_some() { 80u32 } else { 42u32 };
-        bot_y -= h as i32;
-        let hovered = self.hovered == Some(HitTarget::System);
-        draw_rounded_rect(
-            &mut self.frame,
-            PAD_X,
-            bot_y,
-            pill_w,
-            h,
-            12,
-            if hovered {
-                input.scheme.raised
-            } else {
-                input.scheme.surface
-            },
-            ui::CLEAR,
-        );
-        ui::centred(
-            &mut self.frame,
-            &format!("{mem_pct}%"),
-            (PAD_X, bot_y + 21, pill_w, 16),
-            ui::CAPTION,
-            false,
-            input.scheme.primary,
-        );
-        ui::centred(
-            &mut self.frame,
-            icon::MEMORY,
-            (PAD_X, bot_y + 6, pill_w, 16),
-            ui::ICON,
-            false,
-            input.scheme.accent_secondary,
-        );
-        if let Some(pct) = bat_pct {
-            let bat_col = if pct <= 15 && !charging {
-                ui::danger(input.scheme)
-            } else if charging {
-                input.scheme.accent
-            } else {
-                input.scheme.primary
-            };
-            ui::centred(
-                &mut self.frame,
-                &format!("{pct}%"),
-                (PAD_X, bot_y + 58, pill_w, 16),
-                ui::CAPTION,
-                false,
-                bat_col,
-            );
-            ui::centred(
-                &mut self.frame,
-                icon::BATTERY,
-                (PAD_X, bot_y + 43, pill_w, 16),
-                ui::ICON,
-                false,
-                bat_col,
-            );
-        }
-        self.hits.push(HitZone {
-            target: HitTarget::System,
-            x: PAD_X,
-            y: bot_y,
-            w: pill_w,
-            h,
-        });
-        bot_y -= 10;
-        bot_y
-    }
-
-    /// Iconic Stacked Vertical Clock (`HH` / `MM`)
+    /// The clock of Caelestia's bar: a calendar icon, the date when asked for,
+    /// then the hour over the minutes (and am or pm), all in one colour. It has no box
+    /// unless `bar.clock.background` asks for one.
     fn draw_clock(&mut self, input: &BarInput, pill_w: u32, mut bot_y: i32) -> i32 {
-        let hh = super::services::shown_hour(input.clock.hour);
-        let mm = input.clock.minute;
-        let h = 46u32;
-        bot_y -= h as i32;
+        const PAD: i32 = 4;
+        const LINE: i32 = 18;
+        const ICON_ROW: i32 = 22;
+        const DATE: i32 = 2 * LINE + 5;
+        let look = input.bar_clock;
+        let half = super::services::half_of_day(input.clock.hour);
+        let time_h = if half.is_some() { 3 * LINE } else { 2 * LINE };
+        let h = 2 * PAD
+            + time_h
+            + if look.show_icon { ICON_ROW } else { 0 }
+            + if look.show_date { DATE } else { 0 };
+        bot_y -= h;
         let hovered = self.hovered == Some(HitTarget::Clock);
-        draw_rounded_rect(
-            &mut self.frame,
-            PAD_X,
-            bot_y,
-            pill_w,
-            h,
-            12,
-            if hovered {
+        if hovered || look.background {
+            let color = if hovered {
                 input.scheme.raised
             } else {
                 input.scheme.surface
-            },
-            ui::CLEAR,
-        );
-        ui::centred(
-            &mut self.frame,
-            &format!("{hh:02}"),
-            (PAD_X, bot_y + 3, pill_w, 20),
+            };
+            ui::fill(&mut self.frame, (PAD_X, bot_y, pill_w, h as u32), 12, color);
+        }
+        let ink = input.scheme.accent_secondary;
+        let mut y = bot_y + PAD;
+        let mut line = |frame: &mut FrameBuffer, text: &str, size: i32, step: i32| {
+            ui::centred(
+                frame,
+                text,
+                (PAD_X, y, pill_w, LINE as u32),
+                size,
+                false,
+                ink,
+            );
+            y += step;
+        };
+        let frame = &mut self.frame;
+        if look.show_icon {
+            line(frame, icon::CALENDAR, ui::ICON, ICON_ROW);
+        }
+        if look.show_date {
+            line(
+                frame,
+                super::dashboard::weekday_short(input.clock.weekday),
+                ui::CAPTION,
+                LINE,
+            );
+            line(frame, &input.clock.day.to_string(), ui::TITLE, DATE - LINE);
+        }
+        let hour = super::services::shown_hour(input.clock.hour);
+        line(frame, &format!("{hour:02}"), ui::TITLE, LINE);
+        line(
+            frame,
+            &format!("{:02}", input.clock.minute),
             ui::TITLE,
-            true,
-            input.scheme.primary,
+            LINE,
         );
-        ui::centred(
-            &mut self.frame,
-            &format!("{mm:02}"),
-            (PAD_X, bot_y + 22, pill_w, 20),
-            ui::TITLE,
-            true,
-            input.scheme.accent,
-        );
+        if let Some(half) = half {
+            line(frame, half, ui::CAPTION, LINE);
+        }
+        if look.show_date {
+            let rule_y = bot_y + h - PAD - time_h - 3;
+            let rule = (PAD_X + 6, rule_y, pill_w - 12, 1);
+            ui::fill(frame, rule, 0, input.scheme.border);
+        }
         self.hits.push(HitZone {
             target: HitTarget::Clock,
             x: PAD_X,
             y: bot_y,
             w: pill_w,
-            h,
+            h: h as u32,
         });
-        bot_y
+        bot_y - 10
     }
 
     /// Active window title, read top to bottom in the space between the
