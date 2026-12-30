@@ -11,10 +11,11 @@ use termielle_wm::snapshot::WindowId;
 use termielle_wm::tree::Corner;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+    GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GA_ROOT, GetAncestor, GetCursorPos, GetWindowRect, HC_ACTION, HHOOK,
+    CallNextHookEx, GA_ROOT, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE,
+    GUITHREADINFO, GetAncestor, GetCursorPos, GetGUIThreadInfo, GetWindowRect, HC_ACTION, HHOOK,
     MSLLHOOKSTRUCT, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
     SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WindowFromPoint,
@@ -172,6 +173,9 @@ thread_local! {
     /// Floating windows that keep their shape when resized.
     static KEEP_SHAPE: RefCell<Vec<WindowId>> = const { RefCell::new(Vec::new()) };
     static DRAG_STATE: RefCell<Option<ActiveDrag>> = const { RefCell::new(None) };
+    /// Whether pointing at a window focuses it, and the window last pointed at.
+    static FOLLOW: Cell<bool> = const { Cell::new(false) };
+    static HOVERED: Cell<isize> = const { Cell::new(0) };
     static MOUSE_ENABLED: RefCell<bool> = const { RefCell::new(false) };
     static MOUSE_MOD: RefCell<ModSpec> = const { RefCell::new(ModSpec { ctrl: false, alt: false, win: true }) };
 }
@@ -228,6 +232,46 @@ fn drag_modifier_held() -> bool {
     }
 }
 
+pub(super) fn window_rect(window: WindowId) -> Option<RECT> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(HWND(window.0 as *mut _), &raw mut rect) }.ok()?;
+    Some(rect)
+}
+
+pub(super) fn overlap(a: &RECT, b: &RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// Whether the focused app has a menu open or is being moved by its title bar.
+pub(super) fn menu_or_drag_active() -> bool {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let busy = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE;
+    unsafe { GetGUIThreadInfo(0, &raw mut info) }.is_ok() && info.flags.0 & busy.0 != 0
+}
+
+/// Reports the window at `pt` once each time the pointer enters one.
+fn follow_mouse(pt: POINT) {
+    let raw = unsafe { WindowFromPoint(pt) };
+    let root = unsafe { GetAncestor(raw, GA_ROOT) }.0 as isize;
+    if root == HOVERED.get() {
+        return;
+    }
+    // Mid-drag the pointer crosses windows it isn't going to.
+    let held = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+        .iter()
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0);
+    if held || DRAG_STATE.with(|c| c.borrow().is_some()) {
+        return;
+    }
+    HOVERED.set(root);
+    if super::is_window_managed(WindowId(root)) {
+        let _ = dispatch(WmCommand::HoverWindow(WindowId(root)));
+    }
+}
+
 pub(super) fn target_root_window(pt: POINT) -> Option<(HWND, RECT)> {
     let raw = unsafe { WindowFromPoint(pt) };
     if raw.0.is_null() {
@@ -250,14 +294,16 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     if code != HC_ACTION as i32 {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
+    let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+    let msg = wparam.0 as u32;
+    let pt = info.pt;
+    if msg == WM_MOUSEMOVE && FOLLOW.get() {
+        follow_mouse(pt);
+    }
     let enabled = MOUSE_ENABLED.with(|c| *c.borrow());
     if !enabled {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
-
-    let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-    let msg = wparam.0 as u32;
-    let pt = info.pt;
 
     match msg {
         WM_MOUSEWHEEL => {
@@ -347,28 +393,36 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-/// RAII wrapper for the optional `Alt`+drag low-level mouse hook.
+/// RAII wrapper for the low-level mouse hook, for `Alt`+drag and focus that follows the mouse.
 pub(crate) struct AltMouseHook {
     hook: Option<HHOOK>,
 }
 
 impl AltMouseHook {
-    pub(crate) fn new(enabled: bool, modifier: &str, keybinds: &[Keybind]) -> Self {
+    pub(crate) fn new(enabled: bool, modifier: &str, keybinds: &[Keybind], follow: bool) -> Self {
         let mut s = Self { hook: None };
-        s.configure(enabled, modifier, keybinds);
+        s.configure(enabled, modifier, keybinds, follow);
         s
     }
 
-    pub(crate) fn configure(&mut self, enabled: bool, modifier: &str, keybinds: &[Keybind]) {
+    pub(crate) fn configure(
+        &mut self,
+        enabled: bool,
+        modifier: &str,
+        keybinds: &[Keybind],
+        follow: bool,
+    ) {
+        FOLLOW.set(follow);
         WHEEL_BINDS.with(|c| *c.borrow_mut() = wheel_binds(modifier, keybinds));
         MOUSE_MOD.with(|c| *c.borrow_mut() = ModSpec::from_str(modifier));
         MOUSE_ENABLED.with(|c| *c.borrow_mut() = enabled);
-        if enabled && self.hook.is_none() {
+        let wanted = enabled || follow;
+        if wanted && self.hook.is_none() {
             if let Ok(h) = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0) }
             {
                 self.hook = Some(h);
             }
-        } else if !enabled {
+        } else if !wanted {
             self.uninstall();
         }
     }
@@ -386,6 +440,7 @@ impl AltMouseHook {
 impl Drop for AltMouseHook {
     fn drop(&mut self) {
         MOUSE_ENABLED.with(|c| *c.borrow_mut() = false);
+        FOLLOW.set(false);
         self.uninstall();
     }
 }

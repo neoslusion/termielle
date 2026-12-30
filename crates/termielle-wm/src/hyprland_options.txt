@@ -48,6 +48,7 @@ group:groupbar:text_color_locked_active
 group:groupbar:text_color_locked_inactive
 workspace
 input:focus_on_close
+input:follow_mouse
 general:gaps_workspaces
 general:layout
 master:mfact
@@ -128,7 +129,6 @@ group:merge_floated_into_tiled_on_groupbar
 group:merge_groups_on_drag
 group:merge_groups_on_groupbar
 input:float_switch_override_focus =0
-input:follow_mouse
 input:follow_mouse_shrink
 input:follow_mouse_threshold
 input:mouse_refocus

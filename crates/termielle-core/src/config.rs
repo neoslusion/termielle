@@ -78,6 +78,9 @@ impl AppConfig {
         if let Some(v) = import.gaps_workspaces {
             self.island.wm.gaps_workspaces = v;
         }
+        if let Some(v) = import.focus_follows_mouse {
+            self.island.wm.focus_follows_mouse = v;
+        }
         if let Some(v) = import.focus_on_close_cursor {
             self.island.wm.focus_on_close_cursor = v;
         }

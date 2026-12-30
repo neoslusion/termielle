@@ -111,6 +111,8 @@ pub(crate) enum WmCommand {
     MoveWindowToMonitor(Direction),
     MoveWorkspaceToMonitor(Direction),
     FocusWindow(WindowId),
+    /// The pointer moved onto this window (`input:follow_mouse`).
+    HoverWindow(WindowId),
     Focus(Direction),
     Swap(Direction),
     CycleWindow(i8),
@@ -470,6 +472,7 @@ fn spawn_wm_thread(initial_cfg: WmConfig) -> windows::core::Result<MessageThread
             initial_cfg.alt_mouse_drag,
             &initial_cfg.modifier,
             &initial_cfg.keybinds,
+            initial_cfg.focus_follows_mouse,
         );
         let mut runtime = WmRuntime::new(initial_cfg);
         let hotkey_hook = HotkeyHook::spawn(&runtime.config);
@@ -498,6 +501,7 @@ fn spawn_wm_thread(initial_cfg: WmConfig) -> windows::core::Result<MessageThread
                                     next.alt_mouse_drag,
                                     &next.modifier,
                                     &next.keybinds,
+                                    next.focus_follows_mouse,
                                 );
                             }
                             runtime.handle_command(cmd, &mut border);
@@ -999,6 +1003,13 @@ impl WmRuntime {
                 }
                 ok
             }
+            WmCommand::HoverWindow(win) => {
+                let ok = self.may_follow_mouse_to(win) && self.wm.focus_window(win);
+                if ok {
+                    focus_target = Some(win);
+                }
+                ok
+            }
             WmCommand::MoveWindowToMonitor(dir) => {
                 let ok = self.wm.move_window_to_monitor(dir);
                 if ok {
@@ -1434,6 +1445,27 @@ impl WmRuntime {
             force_foreground(HWND(target.0 as *mut c_void));
             self.sync_border(border);
         }
+    }
+
+    /// Whether pointing at `win` may focus it. Launchers, dialogs and open menus
+    /// keep the focus. Windows also raises what it focuses, so a tile under a
+    /// floating window waits for a click instead of covering it.
+    fn may_follow_mouse_to(&mut self, win: WindowId) -> bool {
+        let front = WindowId(unsafe { GetForegroundWindow() }.0 as isize);
+        if front == win || !self.wm.is_managed(front) || mouse::menu_or_drag_active() {
+            return false;
+        }
+        if self.wm.is_floating(win) {
+            return true;
+        }
+        let Some(tile) = mouse::window_rect(win) else {
+            return false;
+        };
+        let visible = self.wm.compute_plan().visible;
+        !visible.into_iter().any(|other| {
+            self.wm.is_floating(other)
+                && mouse::window_rect(other).is_some_and(|float| mouse::overlap(&tile, &float))
+        })
     }
 
     fn animates(&self) -> bool {

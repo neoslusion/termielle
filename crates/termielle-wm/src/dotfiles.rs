@@ -572,6 +572,7 @@ pub struct DotfileImport {
     pub gaps_workspaces: Option<i32>,
     /// `input:focus_on_close = 1`: focus goes to the window under the pointer.
     pub focus_on_close_cursor: Option<bool>,
+    pub focus_follows_mouse: Option<bool>,
     /// `misc:on_focus_under_fullscreen = 2`: another tile getting the focus
     /// ends the maximized state.
     pub focus_ends_maximized: Option<bool>,
@@ -908,6 +909,16 @@ fn parse_hyprland_into(
                     skip = bad_value();
                 }
             }
+            ("input", "follow_mouse") => match val.trim() {
+                "1" => out.focus_follows_mouse = Some(true),
+                // Windows scrolls what is under the pointer and focuses on a click, as 2 does.
+                "0" | "2" => out.focus_follows_mouse = Some(false),
+                "3" => {
+                    let why = "a click always moves the keyboard focus on Windows";
+                    skip = Some((Group::Cannot, why.to_owned()));
+                }
+                _ => skip = bad_value(),
+            },
             ("input", "focus_on_close") => match val.trim() {
                 "0" => {
                     out.focus_on_close_cursor = Some(false);
@@ -1571,6 +1582,7 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
     take_opt!(maximized_gaps_out);
     take_opt!(gaps_workspaces);
     take_opt!(focus_on_close_cursor);
+    take_opt!(focus_follows_mouse);
     take_opt!(focus_ends_maximized);
     take_opt!(new_is_master);
     take_opt!(new_on_top);
@@ -4357,13 +4369,14 @@ bind = SUPER+ALT, L, global, caelestia:lock
         let read = parse_hyprland_str(
             "$gap = 20\nworkspace = w[tv1]s[false], gapsout:$gap\n\
              workspace = f[1]s[false], gapsout:5\nworkspace = 3, gapsout:9\n\
-             general {\n gaps_workspaces = 30\n}\ninput {\n focus_on_close = 1\n}\n",
+             general {\n gaps_workspaces = 30\n}\ninput {\n focus_on_close = 1\n follow_mouse = 1\n}\n",
             ImportOptions::default(),
         );
         assert_eq!(read.single_gaps_out, Some(20));
         assert_eq!(read.maximized_gaps_out, Some(5));
         assert_eq!(read.gaps_workspaces, Some(30));
         assert_eq!(read.focus_on_close_cursor, Some(true));
+        assert_eq!(read.focus_follows_mouse, Some(true));
         assert_eq!(read.coverage.skipped.len(), 1, "only workspace 3's rule");
     }
 

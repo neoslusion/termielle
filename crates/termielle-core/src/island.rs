@@ -83,6 +83,8 @@ pub struct WmConfig {
     pub gaps_workspaces: i32,
     /// Closing the focused window focuses the one under the pointer.
     pub focus_on_close_cursor: bool,
+    /// Pointing at a window focuses it.
+    pub focus_follows_mouse: bool,
     /// Another tile getting the focus ends the maximized state.
     pub focus_ends_maximized: bool,
     /// In the master layout, a new window takes the master side.
@@ -234,6 +236,7 @@ impl Default for WmConfig {
             maximized_gaps_out: None,
             gaps_workspaces: 0,
             focus_on_close_cursor: false,
+            focus_follows_mouse: false,
             focus_ends_maximized: true,
             new_is_master: false,
             new_on_top: false,
