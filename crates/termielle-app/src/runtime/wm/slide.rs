@@ -45,7 +45,13 @@ pub(super) const COVER_WAIT: Duration = Duration::from_millis(120);
 /// How long the cover waits for the old windows to hide before it goes anyway.
 const HIDE_WAIT: Duration = Duration::from_millis(200);
 
-/// One workspace change on one monitor.
+/// The page of a closed scratchpad. It comes before all scratchpads, so they
+/// open from the right or bottom and leave there, as in Hyprland.
+pub(super) const NO_SCRATCHPAD: u8 = 0;
+/// Scratchpads have the pages after those of the workspaces.
+pub(super) const FIRST_SCRATCHPAD: u8 = termielle_wm::MAX_WORKSPACES + 1;
+
+/// One workspace or scratchpad change on one monitor.
 pub(super) struct Switch {
     pub(super) id: usize,
     pub(super) area: Rect,
@@ -57,6 +63,14 @@ pub(super) struct Switch {
     pub(super) incoming: Vec<isize>,
     pub(super) motion_in: PageMotion,
     pub(super) motion_out: PageMotion,
+}
+
+impl Switch {
+    /// The workspace stays, and a scratchpad moves over it.
+    fn is_scratchpad(&self) -> bool {
+        let workspaces = NO_SCRATCHPAD + 1..FIRST_SCRATCHPAD;
+        !workspaces.contains(&self.from) && !workspaces.contains(&self.to)
+    }
 }
 
 type Request = (Switch, mpsc::Sender<()>);
@@ -89,7 +103,7 @@ impl Slider {
                     }
                     return false;
                 }
-                // Another monitor's slide: the thread turns it down.
+                // The thread turns down another monitor's slide.
                 Ok(()) => return false,
                 // It has just ended.
                 Err(mpsc::SendError((switch, _))) => request = (switch, mpsc::channel()),
@@ -530,6 +544,7 @@ fn run<F: Fn(usize)>(
     let mut cover = Cover::new(first.0.area, false)?;
     cover.show(&first.0)?;
     let mut strip = Strip::new(first.0.from, first.0.motion_out.style);
+    let scratchpad = first.0.is_scratchpad();
     let mut current = first.0.to;
     let mut gap = first.0.gap;
     let mut next = Some(first);
@@ -538,6 +553,8 @@ fn run<F: Fn(usize)>(
         if let Some((switch, ready)) = next.take().or_else(|| rx.try_recv().ok())
             // A slide shows one monitor; dropping `ready` turns the other down.
             && switch.area == cover.area
+            // The pictures of the one can't move as pages of the other.
+            && switch.is_scratchpad() == scratchpad
             // The window manager stopped waiting and switched without it.
             && ready.send(()).is_ok()
         {
@@ -670,6 +687,20 @@ mod tests {
         strip.go(now, (3, 1), m, m);
         assert_eq!(strip.go(now, (1, 5), m, m), Some(2), "2 stood right of 1");
         assert_eq!(strip.page(1).unwrap().target, -1);
+    }
+
+    #[test]
+    fn a_scratchpad_leaves_to_where_it_came_from() {
+        let m = motion("animation = workspaces, 1, 4, linear, slidefadevert 20%");
+        let start = Instant::now();
+        let mut strip = Strip::new(NO_SCRATCHPAD, m.style);
+        strip.go(start, (NO_SCRATCHPAD, FIRST_SCRATCHPAD), m, m);
+        assert_eq!(strip.look(FIRST_SCRATCHPAD, start, SIZE), (0, 100, 0));
+
+        let mut strip = Strip::new(FIRST_SCRATCHPAD, m.style);
+        strip.go(start, (FIRST_SCRATCHPAD, NO_SCRATCHPAD), m, m);
+        let end = start + Duration::from_secs(1);
+        assert_eq!(strip.look(FIRST_SCRATCHPAD, end, SIZE), (0, 100, 0));
     }
 
     #[test]

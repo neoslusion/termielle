@@ -587,7 +587,9 @@ struct WmRuntime {
     /// The window that had focus before the present one, and when it lost it.
     unfocused: Option<(WindowId, u32)>,
     /// What each monitor showed before the workspace switch being applied.
-    before_switch: Option<Vec<MonitorSnapshot>>,
+    before_switch: Option<(Vec<MonitorSnapshot>, Option<String>)>,
+    /// Every scratchpad that has slid; its place here is its page number.
+    scratchpads: Vec<String>,
     /// The window the previous command of a sequence resized, with its new place.
     just_resized: Option<(WindowId, Rect)>,
     own_pid: u32,
@@ -621,6 +623,7 @@ impl WmRuntime {
             hidden_at: 0,
             unfocused: None,
             before_switch: None,
+            scratchpads: Vec::new(),
             just_resized: None,
             own_pid: unsafe { GetCurrentProcessId() },
         }
@@ -876,7 +879,7 @@ impl WmRuntime {
             // Replaced above.
             WmCommand::Sequence(_) | WmCommand::GroupedWorkspace { .. } => false,
             WmCommand::SwitchWorkspace(ws) => {
-                let before = self.wm.monitors_snapshot();
+                let before = self.shown_workspaces();
                 let ok = self.wm.switch_workspace(ws);
                 if ok {
                     self.before_switch = Some(before);
@@ -885,7 +888,7 @@ impl WmRuntime {
                 ok
             }
             WmCommand::SwitchWorkspaceRelative(delta) => {
-                let before = self.wm.monitors_snapshot();
+                let before = self.shown_workspaces();
                 let ok = self.wm.switch_workspace_relative(delta);
                 if ok {
                     self.before_switch = Some(before);
@@ -908,8 +911,10 @@ impl WmRuntime {
                 ok
             }
             WmCommand::ToggleSpecialWorkspace(name) => {
+                let before = self.shown_workspaces();
                 let ok = self.wm.toggle_special_workspace(&name);
                 if ok {
+                    self.before_switch = Some(before);
                     focus_target = self.wm.focused_window();
                 }
                 ok
@@ -1253,10 +1258,29 @@ impl WmRuntime {
         self.sync_border(border);
     }
 
+    /// What each monitor shows, and the scratchpad that is open.
+    fn shown_workspaces(&self) -> (Vec<MonitorSnapshot>, Option<String>) {
+        let special = self.wm.active_special_workspace().map(str::to_owned);
+        (self.wm.monitors_snapshot(), special)
+    }
+
+    /// The slide's page for a scratchpad, or for none being open.
+    fn scratchpad_page(&mut self, name: Option<&str>) -> u8 {
+        let Some(name) = name else {
+            return slide::NO_SCRATCHPAD;
+        };
+        let known = self.scratchpads.iter().position(|n| n == name);
+        let index = known.unwrap_or_else(|| {
+            self.scratchpads.push(name.to_owned());
+            self.scratchpads.len() - 1
+        });
+        slide::FIRST_SCRATCHPAD.saturating_add(u8::try_from(index).unwrap_or(u8::MAX))
+    }
+
     /// Starts the slide for a workspace switch. `true` when the cover is up:
     /// the windows being hidden then stay shown until it has settled.
     fn start_slide(&mut self, plan: &termielle_wm::snapshot::LayoutPlan) -> bool {
-        let Some(before) = self.before_switch.take() else {
+        let Some((before, special_before)) = self.before_switch.take() else {
             return false;
         };
         if !self.animates() {
@@ -1277,13 +1301,20 @@ impl WmRuntime {
         };
         let outgoing = raw(&plan.cloaked, false);
         let incoming = raw(&plan.visible, true);
-        if from.active_workspace == now.active_workspace
-            || (outgoing.is_empty() && incoming.is_empty())
-        {
+        let (mut from, mut to) = (from.active_workspace, now.active_workspace);
+        let mut leaves = ("workspacesIn", "workspacesOut");
+        if from == to {
+            // Only a scratchpad opens or closes, over a workspace that stays.
+            let special_now = self.wm.active_special_workspace().map(str::to_owned);
+            from = self.scratchpad_page(special_before.as_deref());
+            to = self.scratchpad_page(special_now.as_deref());
+            leaves = ("specialWorkspaceIn", "specialWorkspaceOut");
+        }
+        if from == to || (outgoing.is_empty() && incoming.is_empty()) {
             return false;
         }
         let motion = |leaf| slide::PageMotion::from_settings(&self.config.animations, leaf);
-        let (motion_in, motion_out) = (motion("workspacesIn"), motion("workspacesOut"));
+        let (motion_in, motion_out) = (motion(leaves.0), motion(leaves.1));
         if !motion_in.moves() && !motion_out.moves() {
             return false;
         }
@@ -1296,8 +1327,8 @@ impl WmRuntime {
                 id,
                 area: Rect::new(now.x, now.y, now.x + now.width, now.y + now.height),
                 gap: self.wm.scaled(now.id, self.config.gaps_workspaces),
-                from: from.active_workspace,
-                to: now.active_workspace,
+                from,
+                to,
                 outgoing,
                 incoming,
                 motion_in,

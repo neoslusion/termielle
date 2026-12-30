@@ -123,7 +123,8 @@ impl Animations {
             ));
             curve = "default";
         }
-        if leaf.starts_with("workspaces") && WorkspaceStyle::parse(style).is_none() {
+        let pages = leaf.starts_with("workspaces") || leaf.starts_with("specialWorkspace");
+        if pages && WorkspaceStyle::parse(style).is_none() {
             problem = Err(format!(
                 "animation {leaf}: unknown style \"{style}\", using slide"
             ));
