@@ -461,6 +461,14 @@ impl WindowManager {
         rules::last_match(self.descriptors.get(&window)?, &self.settings.rules, value)
     }
 
+    /// See [`rules::idle_inhibit`].
+    pub fn idle_inhibit(&self, window: WindowId) -> rules::IdleInhibit {
+        self.descriptors
+            .get(&window)
+            .map(|desc| rules::idle_inhibit(desc, &self.settings.rules))
+            .unwrap_or_default()
+    }
+
     pub fn is_ignored(&self, window: WindowId) -> bool {
         self.ignored.contains(&window)
     }

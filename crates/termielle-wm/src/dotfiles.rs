@@ -10,7 +10,9 @@ use crate::animation::Animations;
 use crate::coverage::{self, Coverage, Group, Skip};
 use crate::geometry::Direction;
 use crate::groupbar::{GroupBar, GroupBorders};
-use crate::rules::{Alpha, IdleInhibit, RuleAction, RuleLen, WindowAlphas, WindowRule};
+use crate::rules::{
+    Alpha, IdleInhibit, RuleAction, RuleLen, WindowAlphas, WindowRule, split_negative,
+};
 use crate::snapshot::{LayoutMode, WindowId};
 
 /// A portable WM keybinding parsed from Hyprland `bind = MOD, KEY, DISPATCHER, ARG`.
@@ -1704,13 +1706,16 @@ pub fn export_hyprland_conf(params: &HyprExport<'_>) -> String {
         out.push_str("\n# Window rules\n");
         for rule in params.rules {
             let mut conds = Vec::new();
+            let not = |negative| if negative { "negative:" } else { "" };
             if let Some(proc_name) = &rule.process {
-                conds.push(format!("class:^({proc_name})$"));
+                let (negative, name) = split_negative(proc_name);
+                conds.push(format!("class:{}^({name})$", not(negative)));
             } else if let Some(class) = &rule.class {
                 conds.push(format!("class:^({class})$"));
             }
             if let Some(title) = &rule.title_contains {
-                conds.push(format!("title:({title})"));
+                let (negative, title) = split_negative(title);
+                conds.push(format!("title:{}({title})", not(negative)));
             }
             if let Some(on) = rule.fullscreen {
                 conds.push(format!("fullscreen:{}", u8::from(on)));
@@ -2895,17 +2900,23 @@ fn parse_window_rule(
                     .split_once(':')
                     .map_or((piece, ""), |(k, v)| (k, v.trim())),
             };
-            if value.starts_with("negative:") {
-                unsupported = Some("a negative match".to_owned());
+            let (negative, pattern) = split_negative(value);
+            // One that can't be read would match every window.
+            if negative && regex_lite::Regex::new(pattern).is_err() {
+                unsupported = Some("a pattern it can't read".to_owned());
                 continue;
             }
+            let not = if negative { "negative:" } else { "" };
             match key.to_ascii_lowercase().replace('_', "").as_str() {
-                "class" | "initialclass" => rule.conds.push(("class", clean_regex_atom(value))),
+                "class" | "initialclass" => {
+                    let name = clean_regex_atom(pattern);
+                    rule.conds.push(("class", format!("{not}{name}")));
+                }
                 // Hyprland matches the whole title; the rule matcher looks
                 // for a title pattern anywhere, so anchor it.
                 "title" | "initialtitle" => rule
                     .conds
-                    .push(("title", format!("^(?:{})$", value.trim()))),
+                    .push(("title", format!("{not}^(?:{})$", pattern.trim()))),
                 "tag" => rule.tag = Some(value.trim_start_matches('+').to_owned()),
                 "fullscreen" if parse_hypr_bool(value).is_some() => {
                     rule.effect.fullscreen = parse_hypr_bool(value);
@@ -2969,6 +2980,8 @@ fn parse_window_rule(
                     .and_then(|t| t.strip_prefix('+'))
                     .map(str::to_owned)
             }
+            // Windows open like that anyway.
+            "fullscreen" | "maximize" if !flag => {}
             "opaque" => e.opaque = Some(flag),
             "keep_aspect_ratio" | "keepaspectratio" => e.keep_aspect_ratio = Some(flag),
             "idle_inhibit" | "idleinhibit" => {
@@ -2994,9 +3007,17 @@ fn parse_window_rule(
         }
     }
     let acts = has_effect(&rule.effect) || rule.adds_tag.is_some();
-    // Windows change this all the time, and only opacity is kept up with it.
+    // Windows change this all the time, and only opacity and keeping the
+    // screen on are kept up with it.
     let fullscreen = rule.effect.fullscreen.is_some();
-    if fullscreen && (arranges(&rule.effect) || rule.adds_tag.is_some()) {
+    let kept_up = WindowRule {
+        idle_inhibit: rule.effect.idle_inhibit.filter(|mode| {
+            rule.effect.fullscreen != Some(true)
+                || !matches!(mode, IdleInhibit::Always | IdleInhibit::Fullscreen)
+        }),
+        ..rule.effect.clone()
+    };
+    if fullscreen && (arranges(&kept_up) || rule.adds_tag.is_some()) {
         unsupported = Some("a match on `fullscreen`".to_owned());
     }
     // `size`, `move`, `center`, `pin` and `keep_aspect_ratio` act on floating
@@ -3603,6 +3624,9 @@ windowrule = match:class mpv, opacity wide
 windowrule = match:class ^(mpv)$, float on, center on, size (monitor_w*0.7) (monitor_h*0.6)
 windowrule = match:class ^([Ss]team)$ match:title negative:^([Ss]team)$, float on
 windowrule = match:fullscreen true, float on
+windowrule = match:fullscreen true, idle_inhibit fullscreen
+windowrule = match:class ^(vlc)$, idle_inhibit always
+windowrule = match:class ^(game)$, fullscreen 0
 windowrule = match:fullscreen false, opacity 0.9
 windowrule = match:class ^(kitty|foot)$, tag +terminal
 windowrule = match:tag terminal, workspace 3
@@ -3630,7 +3654,11 @@ windowrule = float, title:Save As
         assert_eq!(mpv.size, Some((RuleLen::Percent(70), RuleLen::Percent(60))));
         assert!(mpv.center);
         // Rules on a condition Termielle can't check apply to nothing.
-        assert!(!float(&window("steam.exe", "Friends")));
+        assert!(float(&window("steam.exe", "Friends")));
+        assert!(!float(&window("steam.exe", "Steam")));
+        let idle = |d| crate::rules::idle_inhibit(&d, &parsed.rules);
+        assert_eq!(idle(window("notepad.exe", "")), IdleInhibit::Fullscreen);
+        assert_eq!(idle(window("vlc.exe", "")), IdleInhibit::Always);
         assert!(!float(&window("notepad.exe", "Untitled")));
         assert_eq!(
             parsed
@@ -3638,7 +3666,7 @@ windowrule = float, title:Save As
                 .iter()
                 .filter(|n| n.starts_with("skipped window rule"))
                 .count(),
-            3,
+            2,
             "{:?}",
             parsed.notes
         );

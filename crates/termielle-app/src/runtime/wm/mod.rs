@@ -1556,10 +1556,7 @@ impl WmRuntime {
             let look = self.looks.get(&id.0).copied().unwrap_or_else(|| Look {
                 alphas: self.wm.window_alphas(id, self.config.window_opacity),
                 rounding: self.wm.window_rule(id, |r| r.rounding),
-                idle: self
-                    .wm
-                    .window_rule(id, |r| r.idle_inhibit)
-                    .unwrap_or_default(),
+                idle: self.wm.idle_inhibit(id),
                 keep_shape: self.wm.window_rule(id, |r| r.keep_aspect_ratio) == Some(true),
             });
             if look.keep_shape && self.wm.is_floating(id) {

@@ -159,6 +159,29 @@ pub fn last_match<T>(
     rules.find(|r| r.matches(desc)).and_then(&value)
 }
 
+/// When the rules let a window keep the screen on. A rule for fullscreen
+/// windows alone adds to the others.
+pub fn idle_inhibit(desc: &WindowDescriptor, rules: &[WindowRule]) -> IdleInhibit {
+    let on = |full: bool| {
+        last_match(desc, rules, |r| {
+            r.idle_inhibit
+                .filter(|_| full == (r.fullscreen == Some(true)))
+        })
+    };
+    match on(false).unwrap_or_default() {
+        IdleInhibit::None if on(true).is_some() => IdleInhibit::Fullscreen,
+        mode => mode,
+    }
+}
+
+/// Splits Hyprland's `negative:` off a pattern: whether it was there, and the rest.
+pub(crate) fn split_negative(pat: &str) -> (bool, &str) {
+    match pat.strip_prefix("negative:") {
+        Some(rest) => (true, rest),
+        None => (false, pat),
+    }
+}
+
 /// Declarative window matching rule (case-insensitive substring / exact match).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -186,8 +209,8 @@ pub struct WindowRule {
     pub idle_inhibit: Option<IdleInhibit>,
     /// `keep_aspect_ratio`: mouse resizing keeps a floating window's shape.
     pub keep_aspect_ratio: Option<bool>,
-    /// `match:fullscreen`, checked for `opacity` and `opaque` alone: the
-    /// importer refuses rules that do anything else on this condition.
+    /// `match:fullscreen`, checked for `opacity`, `opaque` and
+    /// `idle_inhibit` alone: the importer refuses rules that do anything else on this condition.
     pub fullscreen: Option<bool>,
 }
 
@@ -249,11 +272,12 @@ impl WindowRule {
     pub fn matches(&self, desc: &WindowDescriptor) -> bool {
         if let Some(proc_pat) = &self.process {
             let name = &desc.process_name;
+            let (negative, proc_pat) = split_negative(proc_pat);
             let hit = match regex_of(proc_pat, true) {
                 Some(re) => re.is_match(name) || re.is_match(strip_exe(name)),
                 None => eq_ci(name, proc_pat) || eq_ci(strip_exe(name), strip_exe(proc_pat)),
             };
-            if !hit {
+            if hit == negative {
                 return false;
             }
         }
@@ -267,6 +291,7 @@ impl WindowRule {
             }
         }
         if let Some(title_pat) = &self.title_contains {
+            let (negative, title_pat) = split_negative(title_pat);
             let hit = match regex_of(title_pat, false) {
                 Some(re) => re.is_match(&desc.title),
                 None => desc
@@ -274,7 +299,7 @@ impl WindowRule {
                     .to_ascii_lowercase()
                     .contains(&title_pat.to_ascii_lowercase()),
             };
-            if !hit {
+            if hit == negative {
                 return false;
             }
         }
