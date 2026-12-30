@@ -2598,7 +2598,9 @@ fn is_built_in_mouse_bind(mods: &str, key: &str, dispatcher: &str) -> bool {
         )
 }
 
-/// The key at an X11 keycode (`code:10` is the `1` key), named as on a US keyboard.
+/// The key at an X11 keycode (`code:10` is the `1` key), named as on a US
+/// keyboard. Also the number pad's Num Lock-off names (`KP_End`), which
+/// Hyprland matches whether Num Lock is on or off.
 fn key_from_code(key: &str) -> Option<&'static str> {
     const ROWS: [(usize, &[&str]); 6] = [
         (
@@ -2613,7 +2615,22 @@ fn key_from_code(key: &str) -> Option<&'static str> {
         (79, &["kp_7", "kp_8", "kp_9"]),
         (83, &["kp_4", "kp_5", "kp_6"]),
     ];
+    const NUMPAD: [(&str, &str); 10] = [
+        ("kp_insert", "kp_0"),
+        ("kp_end", "kp_1"),
+        ("kp_down", "kp_2"),
+        ("kp_next", "kp_3"),
+        ("kp_left", "kp_4"),
+        ("kp_begin", "kp_5"),
+        ("kp_right", "kp_6"),
+        ("kp_home", "kp_7"),
+        ("kp_up", "kp_8"),
+        ("kp_prior", "kp_9"),
+    ];
     let lower = key.trim().to_ascii_lowercase();
+    if let Some((_, digit)) = NUMPAD.iter().find(|(name, _)| *name == lower) {
+        return Some(digit);
+    }
     let code: usize = lower.strip_prefix("code:")?.trim().parse().ok()?;
     match code {
         87 => Some("kp_1"),
@@ -3655,6 +3672,7 @@ bind = Super, Q, togglefloating
 #### KEYS ####
 bindd = Super, code:10, workspace 1, workspace, 1
 bind = Super, code:90, workspace, 10
+bind = Super, KP_End, workspace, 11
 bind = Super, Page_Down, workspace, r+1
 bind = Ctrl+Super, Up, workspace, r-5
 bind = Super+Shift, U, movetoworkspace, special
@@ -3671,6 +3689,7 @@ bindmd = Super, mouse:272, move window, movewindow
             [
                 ("1", BindAction::Workspace(1)),
                 ("kp_0", BindAction::Workspace(10)),
+                ("kp_1", BindAction::Workspace(11)),
                 ("Page_Down", BindAction::WorkspaceRelative(1)),
                 ("Up", BindAction::WorkspaceRelative(-5)),
                 (

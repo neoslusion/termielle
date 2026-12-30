@@ -26,6 +26,8 @@ __termielle = rec
 -- Files the config writes are kept here, never on disk.
 local overlay = {}
 local real_open = io.open
+local is_dir = __is_dir
+__is_dir = nil
 local function norm(p) return (tostring(p):gsub("\\", "/")) end
 
 local function memory_reader(data)
@@ -60,6 +62,8 @@ io.open = function(path, mode)
         return f
     end
     if overlay[key] then return memory_reader(overlay[key]) end
+    -- Lua's usual test for a folder, which Windows itself always refuses.
+    if key:sub(-2) == "/." and is_dir(key) then return memory_reader("") end
     return real_open(path, mode)
 end
 io.popen, os.execute, os.remove, os.rename, os.exit, os.tmpname = nil, nil, nil, nil, nil, nil
@@ -222,6 +226,10 @@ fn setup(lua: &Lua, dir: &Path) -> mlua::Result<()> {
         lua.create_function(|_, msg: Option<String>| Ok(msg.unwrap_or_default()))?,
     )?;
     globals.set("debug", debug)?;
+    globals.set(
+        "__is_dir",
+        lua.create_function(|_, path: String| Ok(Path::new(&path).is_dir()))?,
+    )?;
     let package: Table = globals.get("package")?;
     let dir = dir.to_string_lossy().replace('\\', "/");
     package.set("path", format!("{dir}/?.lua;{dir}/?/init.lua"))?;
@@ -591,6 +599,8 @@ mod tests {
             r#"
             local here = debug.getinfo(1, "S").source:match("^@(.*)[/\\]")
             assert(here, "no source path")
+            assert(io.open(here .. "/.", "r"), "a folder must open")
+            assert(not io.open(here .. "/missing/.", "r"))
             local all = hl.window_rule({ match = { class = ".*" }, float = true })
             all:set_enabled(false)
             hl.window_rule({ match = { class = "mpv" }, float = true })
