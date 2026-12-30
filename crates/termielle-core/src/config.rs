@@ -141,6 +141,10 @@ impl AppConfig {
         {
             *own = alpha.unwrap_or(*own);
         }
+        let blur = &mut self.island.wm.window_blur;
+        blur.enabled = import.blur_enabled.unwrap_or(blur.enabled);
+        blur.size = import.blur_size.unwrap_or(blur.size);
+        blur.passes = import.blur_passes.unwrap_or(blur.passes);
         if let Some(layout) = import.default_layout {
             self.island.wm.default_layout = layout;
         }

@@ -12,7 +12,7 @@ use crate::coverage::{self, Coverage, Group, Skip};
 use crate::geometry::Direction;
 use crate::groupbar::{GroupBar, GroupBorders};
 use crate::rules::{
-    Alpha, IdleInhibit, RuleAction, RuleLen, WindowAlphas, WindowRule, split_negative,
+    Alpha, IdleInhibit, RuleAction, RuleLen, WindowAlphas, WindowBlur, WindowRule, split_negative,
 };
 use crate::snapshot::{LayoutMode, WindowId};
 
@@ -594,6 +594,9 @@ pub struct DotfileImport {
     pub inactive_border_color: Option<[u8; 4]>,
     /// `decoration`'s active, inactive and fullscreen opacity; 255 is opaque.
     pub window_opacity: [Option<u8>; 3],
+    pub blur_enabled: Option<bool>,
+    pub blur_size: Option<u8>,
+    pub blur_passes: Option<u8>,
     pub default_layout: Option<LayoutMode>,
     pub default_split_ratio: Option<f32>,
     pub no_gaps_when_only: Option<bool>,
@@ -1042,6 +1045,20 @@ fn parse_hyprland_into(
                     None => skip = bad_value(),
                 }
             }
+            ("decoration.blur", "enabled") | ("decoration", "blur:enabled") => {
+                match parse_hypr_bool(&val) {
+                    Some(on) => out.blur_enabled = Some(on),
+                    None => skip = bad_value(),
+                }
+            }
+            ("decoration.blur", name @ ("size" | "passes"))
+            | ("decoration", name @ ("blur:size" | "blur:passes")) => {
+                match parse_first_i32(&val).and_then(|v| u8::try_from(v).ok()) {
+                    Some(v) if name.ends_with("size") => out.blur_size = Some(v),
+                    Some(v) => out.blur_passes = Some(v),
+                    None => skip = bad_value(),
+                }
+            }
             ("decoration", "rounding") => {
                 if let Some(v) = parse_first_i32(&val) {
                     out.border_radius = Some(v.clamp(0, 24) as u32);
@@ -1208,7 +1225,7 @@ fn add_window_rule(
     let linux = ignored.iter().all(|name| {
         matches!(
             name.replace('_', "").as_str(),
-            "noblur" | "noshadow" | "xray" | "immediate" | "renderunfocused" | "forcergbx"
+            "noshadow" | "xray" | "immediate" | "renderunfocused" | "forcergbx"
         )
     });
     if linux {
@@ -1602,6 +1619,9 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
     for (base, overlay) in base.window_opacity.iter_mut().zip(overlay.window_opacity) {
         *base = overlay.or(*base);
     }
+    take_opt!(blur_enabled);
+    take_opt!(blur_size);
+    take_opt!(blur_passes);
     take_opt!(default_layout);
     take_opt!(default_split_ratio);
     take_opt!(no_gaps_when_only);
@@ -1656,6 +1676,7 @@ pub struct HyprExport<'a> {
     pub active_colors: Option<([u8; 4], [u8; 4])>,
     pub inactive_color: Option<[u8; 4]>,
     pub window_opacity: WindowAlphas,
+    pub window_blur: WindowBlur,
     pub rules: &'a [WindowRule],
 }
 
@@ -1701,6 +1722,11 @@ pub fn export_hyprland_conf(params: &HyprExport<'_>) -> String {
             f32::from(alpha) / 255.0
         ));
     }
+    let blur = params.window_blur;
+    out.push_str(&format!(
+        "    blur {{\n        enabled = {}\n        size = {}\n        passes = {}\n    }}\n",
+        blur.enabled, blur.size, blur.passes
+    ));
     out.push_str("}\n\n");
 
     out.push_str("animations {\n");
@@ -1808,6 +1834,9 @@ pub fn export_hyprland_conf(params: &HyprExport<'_>) -> String {
             }
             if let Some(on) = rule.opaque {
                 out.push_str(&format!("windowrulev2 = opaque {on}, {cond_str}\n"));
+            }
+            if let Some(on) = rule.no_blur {
+                out.push_str(&format!("windowrulev2 = no_blur {on}, {cond_str}\n"));
             }
             if let Some(radius) = rule.rounding {
                 out.push_str(&format!("windowrulev2 = rounding {radius}, {cond_str}\n"));
@@ -3047,6 +3076,7 @@ fn parse_window_rule(
             // Windows open like that anyway.
             "fullscreen" | "maximize" if !flag => {}
             "opaque" => e.opaque = Some(flag),
+            "no_blur" | "noblur" => e.no_blur = Some(flag),
             "keep_aspect_ratio" | "keepaspectratio" => e.keep_aspect_ratio = Some(flag),
             "idle_inhibit" | "idleinhibit" => {
                 e.idle_inhibit = args.first().and_then(|v| IdleInhibit::parse(v));
@@ -3066,7 +3096,7 @@ fn parse_window_rule(
                     ignored.push(lower.clone());
                 }
             }
-            // Blur, animations and the like don't move windows.
+            // Animations and the like don't move windows.
             other => ignored.push(other.to_owned()),
         }
     }
@@ -3081,7 +3111,7 @@ fn parse_window_rule(
         }),
         ..rule.effect.clone()
     };
-    if fullscreen && (arranges(&kept_up) || rule.adds_tag.is_some()) {
+    if fullscreen && (arranges(&kept_up) || kept_up.no_blur.is_some() || rule.adds_tag.is_some()) {
         unsupported = Some("a match on `fullscreen`".to_owned());
     }
     // `size`, `move`, `center`, `pin` and `keep_aspect_ratio` act on floating
@@ -3137,7 +3167,11 @@ fn parse_opacity(args: &[&str]) -> Option<[Alpha; 3]> {
 }
 
 fn has_effect(r: &WindowRule) -> bool {
-    arranges(r) || r.opacity.is_some() || r.opaque.is_some() || r.rounding.is_some()
+    arranges(r)
+        || r.opacity.is_some()
+        || r.opaque.is_some()
+        || r.no_blur.is_some()
+        || r.rounding.is_some()
 }
 
 /// Whether the rule does more than change how opaque a window is.
@@ -3545,6 +3579,11 @@ bind = $mainMod, Space, exec, caelestia shell drawers toggle launcher
             active_colors: Some(([0xff, 0xc5, 0xb4, 0xff], [0xdb, 0xbb, 0xe2, 0xff])),
             inactive_color: Some([0xd1, 0xc5, 0xc8, 0x11]),
             window_opacity: [255, 204, 255],
+            window_blur: WindowBlur {
+                enabled: false,
+                size: 6,
+                passes: 3,
+            },
             rules: &[],
         });
         let reimported = parse_hyprland_str(&exported, ImportOptions::default());
@@ -3558,6 +3597,14 @@ bind = $mainMod, Space, exec, caelestia shell drawers toggle launcher
         assert_eq!(reimported.border_radius, Some(10));
         assert_eq!(reimported.no_gaps_when_only, Some(true));
         assert_eq!(reimported.minimal_animations, Some(true));
+        assert_eq!(
+            (
+                reimported.blur_enabled,
+                reimported.blur_size,
+                reimported.blur_passes
+            ),
+            (Some(false), Some(6), Some(3))
+        );
         assert_eq!(reimported.animations, animations);
         assert_eq!(reimported.terminal.as_deref(), Some("wt.exe"));
     }
@@ -3675,6 +3722,11 @@ windowrule = match:class mpv, opacity wide
             active_colors: None,
             inactive_color: None,
             window_opacity: [255, 204, 255],
+            window_blur: WindowBlur {
+                enabled: false,
+                size: 6,
+                passes: 3,
+            },
             rules: &parsed.rules,
         });
         let again = parse_hyprland_str(&exported, ImportOptions::default());
@@ -3904,7 +3956,7 @@ misc {
 }
 decoration {
     blur {
-        enabled = true
+        noise = 0.1
     }
 }
 animation = workspaces, 1, 5, default

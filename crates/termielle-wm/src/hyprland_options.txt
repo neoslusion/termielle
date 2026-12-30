@@ -9,6 +9,9 @@ animations:enabled
 binds:allow_workspace_cycles
 binds:workspace_back_and_forth
 decoration:active_opacity
+decoration:blur:enabled
+decoration:blur:passes
+decoration:blur:size
 decoration:fullscreen_opacity
 decoration:inactive_opacity
 decoration:rounding
@@ -249,6 +252,7 @@ cursor:use_cpu_buffer
 cursor:zoom_detached_camera
 cursor:zoom_disable_aa
 cursor:zoom_rigid
+decoration:blur:new_optimizations
 debug:colored_stdout_logs
 debug:damage_blink
 debug:damage_tracking
@@ -362,6 +366,11 @@ xwayland:force_zero_scaling
 xwayland:use_nearest_neighbor
 permission
 
+@cannot the blur behind app windows always shows the wallpaper, not the windows in between
+decoration:blur:ignore_opacity =1
+decoration:blur:special =0
+decoration:blur:xray =1
+
 @cannot each app draws its own window, so its background and shadow belong to Windows
 decoration:blur:acrylic:aberration
 decoration:blur:acrylic:bulb
@@ -375,7 +384,6 @@ decoration:blur:aurora:speed
 decoration:blur:brightness
 decoration:blur:contrast
 decoration:blur:drops:speed
-decoration:blur:enabled =0
 decoration:blur:fluid_jar:color
 decoration:blur:fluid_jar:distortion
 decoration:blur:fluid_jar:fill_amount
@@ -389,12 +397,9 @@ decoration:blur:glass:size
 decoration:blur:haze:intensity
 decoration:blur:haze:iridescence
 decoration:blur:heat_shimmer:speed
-decoration:blur:ignore_opacity
 decoration:blur:input_methods
 decoration:blur:input_methods_ignorealpha
-decoration:blur:new_optimizations
 decoration:blur:noise
-decoration:blur:passes
 decoration:blur:popups
 decoration:blur:popups_ignorealpha
 decoration:blur:proportional
@@ -402,8 +407,6 @@ decoration:blur:ripple:duration
 decoration:blur:ripple:radius
 decoration:blur:ripple:strength
 decoration:blur:ripple:width
-decoration:blur:size
-decoration:blur:special
 decoration:blur:variant
 decoration:blur:vibrancy
 decoration:blur:vibrancy_darkness
@@ -412,7 +415,6 @@ decoration:blur:water:duration
 decoration:blur:water:radius
 decoration:blur:water:speed
 decoration:blur:water:strength
-decoration:blur:xray
 decoration:border_part_of_window
 decoration:glow:color
 decoration:glow:color_inactive

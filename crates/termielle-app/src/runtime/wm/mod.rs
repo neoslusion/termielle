@@ -13,6 +13,7 @@
 //!   injection so Explorer, Start Menu, and Game Bar never interfere.
 //! - Renders a native Windows 11 DWM accent border via [`border::ActiveBorder`].
 
+mod blur;
 pub(crate) mod border;
 mod hotkeys;
 mod morph;
@@ -180,6 +181,9 @@ pub(crate) enum WmCommand {
     Retile,
     Reconfigure(Box<WmConfig>),
     RefreshTheme,
+    WallpaperChanged,
+    /// The blurred wallpapers a numbered request asked for.
+    BlurPictures(u64, blur::Pictures),
 }
 
 #[derive(Clone)]
@@ -387,6 +391,11 @@ unsafe extern "system" fn display_watch_wndproc(
         crate::runtime::caelestia::notify_wm_or_theme_changed();
         return LRESULT(0);
     }
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE
+        && wparam.0 as u32 == windows::Win32::UI::WindowsAndMessaging::SPI_SETDESKWALLPAPER.0
+    {
+        let _ = dispatch(WmCommand::WallpaperChanged);
+    }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -520,6 +529,7 @@ fn spawn_wm_thread(initial_cfg: WmConfig) -> windows::core::Result<MessageThread
                     MSG_SLIDE_SETTLED => {
                         runtime.hide_left_windows(msg.wParam.0);
                         runtime.sync_tabs();
+                        runtime.sync_blur();
                     }
                     MSG_MORPH_SETTLED => {
                         if runtime.morph == Some(msg.wParam.0) {
@@ -580,6 +590,9 @@ struct WmRuntime {
     wm: WindowManager,
     cloaked: HashSet<isize>,
     opacity: opacity::Opacity,
+    /// The windows `opacity` made see-through that may have a blur.
+    see_through: HashSet<isize>,
+    blur: blur::Blur,
     /// What the rules say about each window: matching them is slow.
     looks: HashMap<isize, Look>,
     /// Whether a window's `idle_inhibit` rule keeps the screen on now.
@@ -634,6 +647,8 @@ impl WmRuntime {
             wm,
             cloaked: HashSet::new(),
             opacity: opacity::Opacity::default(),
+            see_through: HashSet::new(),
+            blur: blur::Blur::default(),
             looks: HashMap::new(),
             awake: false,
             known: HashSet::new(),
@@ -798,6 +813,8 @@ impl WmRuntime {
                     self.apply_and_publish(border);
                     return;
                 }
+                let tabs = &self.tabs;
+                self.blur.follow(id.0, |hwnd| tabs.lowest_part(hwnd));
                 // Fast path: only update active border if the focused window moved.
                 if self.wm.focused_window() == Some(id) {
                     self.sync_border(border);
@@ -1247,6 +1264,7 @@ impl WmRuntime {
                 }
             }
             WmCommand::Retile => {
+                self.blur.outdated();
                 self.wm.update_monitors(enumerate_monitors(&self.config));
                 self.prune_dead_windows();
                 self.scan_existing_windows();
@@ -1258,6 +1276,16 @@ impl WmRuntime {
                 self.wm.update_monitors(enumerate_monitors(&self.config));
                 self.looks.clear();
                 true
+            }
+            WmCommand::WallpaperChanged => {
+                self.blur.outdated();
+                self.sync_blur();
+                false
+            }
+            WmCommand::BlurPictures(request, pictures) => {
+                self.blur.set_pictures(request, &pictures);
+                self.sync_blur();
+                false
             }
             WmCommand::RefreshTheme => {
                 self.sync_border(border);
@@ -1406,6 +1434,8 @@ impl WmRuntime {
             return false;
         }
         self.morpher.stop();
+        // The cover pictures every window it finds, these layers too.
+        self.blur.hide();
         self.slide_count += 1;
         let id = self.slide_count;
         let thread_id = unsafe { GetCurrentThreadId() };
@@ -1549,6 +1579,7 @@ impl WmRuntime {
         else {
             return;
         };
+        self.blur.hide();
         self.morph_count += 1;
         let id = self.morph_count;
         let thread_id = unsafe { GetCurrentThreadId() };
@@ -1588,6 +1619,7 @@ impl WmRuntime {
         let mut now = HashMap::new();
         let mut wanted = Vec::new();
         let mut keep_shape = Vec::new();
+        let mut see_through = HashSet::new();
         let mut awake = false;
         for id in self.wm.managed_windows().filter(|_| self.config.enabled) {
             let look = self.looks.get(&id.0).copied().unwrap_or_else(|| Look {
@@ -1595,6 +1627,7 @@ impl WmRuntime {
                 rounding: self.wm.window_rule(id, |r| r.rounding),
                 idle: self.wm.idle_inhibit(id),
                 keep_shape: self.wm.window_rule(id, |r| r.keep_aspect_ratio) == Some(true),
+                blur: self.wm.window_rule(id, |r| r.no_blur) != Some(true),
             });
             if look.keep_shape && self.wm.is_floating(id) {
                 keep_shape.push(id);
@@ -1619,10 +1652,15 @@ impl WmRuntime {
             } else {
                 usual
             };
+            if alpha < 255 && look.blur && !self.cloaked.contains(&id.0) {
+                see_through.insert(id.0);
+            }
             wanted.push((id.0, alpha));
         }
         self.looks = now;
         self.opacity.sync(wanted.into_iter());
+        see_through.retain(|&raw| opacity::is_ours(HWND(raw as *mut c_void)));
+        self.see_through = see_through;
         mouse::set_keep_shape(keep_shape);
         self.set_awake(awake);
     }
@@ -1651,6 +1689,24 @@ impl WmRuntime {
             .sync(bars, self.wm.focused_window(), &self.config.groupbar);
     }
 
+    /// The layers would show through the moving pictures as well.
+    fn sync_blur(&mut self) {
+        if self.sliding || self.morph.is_some() {
+            self.blur.hide();
+            return;
+        }
+        let (tabs, wm) = (&self.tabs, &self.wm);
+        self.blur.sync(
+            &self.see_through,
+            self.config.window_blur,
+            || {
+                let monitors = wm.monitors_snapshot().into_iter();
+                monitors.filter_map(|m| monitor_rect(m.id)).collect()
+            },
+            |hwnd| tabs.lowest_part(hwnd),
+        );
+    }
+
     /// The border colour the dotfiles give a window's group, if it is in one.
     fn group_border(&self, window: WindowId, active: bool) -> Option<[u8; 4]> {
         if !self.wm.is_group(window) {
@@ -1660,10 +1716,11 @@ impl WmRuntime {
         self.config.group_borders.pick(active, locked)
     }
 
-    /// Brings the look of the windows, border, tabs and opacity, up to date.
+    /// Brings the look of the windows, border, tabs, opacity and blur, up to date.
     fn sync_border(&mut self, border: &mut Option<ActiveBorder>) {
         self.sync_opacity();
         self.sync_tabs();
+        self.sync_blur();
         let Some(border) = border.as_mut() else {
             return;
         };
@@ -1723,6 +1780,17 @@ struct Look {
     rounding: Option<u8>,
     idle: IdleInhibit,
     keep_shape: bool,
+    blur: bool,
+}
+
+fn monitor_rect(id: MonitorId) -> Option<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(HMONITOR(id.0 as *mut c_void), &mut info) }
+        .as_bool()
+        .then_some(info.rcMonitor)
 }
 
 /// Whether an app fills the screen, as games and videos do. A maximized window

@@ -88,8 +88,11 @@ Changes to these files apply within a few seconds:
 | `~\.local\state\caelestia\wallpaper\path.txt` | Wallpaper |
 | `~\.termielle\config.json` | Termielle's own settings |
 
-Settings that only make sense on Linux are skipped: plugins, layer rules, blur
-behind other windows, and monitor and input settings.
+The blur behind see-through app windows always shows the wallpaper, also where
+other windows lie in between. It needs the wallpaper to use Windows' "Fill" fit.
+
+Settings that only make sense on Linux are skipped: plugins, layer rules, and
+monitor and input settings.
 `termielle-app.exe --ctl dotfiles-report` lists every setting that isn't used,
 and why.
 

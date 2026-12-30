@@ -187,6 +187,7 @@ pub struct WmConfig {
     pub inactive_border_color: Option<[u8; 4]>,
     /// How opaque app windows are: focused, not focused, fullscreen.
     pub window_opacity: termielle_wm::rules::WindowAlphas,
+    pub window_blur: termielle_wm::rules::WindowBlur,
     /// Custom per-app tiling / floating / workspace rules.
     pub rules: Vec<termielle_wm::rules::WindowRule>,
     /// Custom keybindings imported from `hyprland.conf` (empty uses built-in defaults).
@@ -286,6 +287,7 @@ impl Default for WmConfig {
             active_border_colors: None,
             inactive_border_color: None,
             window_opacity: [255; 3],
+            window_blur: termielle_wm::rules::WindowBlur::default(),
             rules: Vec::new(),
             keybinds: Vec::new(),
             dotfiles: DotfilesConfig::default(),

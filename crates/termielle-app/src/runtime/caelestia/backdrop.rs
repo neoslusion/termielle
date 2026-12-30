@@ -10,13 +10,15 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use termielle_wm::dotfiles::Transparency;
+use termielle_wm::rules::WindowBlur;
 use windows::Win32::Foundation::RECT;
 
 use crate::animation::FrameBuffer;
+use crate::runtime::wm::WmCommand;
 use crate::theme::wallpaper::{self, CaelestiaScheme};
 
 /// Screen pixels per pixel of the kept copy.
@@ -43,12 +45,32 @@ thread_local! {
     /// Monitors whose blurred wallpaper has already been uploaded to `termielle-compose`.
     static UPLOADED_MONITORS: RefCell<Vec<RECT>> = const { RefCell::new(Vec::new()) };
     static WALLPAPER: RefCell<Option<Stamp>> = const { RefCell::new(None) };
-    /// A picture of the moving wallpaper, while that is in use.
-    static LIVE: RefCell<Option<LivePicture>> = const { RefCell::new(None) };
     /// The player shows the moving wallpaper blurred behind the bar and frame.
     static LIVE_BEHIND: Cell<bool> = const { Cell::new(false) };
     static GENERATION: Cell<u64> = const { Cell::new(0) };
     static ISLAND_GENERATION: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A picture of the moving wallpaper, while that is in use. The blur behind app
+/// windows is made on another thread.
+static LIVE: Mutex<Option<LivePicture>> = Mutex::new(None);
+
+fn live() -> Option<LivePicture> {
+    LIVE.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// The blurred wallpaper of each monitor, as strong as `blur` asks, for behind
+/// see-through app windows. Decodes an image, so not for a window's thread.
+pub(crate) fn behind_windows(monitors: &[RECT], blur: WindowBlur) -> Vec<(RECT, FrameBuffer)> {
+    let Some(reach) = blur.reach() else {
+        return Vec::new();
+    };
+    // Every pass spreads by the radius, and the picture is shrunk already.
+    let radius = (reach as usize / (BLUR_PASSES * SHRINK as usize)).clamp(1, 64);
+    monitors
+        .iter()
+        .filter_map(|&m| Some((m, Backdrop::from_wallpaper(m, radius)?.to_frame())))
+        .collect()
 }
 
 fn sync_compose_backdrop() {
@@ -123,16 +145,19 @@ pub(super) fn island_generation() -> u64 {
 /// the bar and frame, so they only need to be see-through. The island also
 /// lies over windows, so it always uses the picture.
 pub(super) fn set_live(picture: Option<LivePicture>, behind: bool) {
-    let same = LIVE.with_borrow(|old| match (old, &picture) {
+    let same = match (&live(), &picture) {
         (Some(old), Some(new)) => Arc::ptr_eq(old, new),
         (None, None) => true,
         _ => false,
-    });
+    };
     let moved = LIVE_BEHIND.replace(behind) != behind;
     if same && !moved {
         return;
     }
-    LIVE.set(picture);
+    *LIVE.lock().unwrap_or_else(PoisonError::into_inner) = picture;
+    if !same {
+        let _ = crate::runtime::wm::dispatch(WmCommand::WallpaperChanged);
+    }
     clear_wallpapers();
     ISLAND_GENERATION.set(ISLAND_GENERATION.get() + 1);
     if moved || !behind {
@@ -191,19 +216,13 @@ pub(super) fn ensure_compose_wallpaper(monitor: RECT) {
         if let Some((_, found)) = all.iter().find(|(m, _)| *m == monitor) {
             return found.clone();
         }
-        let made = Backdrop::from_wallpaper(monitor).map(Rc::new);
+        let made = Backdrop::from_wallpaper(monitor, BLUR_RADIUS).map(Rc::new);
         all.push((monitor, made.clone()));
         made
     });
     UPLOADED_MONITORS.with_borrow_mut(|list| list.push(monitor));
     if let Some(b) = backdrop {
-        let frame = FrameBuffer {
-            width: b.width as u32,
-            height: b.height as u32,
-            pixels_pbgra: b.pixels.clone(),
-            scale: 1.0,
-        };
-        termielle_compose::set_wallpaper_backdrop(monitor, &frame);
+        termielle_compose::set_wallpaper_backdrop(monitor, &b.to_frame());
     }
 }
 
@@ -216,7 +235,7 @@ pub(super) fn under_island(frame: &mut FrameBuffer, origin: (i32, i32), monitor:
         if let Some((_, found)) = all.iter().find(|(m, _)| *m == monitor) {
             return found.clone();
         }
-        let made = Backdrop::from_wallpaper(monitor).map(Rc::new);
+        let made = Backdrop::from_wallpaper(monitor, BLUR_RADIUS).map(Rc::new);
         all.push((monitor, made.clone()));
         made
     });
@@ -251,7 +270,8 @@ impl PanelBackdrop {
                 _ => [230, 140, 30, 255],
             })
             .collect();
-        Self(Some(Backdrop::new(area, w as usize, h as usize, pixels)))
+        let (w, h) = (w as usize, h as usize);
+        Self(Some(Backdrop::new(area, w, h, pixels, BLUR_RADIUS)))
     }
 }
 
@@ -264,18 +284,27 @@ struct Backdrop {
 }
 
 impl Backdrop {
-    fn new(area: RECT, width: usize, height: usize, mut pixels: Vec<u8>) -> Self {
+    fn new(area: RECT, width: usize, height: usize, mut pixels: Vec<u8>, radius: usize) -> Self {
         let mut other = vec![0; pixels.len()];
         for _ in 0..BLUR_PASSES {
             // Each pass blurs rows and turns the picture on its side.
-            blur_rows_turned(&pixels, &mut other, width, height);
-            blur_rows_turned(&other, &mut pixels, height, width);
+            blur_rows_turned(&pixels, &mut other, width, height, radius);
+            blur_rows_turned(&other, &mut pixels, height, width, radius);
         }
         Self {
             area,
             width,
             height,
             pixels,
+        }
+    }
+
+    fn to_frame(&self) -> FrameBuffer {
+        FrameBuffer {
+            width: self.width as u32,
+            height: self.height as u32,
+            pixels_pbgra: self.pixels.clone(),
+            scale: 1.0,
         }
     }
 
@@ -288,9 +317,9 @@ impl Backdrop {
 
     /// The wallpaper as Windows' "Fill" puts it on `area`. Other fits give
     /// `None`: a picture in the wrong place looks worse than no blur.
-    fn from_wallpaper(area: RECT) -> Option<Self> {
-        if let Some(live) = LIVE.with_borrow(Clone::clone) {
-            return Some(Self::from_picture(area, &live.1));
+    fn from_wallpaper(area: RECT, radius: usize) -> Option<Self> {
+        if let Some(live) = live() {
+            return Some(Self::from_picture(area, &live.1, radius));
         }
         if !wallpaper_fills() {
             return None;
@@ -313,12 +342,12 @@ impl Backdrop {
             })
             .copied()
             .collect();
-        Some(Self::new(area, w as usize, h as usize, pixels))
+        Some(Self::new(area, w as usize, h as usize, pixels, radius))
     }
 
     /// `picture` cropped to cover `area`, as the moving wallpaper is. Picking
     /// single pixels is enough, since the result is blurred.
-    fn from_picture(area: RECT, picture: &FrameBuffer) -> Self {
+    fn from_picture(area: RECT, picture: &FrameBuffer, radius: usize) -> Self {
         let (w, h) = Self::small_size(area);
         let (w, h) = (w as usize, h as usize);
         let (pw, ph) = (picture.width as usize, picture.height as usize);
@@ -331,7 +360,7 @@ impl Backdrop {
             .flat_map(|y| (0..w).map(move |x| (at(y, h, ph) * pw + at(x, w, pw)) * 4))
             .flat_map(|i| [0, 1, 2, 3].map(|c| picture.pixels_pbgra[i + c]))
             .collect();
-        Self::new(area, w, h, pixels)
+        Self::new(area, w, h, pixels, radius)
     }
 
     /// Shows this picture through the see-through parts of `frame`, whose top
@@ -385,13 +414,13 @@ fn wallpaper_fills() -> bool {
 
 /// Box-blurs the rows of the `width` x `height` BGRA picture `src` into `dst`,
 /// swapping rows and columns.
-fn blur_rows_turned(src: &[u8], dst: &mut [u8], width: usize, height: usize) {
-    let count = (BLUR_RADIUS * 2 + 1) as u32;
+fn blur_rows_turned(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius: usize) {
+    let count = (radius * 2 + 1) as u32;
     for y in 0..height {
         let row = &src[y * width * 4..][..width * 4];
         for c in 0..4 {
             let at = |x: isize| u32::from(row[x.clamp(0, width as isize - 1) as usize * 4 + c]);
-            let r = BLUR_RADIUS as isize;
+            let r = radius as isize;
             let mut sum: u32 = (-r..=r).map(at).sum();
             for x in 0..width {
                 dst[(x * height + y) * 4 + c] = ((sum + count / 2) / count) as u8;
@@ -419,7 +448,7 @@ mod tests {
         let half: Vec<u8> = (0..w * h)
             .flat_map(|i| [if i % w < w / 2 { 0 } else { 200 }, 90, 90, 255])
             .collect();
-        let b = Backdrop::new(AREA, w, h, half);
+        let b = Backdrop::new(AREA, w, h, half, BLUR_RADIUS);
         let blue = |x: usize| b.pixels[(5 * w + x) * 4];
         assert_eq!((blue(0), blue(w - 1)), (0, 200), "far from the edge");
         assert!(
@@ -431,7 +460,7 @@ mod tests {
 
     #[test]
     fn shows_through_the_panel_but_not_around_it() {
-        let b = Backdrop::new(AREA, 20, 10, [200, 100, 50, 255].repeat(200));
+        let b = Backdrop::new(AREA, 20, 10, [200, 100, 50, 255].repeat(200), BLUR_RADIUS);
         let mut f = FrameBuffer::default();
         f.resize_cleared(4, 1, 1.0);
         // Outside, background at half opacity, its soft edge, solid text.
@@ -469,7 +498,7 @@ mod tests {
             right: 800,
             bottom: 800,
         };
-        let made = Backdrop::from_picture(area, &picture);
+        let made = Backdrop::from_picture(area, &picture, BLUR_RADIUS);
         assert!(made.pixels.chunks_exact(4).all(|p| p[1] > 250 && p[2] < 5));
     }
 }

@@ -38,6 +38,11 @@ impl Opacity {
     }
 }
 
+/// Whether we made this window see-through. [`Opacity::sync`] leaves some alone.
+pub(super) fn is_ours(hwnd: HWND) -> bool {
+    !unsafe { GetPropW(hwnd, MARK) }.is_invalid()
+}
+
 impl Drop for Opacity {
     fn drop(&mut self) {
         self.sync(std::iter::empty());
@@ -142,6 +147,7 @@ mod tests {
         let mut opacity = Opacity::default();
         opacity.sync([(p, 242), (o, 242)].into_iter());
         assert_eq!((alpha(plain), alpha(own)), (Some(242), Some(77)));
+        assert!(is_ours(plain) && !is_ours(own));
         opacity.sync([(p, 200), (o, 242)].into_iter());
         assert_eq!(alpha(plain), Some(200));
         opacity.sync([(p, 255)].into_iter());

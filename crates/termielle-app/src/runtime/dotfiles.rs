@@ -148,6 +148,7 @@ pub(crate) fn export_dotfiles(
         active_colors: wm.active_border_colors,
         inactive_color: wm.inactive_border_color,
         window_opacity: wm.window_opacity,
+        window_blur: wm.window_blur,
         rules: &wm.rules,
     });
     let shell_text = export_caelestia_shell_json(

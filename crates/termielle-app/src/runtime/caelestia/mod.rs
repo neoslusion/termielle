@@ -4,7 +4,7 @@
 
 pub(crate) mod agents;
 use termielle_motion as anim;
-mod backdrop;
+pub(crate) mod backdrop;
 mod bar;
 use termielle_platform::{brightness, bubble, link, vpn, wifi};
 mod character;

@@ -191,9 +191,9 @@ thread_local! {
         dark: true,
         solid_fallback_bgra: [30, 30, 36, 255],
     }) };
-    static WALLPAPER_BACKDROPS: RefCell<Vec<(RECT, i32, i32, CompositionDrawingSurface)>> =
+    pub(crate) static WALLPAPER_BACKDROPS: RefCell<Vec<(RECT, i32, i32, CompositionDrawingSurface)>> =
         const { RefCell::new(Vec::new()) };
-    static WALLPAPER_GEN: Cell<u64> = const { Cell::new(0) };
+    pub(crate) static WALLPAPER_GEN: Cell<u64> = const { Cell::new(0) };
     static SHADOW_BRUSHES: RefCell<Vec<ShadowBrushEntry>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -285,7 +285,7 @@ pub fn is_available() -> bool {
     COMPOSE_GFX.with(|slot| slot.borrow().is_some())
 }
 
-fn current_gfx() -> Option<Rc<ComposeGfx>> {
+pub(crate) fn current_gfx() -> Option<Rc<ComposeGfx>> {
     COMPOSE_GFX.with(|slot| slot.borrow().clone())
 }
 
@@ -305,8 +305,8 @@ pub fn configure_composed_window(hwnd: HWND) {
 }
 
 /// WARP-first D3D11 + Direct2D device paired with the thread's `Compositor`.
-struct ComposeGfx {
-    compositor: Compositor,
+pub(crate) struct ComposeGfx {
+    pub(crate) compositor: Compositor,
     factory: ID2D1Factory1,
     d3d: RefCell<ID3D11Device>,
     device: RefCell<ID2D1Device>,
@@ -2472,7 +2472,7 @@ impl ComposedPanel {
     }
 }
 
-unsafe extern "system" fn edge_glow_wndproc(
+pub(crate) unsafe extern "system" fn edge_glow_wndproc(
     hwnd: HWND,
     msg: u32,
     wparam: windows::Win32::Foundation::WPARAM,

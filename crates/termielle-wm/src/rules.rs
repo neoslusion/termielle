@@ -89,6 +89,35 @@ pub struct Alpha {
 /// How opaque a window is `[focused, not focused, fullscreen]`; 255 is opaque.
 pub type WindowAlphas = [u8; 3];
 
+/// `decoration:blur`: the blur behind see-through windows. The defaults are
+/// Hyprland's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowBlur {
+    pub enabled: bool,
+    pub size: u8,
+    pub passes: u8,
+}
+
+impl Default for WindowBlur {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            size: 8,
+            passes: 1,
+        }
+    }
+}
+
+impl WindowBlur {
+    /// About how far, in pixels, a colour spreads; `None` without blur. Each
+    /// of Hyprland's passes doubles the reach of the one before.
+    pub fn reach(self) -> Option<u32> {
+        (self.enabled && self.size > 0 && self.passes > 0)
+            .then(|| u32::from(self.size.min(100)) << self.passes.min(10))
+    }
+}
+
 /// Works out a window's opacity as Hyprland does; later rules win.
 pub fn window_alphas(
     desc: &WindowDescriptor,
@@ -204,6 +233,8 @@ pub struct WindowRule {
     pub opacity: Option<[Alpha; 3]>,
     /// `opaque`: ignores every opacity.
     pub opaque: Option<bool>,
+    /// `no_blur`: what is behind the window shows through sharply.
+    pub no_blur: Option<bool>,
     /// `rounding`: the corner radius.
     pub rounding: Option<u8>,
     pub idle_inhibit: Option<IdleInhibit>,

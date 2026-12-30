@@ -116,6 +116,16 @@ impl Tabs {
         }
     }
 
+    /// The window right under `hwnd` on top of everything else behind it: its
+    /// tabs, or itself without any.
+    pub(super) fn lowest_part(&self, hwnd: HWND) -> HWND {
+        let shows = |s: &&Strip| {
+            let key = s.shown.as_ref();
+            key.is_some_and(|key| key.bar.shown.0 == hwnd.0 as isize)
+        };
+        self.strips.iter().find(shows).map_or(hwnd, |s| s.hwnd)
+    }
+
     fn family(&mut self, wanted: &str) -> String {
         if wanted.is_empty() {
             return String::new();
