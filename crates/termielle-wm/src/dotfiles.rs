@@ -31,6 +31,29 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// A workspace that depends on what is open or was shown before.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspacePlace {
+    /// The one shown before this one.
+    Previous,
+    /// The first without windows.
+    Empty,
+    /// The first without windows after this one.
+    NextEmpty,
+}
+
+impl WorkspacePlace {
+    fn parse(arg: &str) -> Option<Self> {
+        match arg.trim().to_ascii_lowercase().as_str() {
+            "previous" | "prev" => Some(Self::Previous),
+            "empty" => Some(Self::Empty),
+            "emptyn" => Some(Self::NextEmpty),
+            _ => None,
+        }
+    }
+}
+
 /// Supported Hyprland dispatchers translated to Termielle WM actions.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "arg", rename_all = "snake_case")]
@@ -52,6 +75,13 @@ pub enum BindAction {
         group: bool,
         carry: Option<bool>,
     },
+    /// `workspace previous` or `workspace empty`; `carry` as above.
+    WorkspacePlace {
+        place: WorkspacePlace,
+        carry: Option<bool>,
+    },
+    /// `moveintogroup`: joins the window group on that side.
+    MoveIntoGroup(Direction),
     /// `centerwindow`: centres the focused floating window.
     CenterWindow,
     /// `resizeactive exact W% H%`: a floating window's share of its monitor.
@@ -538,6 +568,7 @@ pub struct DotfileImport {
     /// ends the maximized state.
     pub focus_ends_maximized: Option<bool>,
     pub auto_group: Option<bool>,
+    pub workspace_back_and_forth: Option<bool>,
     pub groupbar: Option<GroupBar>,
     pub group_borders: Option<GroupBorders>,
     pub border_width: Option<u32>,
@@ -884,6 +915,18 @@ fn parse_hyprland_into(
                 "1" => out.focus_ends_maximized = Some(false),
                 "2" => out.focus_ends_maximized = Some(true),
                 _ => skip = bad_value(),
+            },
+            ("binds", "workspace_back_and_forth") => match val.trim() {
+                "2" | "per_monitor" => {
+                    let why = "going back per monitor isn't built yet";
+                    skip = Some((Group::Yet, why.to_owned()));
+                }
+                "all_monitors" => out.workspace_back_and_forth = Some(true),
+                "disabled" => out.workspace_back_and_forth = Some(false),
+                other => match parse_hypr_bool(other) {
+                    Some(v) => out.workspace_back_and_forth = Some(v),
+                    None => skip = bad_value(),
+                },
             },
             ("group", "auto_group") => {
                 if let Some(v) = parse_hypr_bool(&val) {
@@ -1498,6 +1541,7 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
     take_opt!(focus_on_close_cursor);
     take_opt!(focus_ends_maximized);
     take_opt!(auto_group);
+    take_opt!(workspace_back_and_forth);
     take_opt!(groupbar);
     take_opt!(group_borders);
     take_opt!(border_width);
@@ -2673,6 +2717,8 @@ pub fn parse_dispatcher(dispatcher: &str, arg: &str) -> Option<BindAction> {
                 BindAction::ToggleSpecialWorkspace(sp)
             } else if let Some(ws) = parse_exact_workspace(arg) {
                 BindAction::Workspace(ws)
+            } else if let Some(place) = WorkspacePlace::parse(arg) {
+                BindAction::WorkspacePlace { place, carry: None }
             } else {
                 BindAction::WorkspaceRelative(parse_relative_workspace(arg)?)
             }
@@ -2687,6 +2733,11 @@ pub fn parse_dispatcher(dispatcher: &str, arg: &str) -> Option<BindAction> {
                     BindAction::MoveToWorkspaceSilent(ws)
                 } else {
                     BindAction::MoveToWorkspace(ws)
+                }
+            } else if let Some(place) = WorkspacePlace::parse(arg) {
+                BindAction::WorkspacePlace {
+                    place,
+                    carry: Some(!silent),
                 }
             } else if matches!(
                 arg.trim().to_ascii_lowercase().as_str(),
@@ -2718,6 +2769,7 @@ pub fn parse_dispatcher(dispatcher: &str, arg: &str) -> Option<BindAction> {
             _ => None,
         }),
         "moveoutofgroup" => BindAction::Ungroup,
+        "moveintogroup" => BindAction::MoveIntoGroup(Direction::parse(arg)?),
         "changegroupactive" => {
             let delta = if arg.eq_ignore_ascii_case("b") || arg.eq_ignore_ascii_case("prev") {
                 -1
@@ -3673,6 +3725,9 @@ bind = Super, Q, togglefloating
 bindd = Super, code:10, workspace 1, workspace, 1
 bind = Super, code:90, workspace, 10
 bind = Super, KP_End, workspace, 11
+bind = Super, Y, workspace, previous
+bind = Super, I, movetoworkspacesilent, empty
+bind = Super, O, moveintogroup, l
 bind = Super, Page_Down, workspace, r+1
 bind = Ctrl+Super, Up, workspace, r-5
 bind = Super+Shift, U, movetoworkspace, special
@@ -3690,6 +3745,21 @@ bindmd = Super, mouse:272, move window, movewindow
                 ("1", BindAction::Workspace(1)),
                 ("kp_0", BindAction::Workspace(10)),
                 ("kp_1", BindAction::Workspace(11)),
+                (
+                    "Y",
+                    BindAction::WorkspacePlace {
+                        place: WorkspacePlace::Previous,
+                        carry: None,
+                    }
+                ),
+                (
+                    "I",
+                    BindAction::WorkspacePlace {
+                        place: WorkspacePlace::Empty,
+                        carry: Some(false),
+                    }
+                ),
+                ("O", BindAction::MoveIntoGroup(Direction::Left)),
                 ("Page_Down", BindAction::WorkspaceRelative(1)),
                 ("Up", BindAction::WorkspaceRelative(-5)),
                 (

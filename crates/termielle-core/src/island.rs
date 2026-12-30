@@ -87,6 +87,8 @@ pub struct WmConfig {
     pub focus_ends_maximized: bool,
     /// New windows join the focused group.
     pub auto_group: bool,
+    /// Asking for the workspace already shown goes back to the previous one.
+    pub workspace_back_and_forth: bool,
     /// The tabs above a window group.
     pub groupbar: termielle_wm::groupbar::GroupBar,
     /// Border colours of window groups, where they differ from other windows.
@@ -228,6 +230,7 @@ impl Default for WmConfig {
             focus_on_close_cursor: false,
             focus_ends_maximized: true,
             auto_group: true,
+            workspace_back_and_forth: false,
             groupbar: termielle_wm::groupbar::GroupBar::default(),
             group_borders: termielle_wm::groupbar::GroupBorders::default(),
             border_width: 2,
@@ -318,6 +321,7 @@ impl WmConfig {
             single_gaps_out: self.single_gaps_out,
             maximized_gaps_out: self.maximized_gaps_out,
             auto_group: self.auto_group,
+            workspace_back_and_forth: self.workspace_back_and_forth,
             focus_ends_maximized: self.focus_ends_maximized,
             groupbar: self.groupbar.clone(),
             default_layout: self.default_layout,

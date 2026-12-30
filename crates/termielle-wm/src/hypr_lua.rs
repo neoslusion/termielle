@@ -402,6 +402,8 @@ fn bind_line(key: &str, dsp: &str, args: &Value, repeat: bool) -> Option<String>
                     },
                     w,
                 )
+            } else if let Some(d) = field(args, "into_group") {
+                ("moveintogroup", d)
             } else if field(args, "out_of_group").as_deref() == Some("true") {
                 ("moveoutofgroup", String::new())
             } else {

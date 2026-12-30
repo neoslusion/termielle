@@ -16,6 +16,7 @@ pub mod schemes;
 pub mod snapshot;
 pub mod tree;
 
+use crate::dotfiles::WorkspacePlace;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use geometry::{Direction, Rect, directional_score};
@@ -54,6 +55,9 @@ pub struct TilingSettings {
     pub maximized_gaps_out: Option<i32>,
     /// A new window joins the focused group (`group:auto_group`).
     pub auto_group: bool,
+    /// Asking for the workspace already shown goes back to the previous one
+    /// (`binds:workspace_back_and_forth`).
+    pub workspace_back_and_forth: bool,
     /// Another tile getting the focus ends the maximized state
     /// (`misc:on_focus_under_fullscreen = 2`); otherwise it takes it over.
     pub focus_ends_maximized: bool,
@@ -74,6 +78,7 @@ impl Default for TilingSettings {
             single_gaps_out: None,
             maximized_gaps_out: None,
             auto_group: true,
+            workspace_back_and_forth: false,
             focus_ends_maximized: true,
             groupbar: GroupBar::default(),
             workspace_count: 5,
@@ -235,6 +240,8 @@ pub struct WindowManager {
     monitors: Vec<MonitorWorkArea>,
     workspaces: Vec<WorkspaceState>,
     active_workspace: u8,
+    /// The workspaces shown before this one, latest first.
+    workspace_history: Vec<u8>,
     /// Active workspace per physical monitor (multi-monitor independent workspace sets).
     monitor_active_ws: HashMap<MonitorId, u8>,
     /// Currently focused physical monitor.
@@ -276,6 +283,7 @@ impl WindowManager {
             monitors: Vec::new(),
             workspaces,
             active_workspace: 1,
+            workspace_history: Vec::new(),
             monitor_active_ws: HashMap::new(),
             focused_monitor: MonitorId(0),
             workspace_monitor: HashMap::new(),
@@ -611,7 +619,7 @@ impl WindowManager {
             return false;
         };
         let mut changed = ws_id != self.active_workspace;
-        self.active_workspace = ws_id;
+        self.visit(ws_id);
         if let Some(&mon) = self.workspace_monitor.get(&ws_id) {
             self.focused_monitor = mon;
             changed |= self.monitor_active_ws.insert(mon, ws_id) != Some(ws_id);
@@ -657,14 +665,47 @@ impl WindowManager {
         if let Some(owner) = self.belongs_elsewhere(target) {
             self.focused_monitor = owner;
             self.monitor_active_ws.insert(owner, target);
-            self.active_workspace = target;
+            self.visit(target);
         } else {
             self.workspace_monitor.insert(target, self.focused_monitor);
             self.monitor_active_ws.insert(self.focused_monitor, target);
-            self.active_workspace = target;
+            self.visit(target);
         }
         self.carry_pinned();
         true
+    }
+
+    fn visit(&mut self, workspace: u8) {
+        let left = std::mem::replace(&mut self.active_workspace, workspace);
+        if left != workspace {
+            self.workspace_history
+                .retain(|&ws| ws != workspace && ws != left);
+            self.workspace_history.insert(0, left);
+        }
+    }
+
+    /// The workspace `place` stands for now.
+    pub fn workspace_at(&self, place: WorkspacePlace) -> Option<u8> {
+        let after = match place {
+            WorkspacePlace::Previous => return self.workspace_history.first().copied(),
+            WorkspacePlace::Empty => 0,
+            WorkspacePlace::NextEmpty => self.active_workspace,
+        };
+        (after + 1..=MAX_WORKSPACES).find(|&ws| self.workspace(ws).window_count() == 0)
+    }
+
+    /// Where asking for workspace `target` leads: back, if it is already shown
+    /// and the settings ask for that. With a scratchpad open, it closes that.
+    pub fn back_and_forth(&self, target: u8) -> u8 {
+        if self.settings.workspace_back_and_forth
+            && target == self.active_workspace
+            && self.active_special.is_none()
+        {
+            self.workspace_at(WorkspacePlace::Previous)
+                .unwrap_or(target)
+        } else {
+            target
+        }
     }
 
     /// Pinned windows follow the shown workspace, as in Hyprland, so they stay
@@ -781,7 +822,7 @@ impl WindowManager {
         }
         self.focused_monitor = id;
         if let Some(&ws) = self.monitor_active_ws.get(&id) {
-            self.active_workspace = ws;
+            self.visit(ws);
         }
         true
     }
@@ -835,7 +876,7 @@ impl WindowManager {
         self.monitor_active_ws.insert(to, moved);
         self.workspace_monitor.insert(moved, to);
         self.focused_monitor = to;
-        self.active_workspace = moved;
+        self.visit(moved);
         true
     }
 
@@ -1088,6 +1129,26 @@ impl WindowManager {
                 self.locked_groups.remove(&window);
             }
         }
+        true
+    }
+
+    /// Hyprland `moveintogroup`: the focused tile becomes the shown tab of the
+    /// group in `dir`, unless either group is locked.
+    pub fn move_into_group(&mut self, dir: Direction) -> bool {
+        let (Some(focused), Some(leader)) = (self.focused_window(), self.find_neighbor(dir)) else {
+            return false;
+        };
+        if !self.is_group(leader) || self.is_group_locked(leader) || self.is_group_locked(focused) {
+            return false;
+        }
+        let ws = self.workspace_mut(self.active_workspace);
+        if ws.is_floating(focused) {
+            return false;
+        }
+        ws.detach(focused);
+        ws.groups.entry(leader).or_default().insert(0, focused);
+        ws.raise_tab(focused);
+        ws.focused = Some(focused);
         true
     }
 
@@ -2552,6 +2613,52 @@ mod tests {
         wm.set_focused(c);
         assert_eq!(wm.compute_plan().visible, [c], "focus shows a hidden tab");
         assert!(wm.next_tab(c).is_some());
+    }
+
+    #[test]
+    fn a_tile_moves_into_the_group_beside_it_unless_that_is_locked() {
+        let mut wm = test_wm();
+        for id in 1..=3 {
+            wm.manage_window(WindowId(id), &tileable("a.exe"));
+        }
+        // 1 | (2 over 3): group 2 with 3, then move 1 in from the left.
+        assert!(wm.focus_window(WindowId(2)));
+        assert!(wm.toggle_group());
+        assert!(wm.focus_window(WindowId(1)));
+        assert!(!wm.move_into_group(Direction::Left), "nothing there");
+        assert!(wm.focus_window(WindowId(2)));
+        assert!(wm.lock_group(Some(true)));
+        assert!(wm.focus_window(WindowId(1)));
+        assert!(!wm.move_into_group(Direction::Right), "locked");
+        assert!(wm.focus_window(WindowId(2)));
+        assert!(wm.lock_group(Some(false)));
+        assert!(wm.focus_window(WindowId(1)));
+        assert!(wm.move_into_group(Direction::Right));
+        assert_eq!(wm.focused_window(), Some(WindowId(1)));
+        let plan = wm.compute_plan();
+        assert_eq!(plan.placements.len(), 1, "one tile holds all three");
+        assert_eq!(plan.placements[0].window, WindowId(1));
+    }
+
+    #[test]
+    fn workspaces_are_found_by_what_was_shown_and_what_is_empty() {
+        let mut wm = test_wm();
+        assert_eq!(wm.workspace_at(WorkspacePlace::Previous), None);
+        wm.manage_window(WindowId(1), &tileable("a.exe"));
+        assert_eq!(wm.workspace_at(WorkspacePlace::Empty), Some(2));
+        assert!(wm.switch_workspace(3));
+        assert!(wm.switch_workspace(4));
+        assert_eq!(wm.workspace_at(WorkspacePlace::Previous), Some(3));
+        assert_eq!(wm.workspace_at(WorkspacePlace::Empty), Some(2));
+        assert_eq!(wm.workspace_at(WorkspacePlace::NextEmpty), Some(5));
+
+        assert_eq!(wm.back_and_forth(4), 4, "off unless asked for");
+        wm.settings.workspace_back_and_forth = true;
+        assert_eq!(wm.back_and_forth(4), 3);
+        assert_eq!(wm.back_and_forth(1), 1);
+        // Going back twice returns here.
+        assert!(wm.switch_workspace(3));
+        assert_eq!(wm.back_and_forth(3), 4);
     }
 
     #[test]

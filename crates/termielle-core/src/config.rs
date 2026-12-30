@@ -87,6 +87,9 @@ impl AppConfig {
         if let Some(v) = import.auto_group {
             self.island.wm.auto_group = v;
         }
+        if let Some(v) = import.workspace_back_and_forth {
+            self.island.wm.workspace_back_and_forth = v;
+        }
         if let Some(bar) = &import.groupbar {
             self.island.wm.groupbar = bar.clone();
         }

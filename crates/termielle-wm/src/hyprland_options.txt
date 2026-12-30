@@ -5,6 +5,8 @@
 
 @used
 animations:enabled
+binds:allow_workspace_cycles
+binds:workspace_back_and_forth
 decoration:active_opacity
 decoration:fullscreen_opacity
 decoration:inactive_opacity
@@ -53,20 +55,18 @@ misc:on_focus_under_fullscreen
 @yet
 animations:workspace_wraparound
 binds:allow_pin_fullscreen
-binds:allow_workspace_cycles
 binds:client_requested_fs_uses_layout_handler
 binds:disable_keybind_grabbing
 binds:drag_center_window
 binds:drag_threshold
 binds:focus_preferred_method
-binds:hide_special_on_workspace_change
+binds:hide_special_on_workspace_change =true
 binds:ignore_group_lock
 binds:movefocus_cycles_fullscreen
 binds:movefocus_cycles_groupfirst
 binds:pass_mouse_when_bound
 binds:scroll_event_delay =0
 binds:window_direction_monitor_fallback
-binds:workspace_back_and_forth
 binds:workspace_center_on
 cursor:default_monitor
 cursor:hide_on_key_press

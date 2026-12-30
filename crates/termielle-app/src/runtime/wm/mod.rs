@@ -35,7 +35,7 @@ use morph::{Change, Closing, Morpher, Motions, Move, Snapshot};
 use mouse::AltMouseHook;
 use slide::{Slider, Switch};
 use termielle_core::{IslandConfig, WmConfig};
-use termielle_wm::dotfiles::{BindAction, resolve_cross_env_command};
+use termielle_wm::dotfiles::{BindAction, WorkspacePlace, resolve_cross_env_command};
 use termielle_wm::geometry::{Direction, Rect};
 use termielle_wm::groupbar::TabBar;
 use termielle_wm::rules::{IdleInhibit, WindowAlphas, WindowDescriptor};
@@ -125,6 +125,11 @@ pub(crate) enum WmCommand {
         group: bool,
         carry: Option<bool>,
     },
+    WorkspacePlace {
+        place: WorkspacePlace,
+        carry: Option<bool>,
+    },
+    MoveIntoGroup(Direction),
     CenterWindow,
     ResizeExact(u8, u8),
     PictureInPicture,
@@ -891,11 +896,25 @@ impl WmRuntime {
                     Some(follow) => WmCommand::MoveToWorkspace { target, follow },
                 }
             }
+            WmCommand::WorkspacePlace { place, carry } => {
+                let Some(target) = self.wm.workspace_at(place) else {
+                    return;
+                };
+                match carry {
+                    None => WmCommand::SwitchWorkspace(target),
+                    Some(follow) => WmCommand::MoveToWorkspace { target, follow },
+                }
+            }
+            WmCommand::SwitchWorkspace(ws) => {
+                WmCommand::SwitchWorkspace(self.wm.back_and_forth(ws))
+            }
             cmd => cmd,
         };
         let changed = match cmd {
             // Replaced above.
-            WmCommand::Sequence(_) | WmCommand::GroupedWorkspace { .. } => false,
+            WmCommand::Sequence(_)
+            | WmCommand::GroupedWorkspace { .. }
+            | WmCommand::WorkspacePlace { .. } => false,
             WmCommand::SwitchWorkspace(ws) => {
                 let before = self.shown_workspaces();
                 let ok = self.wm.switch_workspace(ws);
@@ -988,6 +1007,13 @@ impl WmRuntime {
             WmCommand::LockGroup(lock) => self.wm.lock_group(lock),
             WmCommand::ToggleGroup => {
                 let ok = self.wm.toggle_group();
+                if ok {
+                    focus_target = self.wm.focused_window();
+                }
+                ok
+            }
+            WmCommand::MoveIntoGroup(dir) => {
+                let ok = self.wm.move_into_group(dir);
                 if ok {
                     focus_target = self.wm.focused_window();
                 }
@@ -2048,6 +2074,11 @@ pub(super) fn bind_action_to_cmd(action: &BindAction) -> WmCommand {
             group: *group,
             carry: *carry,
         },
+        BindAction::WorkspacePlace { place, carry } => WmCommand::WorkspacePlace {
+            place: *place,
+            carry: *carry,
+        },
+        BindAction::MoveIntoGroup(dir) => WmCommand::MoveIntoGroup(*dir),
         BindAction::CenterWindow => WmCommand::CenterWindow,
         BindAction::ResizeExact(w, h) => WmCommand::ResizeExact(*w, *h),
         BindAction::PictureInPicture => WmCommand::PictureInPicture,
