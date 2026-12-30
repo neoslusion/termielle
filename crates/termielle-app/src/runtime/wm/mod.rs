@@ -4,7 +4,8 @@
 //! - Tracks window lifecycle & focus with a single `SetWinEventHook` range.
 //! - Applies tiled rectangles atomically with `DeferWindowPos` and DWM invisible
 //!   border compensation (`DWMWA_EXTENDED_FRAME_BOUNDS`), with zero animation lag.
-//! - Slides live pictures of the windows over a workspace switch ([`slide`]).
+//! - Slides live pictures of the windows over a workspace switch ([`slide`]),
+//!   and animates windows opening, closing and moving ([`morph`]).
 //! - Implements virtual workspaces by hiding other workspaces' windows, backed by a
 //!   crash-safe journal (`~/.termielle/wm-cloaked.json`) replayed on startup and shutdown.
 //! - Intercepts Hyprland keybindings via a dedicated `WH_KEYBOARD_LL` thread
@@ -14,6 +15,7 @@
 
 pub(crate) mod border;
 mod hotkeys;
+mod morph;
 mod mouse;
 mod opacity;
 mod slide;
@@ -28,6 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 
 use border::ActiveBorder;
 use hotkeys::HotkeyHook;
+use morph::{Change, Closing, Morpher, Motions, Move, Snapshot};
 use mouse::AltMouseHook;
 use slide::{Slider, Switch};
 use termielle_core::{IslandConfig, WmConfig};
@@ -62,11 +65,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW,
     GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MSG, OBJID_WINDOW,
-    PostMessageW, PostThreadMessageW, RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOWNA,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, ShowWindowAsync,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WNDCLASSW,
-    WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    PostThreadMessageW, RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOWNA, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -77,6 +80,7 @@ const MSG_COMMAND: u32 = WM_APP + 10;
 const MSG_WINEVENT: u32 = WM_APP + 11;
 /// A workspace slide has settled; `wParam` is its id.
 const MSG_SLIDE_SETTLED: u32 = WM_APP + 12;
+const MSG_MORPH_SETTLED: u32 = WM_APP + 13;
 const CLOAK_JOURNAL_NAME: &str = "wm-cloaked.json";
 
 /// Commands accepted by the live WM thread from hotkeys, the bar, or `--ctl`.
@@ -486,6 +490,12 @@ fn spawn_wm_thread(initial_cfg: WmConfig) -> windows::core::Result<MessageThread
                         runtime.handle_winevent(event, time, hwnd, &mut border);
                     }
                     MSG_SLIDE_SETTLED => runtime.hide_left_windows(msg.wParam.0),
+                    MSG_MORPH_SETTLED => {
+                        if runtime.morph == Some(msg.wParam.0) {
+                            runtime.morph = None;
+                            runtime.sync_border(&mut border);
+                        }
+                    }
                     _ => unsafe {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
@@ -540,6 +550,20 @@ struct WmRuntime {
     slide_count: usize,
     /// The slide whose end hides `leaving`: the latest one that got its cover.
     slide_id: usize,
+    /// Whether that slide is still on screen.
+    sliding: bool,
+    morpher: Morpher,
+    /// The window animation on screen; the border waits for its end.
+    morph: Option<usize>,
+    morph_count: usize,
+    /// The window that opened with the change being applied.
+    opened: Option<isize>,
+    /// The window that closed with it, if we have its picture.
+    closed: Option<Snapshot>,
+    closing: Closing,
+    /// Where the last plan put its windows. Not where they are: some apps
+    /// refuse their size, and must not be animated again on every change.
+    placed: HashMap<isize, Rect>,
     /// Members of `cloaked` still shown, because the slide needs their picture.
     leaving: HashSet<isize>,
     /// When windows were last hidden, on the clock window events use.
@@ -564,6 +588,14 @@ impl WmRuntime {
             slider: Slider::default(),
             slide_count: 0,
             slide_id: 0,
+            sliding: false,
+            morpher: Morpher::default(),
+            morph: None,
+            morph_count: 0,
+            opened: None,
+            closed: None,
+            closing: Closing::default(),
+            placed: HashMap::new(),
             leaving: HashSet::new(),
             hidden_at: 0,
             before_switch: None,
@@ -710,6 +742,7 @@ impl WmRuntime {
             }
             EVENT_SYSTEM_FOREGROUND => {
                 if !self.wm.is_managed(id) && self.try_manage(hwnd) {
+                    self.opened = Some(id.0);
                     self.apply_and_publish(border);
                     return;
                 }
@@ -726,6 +759,7 @@ impl WmRuntime {
             }
             EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_MINIMIZEEND => {
                 if self.try_manage(hwnd) {
+                    self.opened = Some(id.0);
                     self.apply_and_publish(border);
                 }
             }
@@ -736,6 +770,7 @@ impl WmRuntime {
                 }
                 if self.wm.unmanage_window(id) {
                     self.cloaked.remove(&id.0);
+                    self.closed = self.closing.take(id.0);
                     self.apply_and_publish(border);
                 }
             }
@@ -960,13 +995,11 @@ impl WmRuntime {
             WmCommand::Resize(delta) => self.wm.resize_focused(delta),
             WmCommand::CloseFocused => {
                 if let Some(win) = self.wm.focused_window() {
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(win.0 as *mut c_void)),
-                            WM_CLOSE,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
+                    let hwnd = HWND(win.0 as *mut c_void);
+                    if self.animates() && Motions::from_settings(&self.config.animations).closes() {
+                        self.closing.close(hwnd);
+                    } else {
+                        morph::ask_to_close(hwnd);
                     }
                 }
                 false
@@ -1121,6 +1154,15 @@ impl WmRuntime {
             // Else its ring glides across the slide.
             border.hide();
         }
+        let (opened, closed) = (self.opened.take(), self.closed.take());
+        if !self.sliding {
+            self.start_morph(&plan, opened, closed);
+        }
+        self.placed = plan
+            .placements
+            .iter()
+            .map(|p| (p.window.0, p.rect))
+            .collect();
 
         // 1. Uncloak visible windows first, cloak inactive workspace windows.
         let mut cloak_changed = false;
@@ -1167,7 +1209,7 @@ impl WmRuntime {
         let Some(before) = self.before_switch.take() else {
             return false;
         };
-        if self.config.minimal_animations || !termielle_motion::animations_enabled() {
+        if !self.animates() {
             return false;
         }
         let Some(now) = self.wm.monitors_snapshot().into_iter().find(|m| m.focused) else {
@@ -1195,6 +1237,7 @@ impl WmRuntime {
         if !motion_in.moves() && !motion_out.moves() {
             return false;
         }
+        self.morpher.stop();
         self.slide_count += 1;
         let id = self.slide_count;
         let thread_id = unsafe { GetCurrentThreadId() };
@@ -1215,8 +1258,108 @@ impl WmRuntime {
         );
         if covered {
             self.slide_id = id;
+            self.sliding = true;
         }
         covered
+    }
+
+    fn animates(&self) -> bool {
+        !self.config.minimal_animations && termielle_motion::animations_enabled()
+    }
+
+    /// Animates what `plan` changes, while the caller places the real windows.
+    fn start_morph(
+        &mut self,
+        plan: &termielle_wm::snapshot::LayoutPlan,
+        opened: Option<isize>,
+        closed: Option<Snapshot>,
+    ) {
+        let shown = |id: isize| {
+            let hwnd = HWND(id as *mut c_void);
+            unsafe { IsWindowVisible(hwnd).as_bool() }
+                .then(|| current_visible_rect(hwnd))
+                .flatten()
+        };
+        // The cover would hide a game or video that fills the screen.
+        if !self.animates()
+            || plan
+                .visible
+                .iter()
+                .any(|w| covers_its_monitor(HWND(w.0 as *mut c_void)))
+        {
+            return;
+        }
+        let motions = Motions::from_settings(&self.config.animations);
+        let opened = opened.filter(|_| motions.opens());
+        let mut moves = Vec::new();
+        for p in &plan.placements {
+            let id = p.window.0;
+            // A window coming back from another workspace has no old place.
+            if self.cloaked.contains(&id) {
+                continue;
+            }
+            let Some(from) = shown(id) else { continue };
+            let shifted = motions.shifts()
+                && self.placed.get(&id) != Some(&p.rect)
+                && !nearly_same(from, p.rect);
+            if opened == Some(id) || shifted {
+                moves.push(Move {
+                    window: id,
+                    from,
+                    to: p.rect,
+                    opened: opened == Some(id),
+                });
+            }
+        }
+        // A floating window opens where it is.
+        if let Some(id) = opened
+            && plan.visible.contains(&WindowId(id))
+            && !moves.iter().any(|m| m.window == id)
+            && let Some(rect) = shown(id)
+        {
+            moves.push(Move {
+                window: id,
+                from: rect,
+                to: rect,
+                opened: true,
+            });
+        }
+        let Some(place) = moves
+            .first()
+            .map(|m| m.to)
+            .or(closed.as_ref().map(Snapshot::rect))
+        else {
+            return;
+        };
+        let (x, y) = (
+            (place.left + place.right) / 2,
+            (place.top + place.bottom) / 2,
+        );
+        let Some(area) = self
+            .wm
+            .monitors_snapshot()
+            .into_iter()
+            .map(|m| Rect::new(m.x, m.y, m.x + m.width, m.y + m.height))
+            .find(|a| (a.left..a.right).contains(&x) && (a.top..a.bottom).contains(&y))
+        else {
+            return;
+        };
+        self.morph_count += 1;
+        let id = self.morph_count;
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let covered = self.morpher.start(
+            Change {
+                id,
+                area,
+                moves,
+                closed,
+                motions,
+            },
+            move |id| unsafe {
+                let _ = PostThreadMessageW(thread_id, MSG_MORPH_SETTLED, WPARAM(id), LPARAM(0));
+            },
+        );
+        self.morph = covered.then_some(id);
     }
 
     /// Hides the windows a slide kept shown, unless a newer slide needs them.
@@ -1224,6 +1367,7 @@ impl WmRuntime {
         if slide_id != self.slide_id {
             return;
         }
+        self.sliding = false;
         for raw in self.leaving.drain() {
             if self.cloaked.contains(&raw) {
                 let hwnd = HWND(raw as *mut c_void);
@@ -1268,6 +1412,11 @@ impl WmRuntime {
         let Some(border) = border.as_mut() else {
             return;
         };
+        if self.morph.is_some() {
+            // Its ring stands around the real window, not the moving picture.
+            border.hide();
+            return;
+        }
         let target = self.wm.focused_window().map(|id| HWND(id.0 as *mut c_void));
         let mut scheme = crate::theme::wallpaper::current_scheme(false);
         if let Some((c1, c2)) = self.config.active_border_colors {
@@ -1346,6 +1495,14 @@ fn publish_snapshot(snapshot: WmSnapshot) {
     }
 }
 
+/// Within 2px, which is not worth a move.
+fn nearly_same(a: Rect, b: Rect) -> bool {
+    (a.left - b.left).abs() <= 2
+        && (a.top - b.top).abs() <= 2
+        && (a.right - b.right).abs() <= 2
+        && (a.bottom - b.bottom).abs() <= 2
+}
+
 fn apply_placements(placements: &[termielle_wm::snapshot::WindowPlacement]) {
     if placements.is_empty() {
         return;
@@ -1365,10 +1522,10 @@ fn apply_placements(placements: &[termielle_wm::snapshot::WindowPlacement]) {
         // Skip redundant moves when already placed within 2px.
         let mut current = RECT::default();
         if unsafe { GetWindowRect(hwnd, &mut current) }.is_ok()
-            && (current.left - adjusted.left).abs() <= 2
-            && (current.top - adjusted.top).abs() <= 2
-            && (current.right - adjusted.right).abs() <= 2
-            && (current.bottom - adjusted.bottom).abs() <= 2
+            && nearly_same(
+                Rect::new(current.left, current.top, current.right, current.bottom),
+                Rect::new(adjusted.left, adjusted.top, adjusted.right, adjusted.bottom),
+            )
         {
             continue;
         }

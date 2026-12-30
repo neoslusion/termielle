@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::geometry::Rect;
+
 /// How a value travels from its start to its end.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Curve {
@@ -124,6 +126,11 @@ impl Animations {
         if leaf.starts_with("workspaces") && WorkspaceStyle::parse(style).is_none() {
             problem = Err(format!(
                 "animation {leaf}: unknown style \"{style}\", using slide"
+            ));
+        }
+        if leaf.starts_with("windows") && WindowStyle::parse(style).is_none() {
+            problem = Err(format!(
+                "animation {leaf}: unknown style \"{style}\", using popin"
             ));
         }
         self.leaves.insert(
@@ -243,9 +250,115 @@ impl WorkspaceStyle {
     }
 }
 
+/// The style of a `windowsIn` or `windowsOut` animation. The rules are those of
+/// Hyprland's `WindowAnimationController`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WindowStyle {
+    /// `popin 80%`: grows from that part of its size.
+    Pop(f32),
+    /// `gnomed`: unfolds from its middle line.
+    Gnomed,
+    /// `slide`, `slide left`: comes from a side, else from the nearest one.
+    Slide(Option<Side>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Side {
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+impl Default for WindowStyle {
+    /// An animation without a style grows from a dot.
+    fn default() -> Self {
+        Self::Pop(0.0)
+    }
+}
+
+impl WindowStyle {
+    /// For dotfiles that don't set the animation at all.
+    pub const UNSET: Self = Self::Pop(0.87);
+
+    pub fn parse(style: &str) -> Option<Self> {
+        let style = style.to_ascii_lowercase();
+        let mut words = style.split_whitespace();
+        Some(match (words.next(), words.next()) {
+            (None, _) => Self::default(),
+            (Some("popin"), None) => Self::Pop(0.0),
+            (Some("popin"), Some(size)) => {
+                let percent: f32 = size.strip_suffix('%')?.parse().ok()?;
+                Self::Pop(percent.clamp(0.0, 100.0) / 100.0)
+            }
+            (Some("gnome" | "gnomed"), _) => Self::Gnomed,
+            (Some("slide"), side) => Self::Slide(match side {
+                None => None,
+                Some("bottom") => Some(Side::Bottom),
+                Some("left") => Some(Side::Left),
+                Some("right") => Some(Side::Right),
+                Some(_) => Some(Side::Top),
+            }),
+            _ => return None,
+        })
+    }
+
+    /// Where a window that belongs at `home` comes from, or leaves to.
+    pub fn away(self, home: Rect, monitor: Rect) -> Rect {
+        let (width, height) = (home.width(), home.height());
+        let (x, y) = (home.left + width / 2, home.top + height / 2);
+        let around = |w: i32, h: i32| {
+            let (left, top) = (x - w / 2, y - h / 2);
+            Rect::new(left, top, left + w, top + h)
+        };
+        let side = match self {
+            Self::Pop(part) => {
+                let size = |full: i32| ((full as f32 * part).round() as i32).max(5.min(full));
+                return around(size(width), size(height));
+            }
+            Self::Gnomed => return around(width, 0),
+            Self::Slide(Some(side)) => side,
+            Self::Slide(None) => [
+                (monitor.bottom - y, Side::Bottom),
+                (x - monitor.left, Side::Left),
+                (monitor.right - x, Side::Right),
+                (y - monitor.top, Side::Top),
+            ]
+            .into_iter()
+            .min_by_key(|(distance, _)| *distance)
+            .map_or(Side::Top, |(_, side)| side),
+        };
+        let (left, top) = match side {
+            Side::Top => (home.left, monitor.top - height),
+            Side::Bottom => (home.left, monitor.bottom),
+            Side::Left => (home.left - width, home.top),
+            Side::Right => (home.left + width, home.top),
+        };
+        Rect::new(left, top, left + width, top + height)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_styles_start_where_hyprland_starts_them() {
+        let monitor = Rect::new(0, 0, 1000, 800);
+        let home = Rect::new(600, 300, 800, 400);
+        let from = |style| WindowStyle::parse(style).unwrap().away(home, monitor);
+        assert_eq!(from("popin 50%"), Rect::new(650, 325, 750, 375));
+        assert_eq!(from("").width(), 5, "a dot, but never nothing");
+        assert_eq!(from("gnomed"), Rect::new(600, 350, 800, 350));
+        assert_eq!(from("slide"), Rect::new(800, 300, 1000, 400), "nearest");
+        assert_eq!(from("slide bottom"), Rect::new(600, 800, 800, 900));
+        let mut a = Animations::default();
+        assert!(a.add_animation("windowsIn, 1, 5, default, wobble").is_err());
+        assert!(
+            a.add_animation("windowsIn, 1, 5, default, popin x")
+                .is_err()
+        );
+    }
 
     #[test]
     fn leaves_follow_their_parents_and_bad_lines_are_reported() {

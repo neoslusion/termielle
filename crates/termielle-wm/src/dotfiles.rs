@@ -791,7 +791,8 @@ fn noted(result: Result<(), String>, val: &str, notes: &mut Vec<String>) -> Opti
     Some((Group::Unknown, reason))
 }
 
-/// `animation` lines are all kept, but only the workspace slide plays them.
+/// `animation` lines are all kept, but only those of workspaces and
+/// windows play.
 fn unplayed_animation(val: &str) -> Option<Skip> {
     let mut parts = val.split(',').map(str::trim);
     let leaf = parts.next()?.to_ascii_lowercase();
@@ -800,12 +801,22 @@ fn unplayed_animation(val: &str) -> Option<Skip> {
     if off
         || matches!(
             leaf.as_str(),
-            "global" | "workspaces" | "workspacesin" | "workspacesout"
+            "global"
+                | "workspaces"
+                | "workspacesin"
+                | "workspacesout"
+                | "windows"
+                | "windowsin"
+                | "windowsout"
+                | "windowsmove"
+                | "fade"
+                | "fadein"
+                | "fadeout"
         )
     {
         return None;
     }
-    let reason = "only workspace animations play so far".to_owned();
+    let reason = "only workspace and window animations play so far".to_owned();
     Some((Group::Yet, reason))
 }
 
@@ -3229,7 +3240,7 @@ decoration {
     }
 }
 animation = workspaces, 1, 5, default
-animation = windows, 1, 5, default
+animation = layers, 1, 5, default
 bind = $mod, H, movefocus, l
 bind = $mod, H, layoutmsg, swapprev
 bind = $mod, H, exec, wpctl status

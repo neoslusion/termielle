@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use termielle_motion::{CubicBezier, Spring, Timing, Track, current_motion};
 use termielle_wm::animation::{Animations, Curve, WorkspaceStyle};
 use termielle_wm::geometry::Rect;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
     DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmRegisterThumbnail, DwmSetWindowAttribute,
@@ -31,15 +31,17 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GWL_EXSTYLE,
-    GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, MA_NOACTIVATE, MSG, PM_REMOVE,
-    PeekMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, WM_MOUSEACTIVATE,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetLayeredWindowAttributes, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW,
+    RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos,
+    WINDOW_EX_STYLE, WM_MOUSEACTIVATE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
 const SLIDE_CLASS: PCWSTR = w!("TermielleWorkspaceSlide");
 /// How long the window manager waits for the cover before switching without it.
-const COVER_WAIT: Duration = Duration::from_millis(120);
+pub(super) const COVER_WAIT: Duration = Duration::from_millis(120);
 /// How long the cover waits for the old windows to hide before it goes anyway.
 const HIDE_WAIT: Duration = Duration::from_millis(200);
 
@@ -96,10 +98,7 @@ impl Slider {
         let spawned = std::thread::Builder::new()
             .name("termielle-slide".to_owned())
             .spawn(move || {
-                let mut done = Settled {
-                    id: Some(switch.id),
-                    notify: settled,
-                };
+                let mut done = Settled::new(switch.id, settled);
                 if let Err(error) = run(&rx, (switch, ready), &mut done) {
                     crate::runtime::log_window_error(
                         crate::log::LogEvent::DrawFailed,
@@ -117,12 +116,19 @@ impl Slider {
 
 /// Reports the latest switch as settled, once, also when the thread unwinds: the
 /// old workspace's windows would otherwise stay on screen.
-struct Settled<F: Fn(usize)> {
-    id: Option<usize>,
+pub(super) struct Settled<F: Fn(usize)> {
+    pub(super) id: Option<usize>,
     notify: F,
 }
 
 impl<F: Fn(usize)> Settled<F> {
+    pub(super) fn new(id: usize, notify: F) -> Self {
+        Self {
+            id: Some(id),
+            notify,
+        }
+    }
+
     fn report(&mut self) {
         if let Some(id) = self.id.take() {
             (self.notify)(id);
@@ -136,6 +142,25 @@ impl<F: Fn(usize)> Drop for Settled<F> {
     }
 }
 
+/// How the dotfiles want `leaf` to move, or our own spring if they set
+/// nothing. `None` jumps.
+pub(super) fn timing(settings: &Animations, leaf: &str) -> Option<Timing> {
+    let Some((animation, curve)) = settings.get(leaf) else {
+        return current_motion().retreat().map(Timing::Spring);
+    };
+    animation.enabled.then(|| match curve {
+        Curve::Bezier(points) => Timing::Curve(CubicBezier::new(points), animation.duration()),
+        Curve::Spring {
+            mass,
+            stiffness,
+            damping,
+        } => Timing::Spring(Spring::new(
+            (stiffness / mass).sqrt(),
+            damping / (2.0 * (stiffness * mass).sqrt()),
+        )),
+    })
+}
+
 /// How one side of a switch moves.
 #[derive(Clone, Copy)]
 pub(super) struct PageMotion {
@@ -147,26 +172,12 @@ pub(super) struct PageMotion {
 impl PageMotion {
     /// What the dotfiles set for `leaf`, or our own spring if they set nothing.
     pub(super) fn from_settings(settings: &Animations, leaf: &str) -> Self {
-        let Some((animation, curve)) = settings.get(leaf) else {
-            return Self {
-                timing: current_motion().retreat().map(Timing::Spring),
-                style: WorkspaceStyle::default(),
-            };
-        };
-        let timing = match curve {
-            Curve::Bezier(points) => Timing::Curve(CubicBezier::new(points), animation.duration()),
-            Curve::Spring {
-                mass,
-                stiffness,
-                damping,
-            } => Timing::Spring(Spring::new(
-                (stiffness / mass).sqrt(),
-                damping / (2.0 * (stiffness * mass).sqrt()),
-            )),
-        };
         Self {
-            timing: animation.enabled.then_some(timing),
-            style: WorkspaceStyle::parse(&animation.style).unwrap_or_default(),
+            timing: timing(settings, leaf),
+            style: settings
+                .get(leaf)
+                .and_then(|(animation, _)| WorkspaceStyle::parse(&animation.style))
+                .unwrap_or_default(),
         }
     }
 
@@ -275,13 +286,47 @@ impl Strip {
     }
 }
 
-struct Picture {
-    source: HWND,
+pub(super) struct Picture {
+    pub(super) source: HWND,
     thumb: isize,
     /// The workspace it slides with; `None` stands still (the desktop, pinned
     /// and unmanaged windows).
     page: Option<u8>,
     drawn: Option<(RECT, u8)>,
+}
+
+impl Picture {
+    /// Draws it at `place` on the cover. A thumbnail ignores how see-through
+    /// its window is, so that is added here.
+    pub(super) fn put(&mut self, place: RECT, opacity: u8) {
+        let own = window_alpha(self.source);
+        let opacity = (u16::from(opacity) * u16::from(own) / 255) as u8;
+        if self.drawn == Some((place, opacity)) {
+            return;
+        }
+        let properties = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
+            rcDestination: place,
+            opacity,
+            fVisible: true.into(),
+            ..Default::default()
+        };
+        if unsafe { DwmUpdateThumbnailProperties(self.thumb, &properties) }.is_ok() {
+            self.drawn = Some((place, opacity));
+        }
+    }
+}
+
+fn window_alpha(hwnd: HWND) -> u8 {
+    let mut alpha = u8::MAX;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+    let read =
+        unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) };
+    if read.is_ok() && flags.contains(LWA_ALPHA) {
+        alpha
+    } else {
+        u8::MAX
+    }
 }
 
 impl Drop for Picture {
@@ -292,11 +337,11 @@ impl Drop for Picture {
     }
 }
 
-struct Cover {
+pub(super) struct Cover {
     hwnd: HWND,
-    area: Rect,
+    pub(super) area: Rect,
     /// Bottom first: DWM draws later thumbnails over earlier ones.
-    pictures: Vec<Picture>,
+    pub(super) pictures: Vec<Picture>,
     /// Hidden windows, whose picture has to wait until they show.
     waiting: Vec<(HWND, u8)>,
 }
@@ -311,7 +356,13 @@ impl Drop for Cover {
 }
 
 impl Cover {
-    fn new(area: Rect) -> windows::core::Result<Self> {
+    /// With `click_through`, the mouse reaches the windows underneath.
+    pub(super) fn new(area: Rect, click_through: bool) -> windows::core::Result<Self> {
+        let through = if click_through {
+            WS_EX_LAYERED | WS_EX_TRANSPARENT
+        } else {
+            WINDOW_EX_STYLE(0)
+        };
         let hwnd = unsafe {
             let instance: HINSTANCE = GetModuleHandleW(None)?.into();
             let wc = WNDCLASSW {
@@ -322,7 +373,7 @@ impl Cover {
             };
             let _ = RegisterClassW(&wc);
             CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | through,
                 SLIDE_CLASS,
                 w!(""),
                 WS_POPUP,
@@ -336,17 +387,22 @@ impl Cover {
                 None,
             )?
         };
-        crate::win_util::mark_shell_overlay(hwnd);
-        set_transitions(hwnd, false);
-        Ok(Self {
+        let cover = Self {
             hwnd,
             area,
             pictures: Vec::new(),
             waiting: Vec::new(),
-        })
+        };
+        crate::win_util::mark_shell_overlay(hwnd);
+        set_transitions(hwnd, false);
+        if click_through {
+            // A layered window stays invisible until this is set.
+            unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), u8::MAX, LWA_ALPHA)? };
+        }
+        Ok(cover)
     }
 
-    fn add(&mut self, source: HWND, page: Option<u8>) {
+    pub(super) fn add(&mut self, source: HWND, page: Option<u8>) {
         if self.pictures.iter().any(|p| p.source == source) {
             return;
         }
@@ -360,9 +416,9 @@ impl Cover {
         }
     }
 
-    /// Pictures everything shown on the monitor, and shows the cover over the
-    /// app windows but under the bar, the frame and other topmost windows.
-    fn show(&mut self, switch: &Switch) -> windows::core::Result<()> {
+    /// The shown windows the cover goes over, bottom first, and the lowest one
+    /// it stays under: the bar, the frame and other topmost windows.
+    pub(super) fn windows(&self) -> windows::core::Result<(Vec<HWND>, Option<HWND>)> {
         let mut windows: Vec<HWND> = Vec::new();
         unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
             unsafe { &mut *(lparam.0 as *mut Vec<HWND>) }.push(hwnd);
@@ -376,9 +432,32 @@ impl Cover {
                 && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
                 && !super::is_dwm_cloaked(hwnd)
         });
-        let topmost =
-            |hwnd: HWND| unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 } & WS_EX_TOPMOST.0 != 0;
-        for &hwnd in windows.iter().rev().filter(|&&hwnd| !topmost(hwnd)) {
+        let lowest_topmost = windows.iter().copied().rfind(|&hwnd| is_topmost(hwnd));
+        windows.retain(|&hwnd| !is_topmost(hwnd));
+        windows.reverse();
+        Ok((windows, lowest_topmost))
+    }
+
+    /// Shows the cover, under `above`, once its pictures are drawn.
+    pub(super) fn raise(&self, above: Option<HWND>) -> windows::core::Result<()> {
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                above,
+                self.area.left,
+                self.area.top,
+                self.area.width(),
+                self.area.height(),
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )?;
+            DwmFlush()
+        }
+    }
+
+    /// Pictures everything shown on the monitor, and shows the cover.
+    fn show(&mut self, switch: &Switch) -> windows::core::Result<()> {
+        let (under, above) = self.windows()?;
+        for hwnd in under {
             let id = hwnd.0 as isize;
             if !switch.incoming.contains(&id)
                 && super::current_visible_rect(hwnd).is_some_and(|r| overlaps(r, self.area))
@@ -391,19 +470,7 @@ impl Cover {
             &Strip::new(switch.from, switch.motion_out.style),
             Instant::now(),
         );
-        let lowest_topmost = windows.iter().copied().rfind(|&hwnd| topmost(hwnd));
-        unsafe {
-            SetWindowPos(
-                self.hwnd,
-                lowest_topmost,
-                self.area.left,
-                self.area.top,
-                self.area.width(),
-                self.area.height(),
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            )?;
-            DwmFlush()
-        }
+        self.raise(above)
     }
 
     /// Puts every picture where its real window is, moved along with its page.
@@ -438,19 +505,7 @@ impl Cover {
                 right: real.right - self.area.left + x,
                 bottom: real.bottom - self.area.top + y,
             };
-            if picture.drawn == Some((place, opacity)) {
-                continue;
-            }
-            let properties = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-                rcDestination: place,
-                opacity,
-                fVisible: true.into(),
-                ..Default::default()
-            };
-            if unsafe { DwmUpdateThumbnailProperties(picture.thumb, &properties) }.is_ok() {
-                picture.drawn = Some((place, opacity));
-            }
+            picture.put(place, opacity);
         }
     }
 
@@ -469,7 +524,7 @@ fn run<F: Fn(usize)>(
     unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let mut cover = Cover::new(first.0.area)?;
+    let mut cover = Cover::new(first.0.area, false)?;
     cover.show(&first.0)?;
     let mut strip = Strip::new(first.0.from, first.0.motion_out.style);
     let mut current = first.0.to;
@@ -515,18 +570,27 @@ fn run<F: Fn(usize)>(
             }
         }
 
-        unsafe {
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                DispatchMessageW(&msg);
-            }
-            DwmFlush()?;
-        }
+        pump();
+        unsafe { DwmFlush()? };
     }
     Ok(())
 }
 
-fn overlaps(a: Rect, b: Rect) -> bool {
+/// Handles the messages waiting for this thread's windows.
+pub(super) fn pump() {
+    let mut msg = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+pub(super) fn is_topmost(hwnd: HWND) -> bool {
+    unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
+}
+
+pub(super) fn overlaps(a: Rect, b: Rect) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
