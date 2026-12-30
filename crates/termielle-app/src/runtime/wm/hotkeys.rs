@@ -364,6 +364,8 @@ struct HookMatcher {
     table: HotkeyTable,
     /// Virtual keys whose `KEYDOWN` we swallowed so we suppress auto-repeat and swallow `KEYUP`.
     swallowed_vks: HashSet<u32>,
+    /// The key that holds a mouse drag; letting go of it ends the drag.
+    drag_vk: Option<u32>,
     super_tap_armed: bool,
     super_tap_interrupted: bool,
     /// True when Windows refused `SendInput` at Win-down (e.g. a game blocks
@@ -467,6 +469,13 @@ impl HookMatcher {
         }
         if !is_down {
             if self.swallowed_vks.remove(&vk) {
+                if self.drag_vk == Some(vk) {
+                    self.drag_vk = None;
+                    return HookDecision::Fire {
+                        cmd: WmCommand::ReleaseDrag,
+                        mask_menu: false,
+                    };
+                }
                 return HookDecision::SwallowOnly;
             }
             return HookDecision::PassThrough;
@@ -490,6 +499,9 @@ impl HookMatcher {
                 return HookDecision::SwallowOnly;
             }
             self.swallowed_vks.insert(vk);
+            if matches!(cmd, WmCommand::HoldDrag { .. }) {
+                self.drag_vk = Some(vk);
+            }
             return HookDecision::Fire {
                 cmd,
                 mask_menu: !self.win_hidden && effective_mods.needs_menu_mask(),
@@ -786,6 +798,35 @@ mod tests {
         // 4. Subsequent normal keypress passes straight through.
         let normal = matcher.on_key_event(true, u32::from(b'1'), ModMask::NONE, 0, false);
         assert!(matches!(normal, HookDecision::PassThrough));
+    }
+
+    #[test]
+    fn a_held_drag_ends_when_its_key_goes_up() {
+        let mut table = HotkeyTable::default();
+        let vk = u32::from(b'Z');
+        let mods = ModMask::WIN;
+        let hold = WmCommand::HoldDrag { resize: false };
+        table.binds.insert(ChordKey { mods, vk }, hold);
+        let mut matcher = HookMatcher::default();
+        matcher.set_table(table);
+        let mut press = |down, mods| matcher.on_key_event(down, vk, mods, 0, false);
+        assert!(matches!(
+            press(true, mods),
+            HookDecision::Fire {
+                cmd: WmCommand::HoldDrag { .. },
+                ..
+            }
+        ));
+        assert!(matches!(press(true, mods), HookDecision::SwallowOnly));
+        // Super may go up first.
+        assert!(matches!(
+            press(false, ModMask::NONE),
+            HookDecision::Fire {
+                cmd: WmCommand::ReleaseDrag,
+                ..
+            }
+        ));
+        assert!(matches!(press(false, mods), HookDecision::PassThrough));
     }
 
     #[test]

@@ -56,6 +56,11 @@ pub enum BindAction {
     CenterWindow,
     /// `resizeactive exact W% H%`: a floating window's share of its monitor.
     ResizeExact(u8, u8),
+    /// `bindm` on a key: while it's held, the mouse moves or resizes the window
+    /// under it.
+    HoldDrag {
+        resize: bool,
+    },
     /// `pin`: keeps the focused floating window on every workspace.
     Pin,
     ToggleSpecialWorkspace(String),
@@ -2255,6 +2260,8 @@ struct BindFlags {
     repeat: bool,
     /// `d`: a description comes before the dispatcher.
     described: bool,
+    /// `m`: the key is held while the mouse moves the window.
+    mouse: bool,
 }
 
 impl BindFlags {
@@ -2269,6 +2276,7 @@ impl BindFlags {
                 // Hyprland's other flags (locked, release, non-consuming...)
                 // don't change what the bind does here.
                 'l' | 'r' | 'o' | 'n' | 't' | 'i' | 's' | 'p' | 'c' | 'g' | 'u' => {}
+                'm' => flags.mouse = true,
                 _ => return None,
             }
         }
@@ -2293,7 +2301,7 @@ fn parse_hypr_bind(
         return Ok(None);
     }
     let Some(flags) = flags else {
-        return Err(yet("only the built-in mouse drags work so far"));
+        return Err(yet("Termielle doesn't know this kind of bind"));
     };
     let mut parts = val
         .splitn(if flags.described { 5 } else { 4 }, ',')
@@ -2327,7 +2335,12 @@ fn parse_hypr_bind(
         let why = "Windows keeps this shortcut for itself";
         return Err((Group::Windows, why.to_owned()));
     }
-    let Some(action) = parse_dispatcher(&dispatcher, arg) else {
+    let action = match dispatcher.as_str() {
+        "movewindow" if flags.mouse => Some(BindAction::HoldDrag { resize: false }),
+        "resizewindow" if flags.mouse => Some(BindAction::HoldDrag { resize: true }),
+        _ => parse_dispatcher(&dispatcher, arg),
+    };
+    let Some(action) = action else {
         return Err(match dispatcher.as_str() {
             "exec" | "execr" if arg.contains("caelestia emoji") => {
                 let why = "Win+. opens the Windows emoji panel instead";
@@ -3605,6 +3618,12 @@ bindx = SUPER, X, exec, foot
             (BindAction::Exec("foot".into()), false)
         );
         assert!(find("mouse:272").is_none() && find("X").is_none());
+
+        let held = "bindm = SUPER, Z, movewindow\nbindm = SUPER, X, resizewindow";
+        let binds = parse_hyprland_str(held, ImportOptions::default()).keybinds;
+        let actions: Vec<_> = binds.into_iter().map(|b| b.action).collect();
+        let hold = |resize| BindAction::HoldDrag { resize };
+        assert_eq!(actions, [hold(false), hold(true)]);
     }
 
     #[test]

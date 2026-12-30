@@ -42,6 +42,7 @@ use termielle_wm::rules::{WindowAlphas, WindowDescriptor};
 use termielle_wm::snapshot::{
     ClientInfo, LayoutMode, MonitorId, MonitorSnapshot, WindowId, WmSnapshot,
 };
+use termielle_wm::tree::Corner;
 use termielle_wm::{MonitorWorkArea, WindowManager};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -155,8 +156,14 @@ pub(crate) enum WmCommand {
     },
     MouseDropResize {
         window: WindowId,
-        dx: i32,
+        by: (i32, i32),
+        corner: Corner,
     },
+    /// Starts a drag that lasts until `ReleaseDrag`.
+    HoldDrag {
+        resize: bool,
+    },
+    ReleaseDrag,
     Retile,
     Reconfigure(Box<WmConfig>),
     RefreshTheme,
@@ -1143,7 +1150,15 @@ impl WmRuntime {
                 }
                 changed || !floating
             }
-            WmCommand::MouseDropResize { window, dx } => {
+            WmCommand::HoldDrag { resize } => {
+                mouse::hold_drag(resize);
+                false
+            }
+            WmCommand::ReleaseDrag => {
+                mouse::release_held_drag();
+                false
+            }
+            WmCommand::MouseDropResize { window, by, corner } => {
                 if self.wm.is_floating(window) {
                     if let Some(r) = current_visible_rect(HWND(window.0 as *mut c_void)) {
                         self.wm.record_float_rect(window, r);
@@ -1152,10 +1167,8 @@ impl WmRuntime {
                     false
                 } else {
                     let _ = self.wm.set_focused(window);
-                    let delta = (dx as f32 / 1400.0).clamp(-0.25, 0.25);
-                    if delta.abs() > 0.01 {
-                        self.wm.resize_focused(delta);
-                    }
+                    self.wm.resize_tile(window, by, corner);
+                    // Laid out again either way, so it snaps back into place.
                     true
                 }
             }
@@ -1971,6 +1984,7 @@ pub(super) fn bind_action_to_cmd(action: &BindAction) -> WmCommand {
         },
         BindAction::CenterWindow => WmCommand::CenterWindow,
         BindAction::ResizeExact(w, h) => WmCommand::ResizeExact(*w, *h),
+        BindAction::HoldDrag { resize } => WmCommand::HoldDrag { resize: *resize },
         BindAction::Pin => WmCommand::Pin,
         BindAction::ToggleSpecialWorkspace(name) => WmCommand::ToggleSpecialWorkspace(name.clone()),
         BindAction::MoveToSpecialWorkspace(name) => WmCommand::MoveToSpecialWorkspace(name.clone()),

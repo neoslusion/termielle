@@ -87,7 +87,7 @@ dwindle:force_split
 dwindle:permanent_direction_override
 dwindle:precise_mouse_move
 dwindle:preserve_split =1
-dwindle:smart_resizing
+dwindle:smart_resizing =1
 dwindle:smart_split =0
 dwindle:special_scale_factor
 dwindle:split_bias

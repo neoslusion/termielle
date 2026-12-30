@@ -3,6 +3,13 @@
 use crate::geometry::{Rect, SplitAxis};
 use crate::snapshot::{LayoutMode, WindowId, WindowPlacement};
 
+/// The corner of a window that a resize grabs: right and bottom unless set.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Corner {
+    pub left: bool,
+    pub top: bool,
+}
+
 /// A node in a binary space partition (BSP) tiling tree.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BspNode {
@@ -237,6 +244,117 @@ impl BspNode {
         }
     }
 
+    /// Moves the edges at the grabbed corner of `target` by `(dx, dy)`, as
+    /// Hyprland's `smart_resizing` does: every other edge of the window stays
+    /// where it is. An edge on the border of `bounds` can't move, so there the
+    /// nearest edge on the other side does.
+    pub fn drag_corner(
+        &mut self,
+        target: WindowId,
+        bounds: Rect,
+        gap: i32,
+        (dx, dy): (i32, i32),
+        corner: Corner,
+    ) -> bool {
+        let mut path = Vec::new();
+        if !self.path_to(target, &mut path) {
+            return false;
+        }
+        let x = self.drag_edge(&path, bounds, gap, SplitAxis::Horizontal, dx, corner.left);
+        let y = self.drag_edge(&path, bounds, gap, SplitAxis::Vertical, dy, corner.top);
+        x || y
+    }
+
+    /// The turns from this node down to `target`: true for the second child.
+    fn path_to(&self, target: WindowId, path: &mut Vec<bool>) -> bool {
+        match self {
+            Self::Leaf(id) => *id == target,
+            Self::Split { first, second, .. } => {
+                for (child, is_second) in [(first, false), (second, true)] {
+                    path.push(is_second);
+                    if child.path_to(target, path) {
+                        return true;
+                    }
+                    path.pop();
+                }
+                false
+            }
+        }
+    }
+
+    fn drag_edge(
+        &mut self,
+        path: &[bool],
+        bounds: Rect,
+        gap: i32,
+        along: SplitAxis,
+        by: i32,
+        start: bool,
+    ) -> bool {
+        // The splits along this axis: depth and where the first half ends.
+        let mut splits = Vec::new();
+        let (mut node, mut rect) = (&*self, bounds);
+        for (depth, &is_second) in path.iter().enumerate() {
+            let Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } = node
+            else {
+                break;
+            };
+            let (r1, r2) = rect.split(*axis, *ratio, gap);
+            if *axis == along {
+                splits.push((
+                    depth,
+                    if along == SplitAxis::Horizontal {
+                        r1.right
+                    } else {
+                        r1.bottom
+                    },
+                ));
+            }
+            (node, rect) = if is_second { (second, r2) } else { (first, r1) };
+        }
+        if by == 0 || splits.is_empty() {
+            return false;
+        }
+        let grabbed = splits
+            .iter()
+            .rposition(|&(depth, _)| path[depth] == start)
+            .unwrap_or(splits.len() - 1);
+        for (i, &(depth, edge)) in splits.iter().enumerate().skip(grabbed) {
+            let to = if i == grabbed { edge + by } else { edge };
+            self.set_edge(&path[..depth], bounds, gap, to);
+        }
+        true
+    }
+
+    /// Puts the end of the first half of the split at `path` at `edge`.
+    fn set_edge(&mut self, path: &[bool], bounds: Rect, gap: i32, edge: i32) {
+        let Self::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return;
+        };
+        if let Some((&is_second, rest)) = path.split_first() {
+            let (r1, r2) = bounds.split(*axis, *ratio, gap);
+            let (child, rect) = if is_second { (second, r2) } else { (first, r1) };
+            return child.set_edge(rest, rect, gap, edge);
+        }
+        let (start, length) = match axis {
+            SplitAxis::Horizontal => (bounds.left, bounds.width()),
+            SplitAxis::Vertical => (bounds.top, bounds.height()),
+        };
+        let usable = (length - gap.max(0)).max(2);
+        *ratio = ((edge - start) as f32 / usable as f32).clamp(0.1, 0.9);
+    }
+
     /// Computes final tiled rects for every leaf in the BSP tree.
     pub fn solve(&self, bounds: Rect, gap: i32, out: &mut Vec<WindowPlacement>) {
         match self {
@@ -337,4 +455,43 @@ pub fn solve_workspace_layout(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dragging_a_corner_leaves_the_other_edges_in_place() {
+        let split = |axis, first, second| BspNode::Split {
+            axis,
+            ratio: 0.5,
+            first: Box::new(first),
+            second: Box::new(second),
+        };
+        let leaf = |id| BspNode::Leaf(WindowId(id));
+        // 1 | 2 | 3, with 4 below 3.
+        let right = split(SplitAxis::Vertical, leaf(3), leaf(4));
+        let columns = split(SplitAxis::Horizontal, leaf(2), right);
+        let start = split(SplitAxis::Horizontal, leaf(1), columns);
+        let bounds = Rect::new(0, 0, 1010, 810);
+        // Where columns 1 and 2 end, and where 3 ends.
+        let drag = |window, by, left, top| {
+            let mut tree = start.clone();
+            tree.drag_corner(WindowId(window), bounds, 10, by, Corner { left, top });
+            let mut out = Vec::new();
+            tree.solve(bounds, 10, &mut out);
+            [out[0].rect.right, out[1].rect.right, out[2].rect.bottom]
+        };
+        assert_eq!(drag(1, (0, 0), false, false), [500, 755, 400]);
+        assert_eq!(drag(2, (-100, 50), true, true), [400, 755, 400], "left");
+        assert_eq!(drag(2, (50, 0), false, false), [500, 805, 400], "right");
+        assert_eq!(
+            drag(1, (30, 0), true, false),
+            [530, 770, 400],
+            "screen edge"
+        );
+        assert_eq!(drag(4, (-20, 60), true, true), [500, 735, 460], "both ways");
+        assert_eq!(drag(3, (0, 60), true, false), [500, 755, 460]);
+    }
 }

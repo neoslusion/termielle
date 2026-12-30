@@ -420,6 +420,8 @@ fn bind_line(key: &str, dsp: &str, args: &Value, repeat: bool) -> Option<String>
             let maximized = field(args, "mode").as_deref() == Some("maximized");
             ("fullscreen", if maximized { "1" } else { "0" }.to_owned())
         }
+        "window.drag" => ("movewindow", String::new()),
+        "window.resize" if args.is_nil() => ("resizewindow", String::new()),
         "window.close" => ("killactive", String::new()),
         "window.pin" => ("pin", String::new()),
         "window.center" => ("centerwindow", String::new()),
@@ -430,7 +432,11 @@ fn bind_line(key: &str, dsp: &str, args: &Value, repeat: bool) -> Option<String>
         "workspace.toggle_special" => ("togglespecialworkspace", text().unwrap_or_default()),
         _ => return None,
     };
-    let flag = if repeat { "e" } else { "" };
+    let flag = match name {
+        "movewindow" | "resizewindow" if arg.is_empty() => "m",
+        _ if repeat => "e",
+        _ => "",
+    };
     Some(format!(
         "bind{flag} = {}, {key}, {name}, {arg}",
         mods.join(" ")

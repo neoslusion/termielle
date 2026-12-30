@@ -26,7 +26,7 @@ use snapshot::{
     ClientInfo, LayoutMode, LayoutPlan, MonitorId, MonitorSnapshot, WindowId, WindowPlacement,
     WmSnapshot, WorkspaceInfo,
 };
-use tree::{BspNode, solve_workspace_layout};
+use tree::{BspNode, Corner, solve_workspace_layout};
 
 /// Numbered workspaces: ten of Caelestia's groups of ten.
 pub const MAX_WORKSPACES: u8 = 100;
@@ -1374,6 +1374,28 @@ impl WindowManager {
                     .as_mut()
                     .is_some_and(|tree| tree.resize_parent(focused, delta))
             }
+            LayoutMode::Monocle => false,
+        }
+    }
+
+    /// Resizes a tiled window whose `corner` was dragged by `(dx, dy)`.
+    pub fn resize_tile(&mut self, window: WindowId, by: (i32, i32), corner: Corner) -> bool {
+        let Some(&ws_id) = self.window_workspace.get(&window) else {
+            return false;
+        };
+        let area = self.workspace_work_area(ws_id);
+        let (gaps_in, gaps_out) = self.workspace_gaps(ws_id);
+        let ws = self.workspace_mut(ws_id);
+        match ws.layout {
+            LayoutMode::Master => {
+                let next = ws.master_ratio + by.0 as f32 / area.width().max(1) as f32;
+                ws.master_ratio = next.clamp(0.2, 0.8);
+                by.0 != 0
+            }
+            LayoutMode::Dwindle => ws.tree.as_mut().is_some_and(|tree| {
+                let bounds = area.inset(gaps_out.max(0));
+                tree.drag_corner(window, bounds, gaps_in.max(0), by, corner)
+            }),
             LayoutMode::Monocle => false,
         }
     }

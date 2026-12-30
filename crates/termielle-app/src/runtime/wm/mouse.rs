@@ -8,13 +8,14 @@ use std::cell::{Cell, RefCell};
 
 use termielle_wm::dotfiles::Keybind;
 use termielle_wm::snapshot::WindowId;
+use termielle_wm::tree::Corner;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GA_ROOT, GetAncestor, GetWindowRect, HC_ACTION, HHOOK, MSLLHOOKSTRUCT,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    CallNextHookEx, GA_ROOT, GetAncestor, GetCursorPos, GetWindowRect, HC_ACTION, HHOOK,
+    MSLLHOOKSTRUCT, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
     SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WindowFromPoint,
 };
@@ -34,6 +35,93 @@ struct ActiveDrag {
     hwnd: HWND,
     start_cursor: POINT,
     start_rect: RECT,
+    corner: Corner,
+    /// Held by a key (`bindm = Super, Z, movewindow`), not a mouse button.
+    by_key: bool,
+}
+
+impl ActiveDrag {
+    /// Grabs the managed window under the cursor, by its nearest corner.
+    fn begin(kind: DragKind, pt: POINT, by_key: bool) -> Option<Self> {
+        let (hwnd, rect) = target_root_window(pt)?;
+        Some(Self {
+            kind,
+            hwnd,
+            start_cursor: pt,
+            start_rect: rect,
+            corner: Corner {
+                left: pt.x < (rect.left + rect.right) / 2,
+                top: pt.y < (rect.top + rect.bottom) / 2,
+            },
+            by_key,
+        })
+    }
+
+    /// Where the window goes with the cursor at `pt`: x, y, width and height.
+    fn resized(&self, pt: POINT) -> (i32, i32, i32, i32) {
+        let r = self.start_rect;
+        let dx = pt.x - self.start_cursor.x;
+        let dy = pt.y - self.start_cursor.y;
+        let w = (r.right - r.left + if self.corner.left { -dx } else { dx }).max(240);
+        let h = (r.bottom - r.top + if self.corner.top { -dy } else { dy }).max(160);
+        let x = if self.corner.left {
+            r.right - w
+        } else {
+            r.left
+        };
+        let y = if self.corner.top { r.bottom - h } else { r.top };
+        (x, y, w, h)
+    }
+
+    fn drop_at(self, pt: POINT) {
+        let window = WindowId(self.hwnd.0 as isize);
+        let _ = dispatch(match self.kind {
+            DragKind::Move => WmCommand::MouseDropMove {
+                window,
+                x: pt.x,
+                y: pt.y,
+            },
+            DragKind::Resize => WmCommand::MouseDropResize {
+                window,
+                by: (pt.x - self.start_cursor.x, pt.y - self.start_cursor.y),
+                corner: self.corner,
+            },
+        });
+    }
+}
+
+/// Ends the running drag if it is one of these, and drops the window at `pt`.
+fn finish_drag(pt: POINT, wanted: impl Fn(&ActiveDrag) -> bool) -> bool {
+    let drag = DRAG_STATE.with(|c| c.borrow_mut().take_if(|d| wanted(d)));
+    let finished = drag.is_some();
+    if let Some(drag) = drag {
+        drag.drop_at(pt);
+    }
+    finished
+}
+
+/// Starts moving or resizing the window under the cursor until
+/// [`release_held_drag`]. Runs on the thread of the mouse hook.
+pub(super) fn hold_drag(resize: bool) {
+    let mut pt = POINT::default();
+    if !MOUSE_ENABLED.with(|c| *c.borrow()) || unsafe { GetCursorPos(&raw mut pt) }.is_err() {
+        return;
+    }
+    let kind = if resize {
+        DragKind::Resize
+    } else {
+        DragKind::Move
+    };
+    // A drag whose key-up got lost ends here.
+    finish_drag(pt, |_| true);
+    DRAG_STATE.with(|c| *c.borrow_mut() = ActiveDrag::begin(kind, pt, true));
+}
+
+pub(super) fn release_held_drag() {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&raw mut pt) }.is_ok() {
+        finish_drag(pt, |d| d.by_key);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -178,20 +266,14 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN if drag_modifier_held() => {
             super::hotkeys::notify_super_interrupted();
-            if let Some((hwnd, start_rect)) = target_root_window(pt) {
-                let kind = if msg == WM_LBUTTONDOWN {
-                    DragKind::Move
-                } else {
-                    DragKind::Resize
-                };
-                DRAG_STATE.with(|cell| {
-                    *cell.borrow_mut() = Some(ActiveDrag {
-                        kind,
-                        hwnd,
-                        start_cursor: pt,
-                        start_rect,
-                    });
-                });
+            let kind = if msg == WM_LBUTTONDOWN {
+                DragKind::Move
+            } else {
+                DragKind::Resize
+            };
+            if let Some(drag) = ActiveDrag::begin(kind, pt, false) {
+                finish_drag(pt, |_| true);
+                DRAG_STATE.with(|cell| *cell.borrow_mut() = Some(drag));
                 // Prevent Start Menu / app menu activation when `Win+Alt` is released after dragging.
                 super::hotkeys::inject_menu_mask_key();
                 return LRESULT(1);
@@ -219,56 +301,27 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                         }
                     }
                     DragKind::Resize => {
-                        let nw = (drag.start_rect.right - drag.start_rect.left + dx).max(240);
-                        let nh = (drag.start_rect.bottom - drag.start_rect.top + dy).max(160);
+                        let (x, y, w, h) = drag.resized(pt);
                         unsafe {
                             let _ = SetWindowPos(
                                 drag.hwnd,
                                 None,
-                                0,
-                                0,
-                                nw,
-                                nh,
-                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                                x,
+                                y,
+                                w,
+                                h,
+                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
                             );
                         }
                     }
                 }
             }
         }
-        WM_LBUTTONUP => {
-            let finished = DRAG_STATE.with(|c| {
-                if c.borrow().is_some_and(|d| d.kind == DragKind::Move) {
-                    c.borrow_mut().take()
-                } else {
-                    None
-                }
-            });
-            if let Some(drag) = finished {
-                let _ = dispatch(WmCommand::MouseDropMove {
-                    window: WindowId(drag.hwnd.0 as isize),
-                    x: pt.x,
-                    y: pt.y,
-                });
-                return LRESULT(1);
-            }
+        WM_LBUTTONUP if finish_drag(pt, |d| !d.by_key && d.kind == DragKind::Move) => {
+            return LRESULT(1);
         }
-        WM_RBUTTONUP => {
-            let finished = DRAG_STATE.with(|c| {
-                if c.borrow().is_some_and(|d| d.kind == DragKind::Resize) {
-                    c.borrow_mut().take()
-                } else {
-                    None
-                }
-            });
-            if let Some(drag) = finished {
-                let dx = pt.x - drag.start_cursor.x;
-                let _ = dispatch(WmCommand::MouseDropResize {
-                    window: WindowId(drag.hwnd.0 as isize),
-                    dx,
-                });
-                return LRESULT(1);
-            }
+        WM_RBUTTONUP if finish_drag(pt, |d| !d.by_key && d.kind == DragKind::Resize) => {
+            return LRESULT(1);
         }
         _ => {}
     }
