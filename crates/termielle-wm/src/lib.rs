@@ -344,6 +344,17 @@ impl WindowManager {
             .copied()
     }
 
+    /// How opaque the rules and the `decoration` settings make a window.
+    pub fn window_alphas(
+        &self,
+        window: WindowId,
+        decoration: rules::WindowAlphas,
+    ) -> rules::WindowAlphas {
+        self.descriptors.get(&window).map_or([255; 3], |desc| {
+            rules::window_alphas(desc, &self.settings.rules, decoration)
+        })
+    }
+
     pub fn is_ignored(&self, window: WindowId) -> bool {
         self.ignored.contains(&window)
     }

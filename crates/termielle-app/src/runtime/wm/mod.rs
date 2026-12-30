@@ -15,10 +15,11 @@
 pub(crate) mod border;
 mod hotkeys;
 mod mouse;
+mod opacity;
 mod slide;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt as _;
 use std::path::PathBuf;
@@ -32,7 +33,7 @@ use slide::{Slider, Switch};
 use termielle_core::{IslandConfig, WmConfig};
 use termielle_wm::dotfiles::{BindAction, resolve_cross_env_command};
 use termielle_wm::geometry::{Direction, Rect};
-use termielle_wm::rules::WindowDescriptor;
+use termielle_wm::rules::{WindowAlphas, WindowDescriptor};
 use termielle_wm::snapshot::{
     ClientInfo, LayoutMode, MonitorId, MonitorSnapshot, WindowId, WmSnapshot,
 };
@@ -248,6 +249,7 @@ pub(crate) fn dispatch(cmd: WmCommand) -> bool {
 /// Replays the crash-recovery cloak journal at process startup so no window can
 /// ever stay hidden across crashes or restarts, even if WM is now turned off.
 pub(crate) fn recover_cloaked_windows() {
+    opacity::recover();
     let Some(path) = journal_path() else {
         return;
     };
@@ -530,6 +532,9 @@ struct WmRuntime {
     config: WmConfig,
     wm: WindowManager,
     cloaked: HashSet<isize>,
+    opacity: opacity::Opacity,
+    /// What the rules say about each window: matching them is slow.
+    alphas: HashMap<isize, WindowAlphas>,
     slider: Slider,
     /// Counts the slides asked for, so each has its own id.
     slide_count: usize,
@@ -554,6 +559,8 @@ impl WmRuntime {
             config,
             wm,
             cloaked: HashSet::new(),
+            opacity: opacity::Opacity::default(),
+            alphas: HashMap::new(),
             slider: Slider::default(),
             slide_count: 0,
             slide_id: 0,
@@ -1075,6 +1082,7 @@ impl WmRuntime {
                 self.config = *next;
                 self.wm.update_settings(self.config.to_tiling_settings());
                 self.wm.update_monitors(enumerate_monitors(&self.config));
+                self.alphas.clear();
                 true
             }
             WmCommand::RefreshTheme => {
@@ -1226,7 +1234,37 @@ impl WmRuntime {
         }
     }
 
-    fn sync_border(&self, border: &mut Option<ActiveBorder>) {
+    fn sync_opacity(&mut self) {
+        let focused = self.wm.focused_window();
+        let mut now = HashMap::new();
+        let mut wanted = Vec::new();
+        for id in self.wm.managed_windows().filter(|_| self.config.enabled) {
+            let alphas = self
+                .alphas
+                .get(&id.0)
+                .copied()
+                .unwrap_or_else(|| self.wm.window_alphas(id, self.config.window_opacity));
+            now.insert(id.0, alphas);
+            let [active, inactive, fullscreen] = alphas;
+            let usual = if focused == Some(id) {
+                active
+            } else {
+                inactive
+            };
+            let alpha = if usual != fullscreen && covers_its_monitor(HWND(id.0 as *mut c_void)) {
+                fullscreen
+            } else {
+                usual
+            };
+            wanted.push((id.0, alpha));
+        }
+        self.alphas = now;
+        self.opacity.sync(wanted.into_iter());
+    }
+
+    /// Brings the look of the windows, border and opacity, up to date.
+    fn sync_border(&mut self, border: &mut Option<ActiveBorder>) {
+        self.sync_opacity();
         let Some(border) = border.as_mut() else {
             return;
         };
@@ -1262,6 +1300,24 @@ impl WmRuntime {
         }
         persist_cloak_journal(&self.cloaked);
     }
+}
+
+/// Whether an app fills the screen, as games and videos do. A maximized window
+/// doesn't count, even if it is as large.
+fn covers_its_monitor(hwnd: HWND) -> bool {
+    let mut rect = RECT::default();
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let known = unsafe {
+        !IsZoomed(hwnd).as_bool()
+            && GetWindowRect(hwnd, &mut rect).is_ok()
+            && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
+                .as_bool()
+    };
+    let sides = |r: RECT| (r.left, r.top, r.right, r.bottom);
+    known && termielle_platform::desktop::covers_monitor(sides(rect), sides(info.rcMonitor))
 }
 
 /// Whether event time `a` is later than `b`; the clock wraps every 49 days.

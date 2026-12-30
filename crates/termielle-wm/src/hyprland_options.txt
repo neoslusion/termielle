@@ -5,6 +5,9 @@
 
 @used
 animations:enabled
+decoration:active_opacity
+decoration:fullscreen_opacity
+decoration:inactive_opacity
 decoration:rounding
 dwindle:default_split_ratio
 general:border_size
@@ -43,14 +46,11 @@ cursor:warp_on_change_workspace
 cursor:warp_on_monitor_change
 cursor:warp_on_toggle_special
 cursor:zoom_factor
-decoration:active_opacity
 decoration:dim_around
 decoration:dim_inactive
 decoration:dim_modal
 decoration:dim_special
 decoration:dim_strength
-decoration:fullscreen_opacity
-decoration:inactive_opacity
 dwindle:force_split
 dwindle:permanent_direction_override
 dwindle:precise_mouse_move

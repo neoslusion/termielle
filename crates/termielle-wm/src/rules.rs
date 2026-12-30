@@ -77,6 +77,45 @@ impl RuleLen {
     }
 }
 
+/// One value of an `opacity` rule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Alpha {
+    /// 255 is opaque.
+    pub value: u8,
+    /// `override`: replaces the `decoration` opacity instead of scaling it.
+    pub replace: bool,
+}
+
+/// How opaque a window is `[focused, not focused, fullscreen]`; 255 is opaque.
+pub type WindowAlphas = [u8; 3];
+
+/// Works out a window's opacity as Hyprland does; later rules win.
+pub fn window_alphas(
+    desc: &WindowDescriptor,
+    rules: &[WindowRule],
+    decoration: WindowAlphas,
+) -> WindowAlphas {
+    let hits: Vec<_> = rules
+        .iter()
+        .filter(|r| (r.opacity.is_some() || r.opaque.is_some()) && r.matches(desc))
+        .collect();
+    std::array::from_fn(|state| {
+        let live = || {
+            hits.iter()
+                .rev()
+                .filter(|r| r.fullscreen.is_none_or(|on| on == (state == 2)))
+        };
+        if live().find_map(|r| r.opaque) == Some(true) {
+            return 255;
+        }
+        match live().find_map(|r| r.opacity).map(|o| o[state]) {
+            Some(a) if a.replace => a.value,
+            Some(a) => ((u32::from(a.value) * u32::from(decoration[state]) + 127) / 255) as u8,
+            None => decoration[state],
+        }
+    })
+}
+
 /// Declarative window matching rule (case-insensitive substring / exact match).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -95,6 +134,13 @@ pub struct WindowRule {
     pub center: bool,
     /// `pin`: shows a floating window on every workspace.
     pub pin: bool,
+    /// `opacity`: when focused, not focused and fullscreen.
+    pub opacity: Option<[Alpha; 3]>,
+    /// `opaque`: ignores every opacity.
+    pub opaque: Option<bool>,
+    /// `match:fullscreen`, checked for `opacity` and `opaque` alone: the
+    /// importer refuses rules that do anything else on this condition.
+    pub fullscreen: Option<bool>,
 }
 
 /// Where matching rules place a floating window when it appears.

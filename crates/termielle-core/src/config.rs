@@ -93,6 +93,15 @@ impl AppConfig {
         if let Some(color) = import.inactive_border_color {
             self.island.wm.inactive_border_color = Some(color);
         }
+        for (own, alpha) in self
+            .island
+            .wm
+            .window_opacity
+            .iter_mut()
+            .zip(import.window_opacity)
+        {
+            *own = alpha.unwrap_or(*own);
+        }
         if let Some(layout) = import.default_layout {
             self.island.wm.default_layout = layout;
         }

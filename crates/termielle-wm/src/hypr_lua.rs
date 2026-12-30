@@ -542,8 +542,8 @@ mod tests {
             assert!(conf.contains(want), "missing {want:?} in:\n{conf}");
         }
         assert!(!conf.contains("mouse:"), "mouse drags are skipped");
-        // Rules reach the conf reader, which resolves the tag and applies
-        // nothing for the opacity rule on a condition it can't check.
+        // Rules reach the conf reader, which resolves the tag and keeps
+        // the opacity rule for windows that are not fullscreen.
         let parsed =
             crate::dotfiles::parse_hyprland_str(&conf, crate::dotfiles::ImportOptions::default());
         assert!(parsed.notes.is_empty(), "{:?}", parsed.notes);
@@ -570,7 +570,7 @@ mod tests {
         );
         assert!(rules.iter().any(|r| r.process.as_deref() == Some("btop")
             && r.special_workspace.as_deref() == Some("sysmon")));
-        assert_eq!(rules.len(), 3, "{rules:?}");
+        assert_eq!(rules.len(), 4, "{rules:?}");
         assert!(
             notes.iter().any(|n| n.contains("something.new")),
             "{notes:?}"

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::animation::Animations;
 use crate::coverage::{self, Coverage, Group, Skip};
 use crate::geometry::Direction;
-use crate::rules::{RuleAction, RuleLen, WindowRule};
+use crate::rules::{Alpha, RuleAction, RuleLen, WindowAlphas, WindowRule};
 use crate::snapshot::{LayoutMode, WindowId};
 
 /// A portable WM keybinding parsed from Hyprland `bind = MOD, KEY, DISPATCHER, ARG`.
@@ -347,6 +347,8 @@ pub struct DotfileImport {
     pub show_over_fullscreen: Option<bool>,
     pub active_border_colors: Option<([u8; 4], [u8; 4])>,
     pub inactive_border_color: Option<[u8; 4]>,
+    /// `decoration`'s active, inactive and fullscreen opacity; 255 is opaque.
+    pub window_opacity: [Option<u8>; 3],
     pub default_layout: Option<LayoutMode>,
     pub default_split_ratio: Option<f32>,
     pub no_gaps_when_only: Option<bool>,
@@ -686,6 +688,20 @@ fn parse_hyprland_into(
                 out.inactive_border_color = val.split_whitespace().find_map(parse_hypr_color_bgra);
                 if out.inactive_border_color.is_none() {
                     skip = bad_value();
+                }
+            }
+            (
+                "decoration",
+                name @ ("active_opacity" | "inactive_opacity" | "fullscreen_opacity"),
+            ) => {
+                let state = match name {
+                    "active_opacity" => 0,
+                    "inactive_opacity" => 1,
+                    _ => 2,
+                };
+                match parse_alpha(&val) {
+                    Some(alpha) => out.window_opacity[state] = Some(alpha),
+                    None => skip = bad_value(),
                 }
             }
             ("decoration", "rounding") => {
@@ -1189,6 +1205,9 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
     take_opt!(show_over_fullscreen);
     take_opt!(active_border_colors);
     take_opt!(inactive_border_color);
+    for (base, overlay) in base.window_opacity.iter_mut().zip(overlay.window_opacity) {
+        *base = overlay.or(*base);
+    }
     take_opt!(default_layout);
     take_opt!(default_split_ratio);
     take_opt!(no_gaps_when_only);
@@ -1241,6 +1260,7 @@ pub struct HyprExport<'a> {
     pub terminal: &'a str,
     pub active_colors: Option<([u8; 4], [u8; 4])>,
     pub inactive_color: Option<[u8; 4]>,
+    pub window_opacity: WindowAlphas,
     pub rules: &'a [WindowRule],
 }
 
@@ -1277,6 +1297,15 @@ pub fn export_hyprland_conf(params: &HyprExport<'_>) -> String {
 
     out.push_str("decoration {\n");
     out.push_str(&format!("    rounding = {}\n", params.border_radius));
+    for (state, alpha) in ["active", "inactive", "fullscreen"]
+        .iter()
+        .zip(params.window_opacity)
+    {
+        out.push_str(&format!(
+            "    {state}_opacity = {:.3}\n",
+            f32::from(alpha) / 255.0
+        ));
+    }
     out.push_str("}\n\n");
 
     out.push_str("animations {\n");
@@ -1328,6 +1357,9 @@ pub fn export_hyprland_conf(params: &HyprExport<'_>) -> String {
             if let Some(title) = &rule.title_contains {
                 conds.push(format!("title:({title})"));
             }
+            if let Some(on) = rule.fullscreen {
+                conds.push(format!("fullscreen:{}", u8::from(on)));
+            }
             if conds.is_empty() {
                 continue;
             }
@@ -1362,6 +1394,19 @@ pub fn export_hyprland_conf(params: &HyprExport<'_>) -> String {
             }
             if rule.pin {
                 out.push_str(&format!("windowrulev2 = pin, {cond_str}\n"));
+            }
+            if let Some(opacity) = rule.opacity {
+                let values = opacity.map(|a| {
+                    let replace = if a.replace { " override" } else { "" };
+                    format!("{:.3}{replace}", f32::from(a.value) / 255.0)
+                });
+                out.push_str(&format!(
+                    "windowrulev2 = opacity {}, {cond_str}\n",
+                    values.join(" ")
+                ));
+            }
+            if let Some(on) = rule.opaque {
+                out.push_str(&format!("windowrulev2 = opaque {on}, {cond_str}\n"));
             }
         }
     }
@@ -2378,6 +2423,9 @@ fn parse_window_rule(
                     .conds
                     .push(("title", format!("^(?:{})$", value.trim()))),
                 "tag" => rule.tag = Some(value.trim_start_matches('+').to_owned()),
+                "fullscreen" if parse_hypr_bool(value).is_some() => {
+                    rule.effect.fullscreen = parse_hypr_bool(value);
+                }
                 other => unsupported = Some(format!("a match on `{other}`")),
             }
         }
@@ -2428,20 +2476,66 @@ fn parse_window_rule(
                     .and_then(|t| t.strip_prefix('+'))
                     .map(str::to_owned)
             }
-            // Windows are opaque unless a rule changes that, which none can yet.
-            "opaque" => {}
-            // Opacity, blur, animations and the like don't move windows.
+            "opaque" => e.opaque = Some(flag),
+            "opacity" => {
+                e.opacity = parse_opacity(&args);
+                if e.opacity.is_none() {
+                    ignored.push(lower.clone());
+                }
+            }
+            // Blur, animations and the like don't move windows.
             other => ignored.push(other.to_owned()),
         }
     }
     let acts = has_effect(&rule.effect) || rule.adds_tag.is_some();
+    // Windows change this all the time, and only opacity is kept up with it.
+    let fullscreen = rule.effect.fullscreen.is_some();
+    if fullscreen && (arranges(&rule.effect) || rule.adds_tag.is_some()) {
+        unsupported = Some("a match on `fullscreen`".to_owned());
+    }
     if let (true, Some(why)) = (acts, unsupported) {
         return Err(format!("skipped window rule with {why}: {val}"));
     }
-    Ok((acts && (!rule.conds.is_empty() || rule.tag.is_some())).then_some(rule))
+    let names_windows = !rule.conds.is_empty() || rule.tag.is_some() || fullscreen;
+    Ok((acts && names_windows).then_some(rule))
+}
+
+/// An opacity between 0 and 1, as 0 to 255.
+fn parse_alpha(val: &str) -> Option<u8> {
+    let v: f32 = val.trim().parse().ok()?;
+    v.is_finite()
+        .then(|| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// `opacity A [override] [B [override] [C [override]]]`: focused, not focused
+/// and fullscreen. One value serves all three.
+fn parse_opacity(args: &[&str]) -> Option<[Alpha; 3]> {
+    let mut out = [Alpha {
+        value: 255,
+        replace: false,
+    }; 3];
+    let mut count = 0usize;
+    for arg in args {
+        if *arg == "override" {
+            out.get_mut(count.checked_sub(1)?)?.replace = true;
+        } else {
+            out.get_mut(count)?.value = parse_alpha(arg)?;
+            count += 1;
+        }
+    }
+    match count {
+        0 => None,
+        1 => Some([out[0]; 3]),
+        _ => Some(out),
+    }
 }
 
 fn has_effect(r: &WindowRule) -> bool {
+    arranges(r) || r.opacity.is_some() || r.opaque.is_some()
+}
+
+/// Whether the rule does more than change how opaque a window is.
+fn arranges(r: &WindowRule) -> bool {
     r.action.is_some()
         || r.workspace.is_some()
         || r.special_workspace.is_some()
@@ -2838,6 +2932,7 @@ bind = $mainMod, Space, exec, caelestia shell drawers toggle launcher
             terminal: "wt.exe",
             active_colors: Some(([0xff, 0xc5, 0xb4, 0xff], [0xdb, 0xbb, 0xe2, 0xff])),
             inactive_color: Some([0xd1, 0xc5, 0xc8, 0x11]),
+            window_opacity: [255, 204, 255],
             rules: &[],
         });
         let reimported = parse_hyprland_str(&exported, ImportOptions::default());
@@ -2928,6 +3023,51 @@ windowrule = float true, match:class steam, match:title Friends List
             title: title.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn opacity_follows_hyprlands_rules() {
+        let conf = "\
+decoration:inactive_opacity = 0.8
+windowrule = opacity 0.95 override, match:fullscreen false
+windowrule = match:class ^(foot|gimp)$, opaque true
+windowrulev2 = opacity 1.0 0.5, class:^(code)$
+windowrule = match:class mpv, opacity wide
+";
+        let parsed = parse_hyprland_str(conf, ImportOptions::default());
+        assert_eq!(parsed.window_opacity, [None, Some(204), None]);
+        let alphas = |rules: &[WindowRule], process| {
+            crate::rules::window_alphas(&window(process, ""), rules, [255, 204, 255])
+        };
+        let check = |rules: &[WindowRule]| {
+            // `override` ignores the 0.8; fullscreen windows keep their own.
+            assert_eq!(alphas(rules, "notepad.exe"), [242, 242, 255]);
+            assert_eq!(alphas(rules, "gimp.exe"), [255; 3]);
+            // Without it the values multiply, and the last rule wins.
+            assert_eq!(alphas(rules, "code.exe"), [255, 102, 255]);
+        };
+        check(&parsed.rules);
+        assert!(parsed.coverage.skipped[0].reason.contains("opacity wide"));
+
+        let exported = export_hyprland_conf(&HyprExport {
+            gaps_in: 8,
+            gaps_out: 12,
+            border_width: 2,
+            border_radius: 10,
+            layout: LayoutMode::Dwindle,
+            split_ratio: 0.5,
+            no_gaps_when_only: true,
+            minimal_animations: true,
+            animations: &Animations::default(),
+            terminal: "wt.exe",
+            active_colors: None,
+            inactive_color: None,
+            window_opacity: [255, 204, 255],
+            rules: &parsed.rules,
+        });
+        let again = parse_hyprland_str(&exported, ImportOptions::default());
+        assert_eq!(again.window_opacity, [Some(255), Some(204), Some(255)]);
+        check(&again.rules);
     }
 
     #[test]
@@ -3100,7 +3240,7 @@ windowrule {
     name = both
     match:class = foot
     float = on
-    opacity = 0.9
+    rounding = 4
 }
 ";
         let c = parse_hyprland_str(conf, ImportOptions::default()).coverage;
@@ -3124,7 +3264,7 @@ windowrule {
             c.skipped
         );
         assert_eq!(c.used, 6);
-        assert!(c.skipped[10].reason.contains("`opacity`"));
+        assert!(c.skipped[10].reason.contains("`rounding`"));
 
         let json = r#"{"border":{"thickness":4},"lock":{"enabled":true},
             "appearance":{"font":{"body":{"family":"x"}}},"nope":{"a":1}}"#;
