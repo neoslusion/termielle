@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::MasterCommand;
 use crate::animation::Animations;
 use crate::coverage::{self, Coverage, Group, Skip};
 use crate::geometry::Direction;
@@ -118,6 +119,8 @@ pub enum BindAction {
     ToggleFloat,
     ToggleMonocle,
     ToggleSplit,
+    /// Hyprland's `layoutmsg` for the master layout.
+    Master(MasterCommand),
     CycleLayout,
     SetLayout(LayoutMode),
     Resize(i32),
@@ -572,6 +575,8 @@ pub struct DotfileImport {
     /// `misc:on_focus_under_fullscreen = 2`: another tile getting the focus
     /// ends the maximized state.
     pub focus_ends_maximized: Option<bool>,
+    pub new_is_master: Option<bool>,
+    pub new_on_top: Option<bool>,
     pub auto_group: Option<bool>,
     pub workspace_back_and_forth: Option<bool>,
     /// `general:resize_on_border`.
@@ -1065,6 +1070,22 @@ fn parse_hyprland_into(
                     skip = bad_value();
                 }
             }
+            ("master", "new_status") => match val.trim() {
+                "master" => out.new_is_master = Some(true),
+                "slave" => out.new_is_master = Some(false),
+                "inherit" => {
+                    let why = "new windows can't copy the focused one's side yet";
+                    skip = Some((Group::Yet, why.to_owned()));
+                }
+                _ => skip = bad_value(),
+            },
+            ("master", "new_on_top") => {
+                if let Some(v) = parse_hypr_bool(&val) {
+                    out.new_on_top = Some(v);
+                } else {
+                    skip = bad_value();
+                }
+            }
             ("master", "mfact") => {
                 if let Ok(v) = val.parse::<f32>() {
                     out.default_split_ratio = Some(v.clamp(0.2, 0.8));
@@ -1551,6 +1572,8 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
     take_opt!(gaps_workspaces);
     take_opt!(focus_on_close_cursor);
     take_opt!(focus_ends_maximized);
+    take_opt!(new_is_master);
+    take_opt!(new_on_top);
     take_opt!(auto_group);
     take_opt!(workspace_back_and_forth);
     take_opt!(resize_on_border);
@@ -2809,6 +2832,7 @@ pub fn parse_dispatcher(dispatcher: &str, arg: &str) -> Option<BindAction> {
         "pin" => BindAction::Pin,
         "fullscreen" => BindAction::ToggleMonocle,
         "togglesplit" => BindAction::ToggleSplit,
+        "layoutmsg" => parse_layout_message(arg)?,
         "killactive" => BindAction::CloseActive,
         "exec" | "execr" => parse_exec_bind_action(arg)?,
         "global"
@@ -2844,6 +2868,31 @@ pub fn parse_dispatcher(dispatcher: &str, arg: &str) -> Option<BindAction> {
         _ => return None,
     };
     Some(action)
+}
+
+/// Reads the argument of `layoutmsg`.
+fn parse_layout_message(message: &str) -> Option<BindAction> {
+    let (command, arg) = message.split_once(' ').unwrap_or((message, ""));
+    let arg = arg.trim();
+    Some(match command {
+        "togglesplit" | "splitratio" => parse_dispatcher(command, arg)?,
+        "cyclenext" => BindAction::CycleWindow(1),
+        "cycleprev" => BindAction::CycleWindow(-1),
+        "swapwithmaster" => {
+            let ignore_master = match arg {
+                "" | "auto" => false,
+                "ignoremaster" | "auto ignoremaster" => true,
+                _ => return None,
+            };
+            BindAction::Master(MasterCommand::Swap { ignore_master })
+        }
+        "focusmaster" if matches!(arg, "" | "auto") => BindAction::Master(MasterCommand::Focus),
+        "swapnext" => BindAction::Master(MasterCommand::SwapNext(1)),
+        "swapprev" => BindAction::Master(MasterCommand::SwapNext(-1)),
+        "addmaster" => BindAction::Master(MasterCommand::Add),
+        "removemaster" => BindAction::Master(MasterCommand::Remove),
+        _ => return None,
+    })
 }
 
 /// A window rule as read, before rules on tags are resolved.
@@ -3849,7 +3898,7 @@ decoration {
 animation = workspaces, 1, 5, default
 animation = layers, 1, 5, default
 bind = $mod, H, movefocus, l
-bind = $mod, H, layoutmsg, swapprev
+bind = $mod, H, layoutmsg, orientationnext
 bind = $mod, H, exec, wpctl status
 bind = $mod, H, exec, ~/wsaction.fish -g workspace 1
 bindm = $mod, mouse:272, movewindow

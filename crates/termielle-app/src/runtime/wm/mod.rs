@@ -43,7 +43,7 @@ use termielle_wm::snapshot::{
     ClientInfo, LayoutMode, MonitorId, MonitorSnapshot, WindowId, WmSnapshot,
 };
 use termielle_wm::tree::{Corner, dragged_edge};
-use termielle_wm::{MonitorWorkArea, WindowManager};
+use termielle_wm::{MasterCommand, MonitorWorkArea, WindowManager};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -138,6 +138,7 @@ pub(crate) enum WmCommand {
     Pin,
     ToggleMonocle,
     ToggleSplit,
+    Master(MasterCommand),
     CycleLayout,
     SetLayout(LayoutMode),
     Resize(f32),
@@ -1105,6 +1106,10 @@ impl WmRuntime {
             WmCommand::Pin => self.wm.toggle_pin(None),
             WmCommand::ToggleMonocle => self.wm.toggle_monocle(),
             WmCommand::ToggleSplit => self.wm.toggle_split(),
+            WmCommand::Master(command) => {
+                focus_target = self.wm.master_command(command);
+                focus_target.is_some()
+            }
             WmCommand::CycleLayout => {
                 let _ = self.wm.cycle_layout();
                 true
@@ -2112,6 +2117,7 @@ pub(super) fn bind_action_to_cmd(action: &BindAction) -> WmCommand {
         BindAction::ToggleFloat => WmCommand::ToggleFloat,
         BindAction::ToggleMonocle => WmCommand::ToggleMonocle,
         BindAction::ToggleSplit => WmCommand::ToggleSplit,
+        BindAction::Master(command) => WmCommand::Master(*command),
         BindAction::CycleLayout => WmCommand::CycleLayout,
         BindAction::SetLayout(m) => WmCommand::SetLayout(*m),
         BindAction::Resize(pct) => WmCommand::Resize(*pct as f32 / 100.0),

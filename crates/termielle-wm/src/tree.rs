@@ -392,11 +392,34 @@ impl BspNode {
     }
 }
 
+/// Shares the height of `column` between `windows`, from the top down.
+fn stack_column(windows: &[WindowId], column: Rect, gap: i32, out: &mut Vec<WindowPlacement>) {
+    let n = windows.len() as i32;
+    let usable_h = (column.height() - gap * (n - 1)).max(n);
+    let base_h = usable_h / n;
+    let rem = usable_h % n;
+    let mut y = column.top;
+    for (idx, &window) in windows.iter().enumerate() {
+        let h = base_h + i32::from((idx as i32) < rem);
+        let bottom = if idx + 1 == windows.len() {
+            column.bottom
+        } else {
+            (y + h).min(column.bottom)
+        };
+        out.push(WindowPlacement {
+            window,
+            rect: Rect::new(column.left, y, column.right, bottom),
+        });
+        y = bottom + gap;
+    }
+}
+
 /// Solves positions for `windows` under `mode`, `gaps_in`, `gaps_out`, and `no_gaps_when_only`.
+/// The master side has the given share of the width and number of windows.
 pub fn solve_workspace_layout(
     mode: LayoutMode,
     tree: Option<&BspNode>,
-    master_ratio: f32,
+    (master_ratio, masters): (f32, usize),
     work_area: Rect,
     gaps_in: i32,
     gaps_out: i32,
@@ -443,30 +466,9 @@ pub fn solve_workspace_layout(
                 let gap = gaps_in.max(0);
                 let (master_rect, stack_rect) =
                     area.split(SplitAxis::Horizontal, master_ratio, gap);
-                out.push(WindowPlacement {
-                    window: leaves[0],
-                    rect: master_rect,
-                });
-                let stack = &leaves[1..];
-                let n = stack.len() as i32;
-                let total_gaps = gap * (n - 1);
-                let usable_h = (stack_rect.height() - total_gaps).max(n);
-                let base_h = usable_h / n;
-                let rem = usable_h % n;
-                let mut y = stack_rect.top;
-                for (idx, &window) in stack.iter().enumerate() {
-                    let h = base_h + i32::from((idx as i32) < rem);
-                    let bottom = if idx + 1 == stack.len() {
-                        stack_rect.bottom
-                    } else {
-                        (y + h).min(stack_rect.bottom)
-                    };
-                    out.push(WindowPlacement {
-                        window,
-                        rect: Rect::new(stack_rect.left, y, stack_rect.right, bottom),
-                    });
-                    y = bottom + gap;
-                }
+                let (masters, stack) = leaves.split_at(masters.clamp(1, count - 1));
+                stack_column(masters, master_rect, gap, &mut out);
+                stack_column(stack, stack_rect, gap, &mut out);
             }
         }
     }

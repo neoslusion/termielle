@@ -61,6 +61,10 @@ pub struct TilingSettings {
     /// Another tile getting the focus ends the maximized state
     /// (`misc:on_focus_under_fullscreen = 2`); otherwise it takes it over.
     pub focus_ends_maximized: bool,
+    /// A new tile takes the master side (`master:new_status = master`).
+    pub new_is_master: bool,
+    /// A new tile goes on top of the stack (`master:new_on_top`).
+    pub new_on_top: bool,
     pub groupbar: GroupBar,
     pub workspace_count: u8,
     pub rules: Vec<WindowRule>,
@@ -80,6 +84,8 @@ impl Default for TilingSettings {
             auto_group: true,
             workspace_back_and_forth: false,
             focus_ends_maximized: true,
+            new_is_master: false,
+            new_on_top: false,
             groupbar: GroupBar::default(),
             workspace_count: 5,
             rules: Vec::new(),
@@ -100,6 +106,22 @@ impl TilingSettings {
     }
 }
 
+/// Hyprland's `layoutmsg` commands for the master layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MasterCommand {
+    /// `swapwithmaster`: on the master itself, swaps with the top of the stack.
+    Swap {
+        ignore_master: bool,
+    },
+    /// `focusmaster`: on the master itself, focuses the top of the stack.
+    Focus,
+    /// `swapnext` and `swapprev`.
+    SwapNext(i8),
+    Add,
+    Remove,
+}
+
 #[derive(Clone, Debug)]
 struct WorkspaceState {
     id: u8,
@@ -107,6 +129,8 @@ struct WorkspaceState {
     /// The layout is Monocle because a window was maximized.
     maximized: bool,
     master_ratio: f32,
+    /// How many windows share the master side.
+    masters: usize,
     tree: Option<BspNode>,
     /// Tabbed window groups keyed by the currently active visible leader in `tree`,
     /// holding hidden sibling tabs stacked in the exact same tile rect.
@@ -122,6 +146,7 @@ impl WorkspaceState {
             layout,
             maximized: false,
             master_ratio: ratio.clamp(0.2, 0.8),
+            masters: 1,
             tree: None,
             groups: HashMap::new(),
             floating: Vec::new(),
@@ -545,6 +570,8 @@ impl WindowManager {
         if disposition.action == RuleAction::Tile && group.is_none() {
             self.end_maximized_for(target_ws, window);
         }
+        let (new_is_master, new_on_top) = (self.settings.new_is_master, self.settings.new_on_top);
+        let master_layout = self.uses_master(target_ws);
         let ws = self.workspace_mut(target_ws);
         match disposition.action {
             RuleAction::Tile => {
@@ -553,8 +580,22 @@ impl WindowManager {
                     ws.groups.entry(leader).or_default().insert(0, window);
                     ws.raise_tab(window);
                 } else if let Some(tree) = &mut ws.tree {
-                    let anchor = ws.focused.filter(|f| tree.contains(*f));
+                    let mut leaves = Vec::new();
+                    tree.collect_leaves(&mut leaves);
+                    let first = leaves[0];
+                    let anchor = if !master_layout {
+                        ws.focused.filter(|f| tree.contains(*f))
+                    } else if new_is_master {
+                        Some(first)
+                    } else if new_on_top {
+                        leaves.get(ws.masters.clamp(1, leaves.len()) - 1).copied()
+                    } else {
+                        leaves.last().copied()
+                    };
                     tree.insert_dwindle(anchor, window, work_area, default_ratio, gaps_in);
+                    if master_layout && new_is_master {
+                        tree.swap(first, window);
+                    }
                 } else {
                     ws.tree = Some(BspNode::Leaf(window));
                 }
@@ -1433,6 +1474,66 @@ impl WindowManager {
         ws.layout
     }
 
+    /// Whether workspace `ws_id` has the master layout, also under a maximized window.
+    fn uses_master(&self, ws_id: u8) -> bool {
+        let ws = self.workspace(ws_id);
+        ws.layout == LayoutMode::Master
+            || (ws.maximized && self.settings.default_layout == LayoutMode::Master)
+    }
+
+    /// Runs a `layoutmsg` of the master layout. Returns the window to focus,
+    /// or `None` if there was nothing to do.
+    pub fn master_command(&mut self, command: MasterCommand) -> Option<WindowId> {
+        let ws_id = self.active_workspace;
+        if self.workspace(ws_id).layout != LayoutMode::Master {
+            return None;
+        }
+        let ws = self.workspace_mut(ws_id);
+        let focused = ws.focused?;
+        let tree = ws.tree.as_mut()?;
+        let mut tiles = Vec::new();
+        tree.collect_leaves(&mut tiles);
+        let at = tiles.iter().position(|&w| w == focused)?;
+        if tiles.len() < 2 {
+            return None;
+        }
+        let masters = ws.masters.clamp(1, tiles.len() - 1);
+        let mut target = focused;
+        match command {
+            MasterCommand::Swap { ignore_master } => match at {
+                0 if ignore_master => return None,
+                0 => tree.swap(focused, tiles[masters]),
+                _ => tree.swap(focused, tiles[0]),
+            },
+            MasterCommand::Focus => target = if at == 0 { tiles[masters] } else { tiles[0] },
+            MasterCommand::SwapNext(delta) => {
+                let to = (at as isize + isize::from(delta)).rem_euclid(tiles.len() as isize);
+                tree.swap(focused, tiles[to as usize]);
+            }
+            // One window always stays in the stack.
+            MasterCommand::Add => {
+                if masters + 2 > tiles.len() {
+                    return None;
+                }
+                if at > masters {
+                    tree.swap(focused, tiles[masters]);
+                }
+                ws.masters = masters + 1;
+            }
+            MasterCommand::Remove => {
+                if masters < 2 {
+                    return None;
+                }
+                if at < masters {
+                    tree.swap(focused, tiles[masters - 1]);
+                }
+                ws.masters = masters - 1;
+            }
+        }
+        ws.focused = Some(target);
+        Some(target)
+    }
+
     /// Toggles the split orientation (horizontal <-> vertical) of the focused container.
     pub fn toggle_split(&mut self) -> bool {
         let ws_id = self.active_workspace;
@@ -1546,7 +1647,7 @@ impl WindowManager {
             let mut tiles = solve_workspace_layout(
                 ws.layout,
                 ws.tree.as_ref(),
-                ws.master_ratio,
+                (ws.master_ratio, ws.masters),
                 area,
                 gaps_in,
                 gaps_out,
@@ -1827,7 +1928,7 @@ impl WindowManager {
         solve_workspace_layout(
             active.layout,
             active.tree.as_ref(),
-            active.master_ratio,
+            (active.master_ratio, active.masters),
             self.workspace_work_area(self.active_workspace),
             gaps_in,
             gaps_out,
@@ -2073,6 +2174,79 @@ mod tests {
         let snap = wm.snapshot();
         assert!(snap.focused_floating);
         assert!(wm.compute_plan().placements.is_empty());
+    }
+
+    #[test]
+    fn master_commands_move_windows_between_the_sides() {
+        let mut wm = test_wm();
+        let mut settings = wm.settings().clone();
+        settings.default_layout = LayoutMode::Master;
+        wm.update_settings(settings.clone());
+        wm.set_layout(LayoutMode::Master);
+        let order = |wm: &mut WindowManager| -> Vec<isize> {
+            wm.compute_plan()
+                .placements
+                .iter()
+                .map(|p| p.window.0)
+                .collect()
+        };
+        let left_side = |wm: &mut WindowManager| {
+            let tiles = wm.compute_plan().placements;
+            let left = tiles[0].rect.left;
+            tiles.iter().filter(|p| p.rect.left == left).count()
+        };
+        for id in 1..=4 {
+            wm.manage_window(WindowId(id), &tileable("a.exe"));
+        }
+        assert_eq!(order(&mut wm), [1, 2, 3, 4], "new windows go last");
+
+        let four = Some(WindowId(4));
+        assert_eq!(
+            wm.master_command(MasterCommand::Swap {
+                ignore_master: false
+            }),
+            four
+        );
+        assert_eq!(order(&mut wm), [4, 2, 3, 1]);
+        assert_eq!(
+            wm.master_command(MasterCommand::Swap {
+                ignore_master: true
+            }),
+            None
+        );
+        assert_eq!(
+            wm.master_command(MasterCommand::Remove),
+            None,
+            "one master stays"
+        );
+        assert_eq!(wm.master_command(MasterCommand::Focus), Some(WindowId(2)));
+        assert_eq!(wm.master_command(MasterCommand::Focus), four);
+
+        assert_eq!(wm.master_command(MasterCommand::Add), four);
+        assert_eq!(wm.master_command(MasterCommand::Add), four);
+        assert_eq!(
+            wm.master_command(MasterCommand::Add),
+            None,
+            "one stays in the stack"
+        );
+        assert_eq!(left_side(&mut wm), 3);
+        assert_eq!(wm.master_command(MasterCommand::Remove), four);
+        assert_eq!(left_side(&mut wm), 2);
+        assert_eq!(
+            order(&mut wm),
+            [3, 2, 4, 1],
+            "the focused master went to the stack"
+        );
+
+        settings.new_is_master = true;
+        wm.update_settings(settings.clone());
+        wm.manage_window(WindowId(5), &tileable("a.exe"));
+        assert_eq!(order(&mut wm), [5, 3, 2, 4, 1]);
+        settings.new_is_master = false;
+        settings.new_on_top = true;
+        wm.update_settings(settings);
+        wm.manage_window(WindowId(6), &tileable("a.exe"));
+        assert_eq!(order(&mut wm), [5, 3, 6, 2, 4, 1]);
     }
 
     #[test]

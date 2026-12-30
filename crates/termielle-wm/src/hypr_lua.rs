@@ -415,15 +415,9 @@ fn bind_line(key: &str, dsp: &str, args: &Value, repeat: bool) -> Option<String>
             ("cyclenext", if prev { "prev" } else { "" }.to_owned())
         }
         "window.swap" => ("swapwindow", field(args, "direction")?),
-        // Dwindle layout messages: `togglesplit`, `splitratio +0.1`.
         "layout" => {
             let msg = text()?;
-            let (cmd, rest) = msg.split_once(' ').unwrap_or((msg.as_str(), ""));
-            match cmd {
-                "togglesplit" => ("togglesplit", String::new()),
-                "splitratio" => ("splitratio", rest.trim().to_owned()),
-                _ => return None,
-            }
+            ("layoutmsg", msg)
         }
         "window.float" => ("togglefloating", String::new()),
         "window.fullscreen" => {

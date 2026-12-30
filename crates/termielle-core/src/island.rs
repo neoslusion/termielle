@@ -85,6 +85,10 @@ pub struct WmConfig {
     pub focus_on_close_cursor: bool,
     /// Another tile getting the focus ends the maximized state.
     pub focus_ends_maximized: bool,
+    /// In the master layout, a new window takes the master side.
+    pub new_is_master: bool,
+    /// In the master layout, a new window goes on top of the stack.
+    pub new_on_top: bool,
     /// New windows join the focused group.
     pub auto_group: bool,
     /// Asking for the workspace already shown goes back to the previous one.
@@ -231,6 +235,8 @@ impl Default for WmConfig {
             gaps_workspaces: 0,
             focus_on_close_cursor: false,
             focus_ends_maximized: true,
+            new_is_master: false,
+            new_on_top: false,
             auto_group: true,
             workspace_back_and_forth: false,
             resize_on_border: false,
@@ -326,6 +332,8 @@ impl WmConfig {
             auto_group: self.auto_group,
             workspace_back_and_forth: self.workspace_back_and_forth,
             focus_ends_maximized: self.focus_ends_maximized,
+            new_is_master: self.new_is_master,
+            new_on_top: self.new_on_top,
             groupbar: self.groupbar.clone(),
             default_layout: self.default_layout,
             default_split_ratio: self.default_split_ratio,

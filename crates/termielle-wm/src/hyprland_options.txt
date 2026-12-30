@@ -51,6 +51,8 @@ input:focus_on_close
 general:gaps_workspaces
 general:layout
 master:mfact
+master:new_on_top
+master:new_status
 misc:on_focus_under_fullscreen
 
 @yet
@@ -141,8 +143,6 @@ master:center_master_fallback
 master:drop_at_cursor
 master:focus_master_on_close
 master:new_on_active
-master:new_on_top
-master:new_status
 master:orientation
 master:slave_count_for_center_master
 master:smart_resizing
