@@ -149,11 +149,17 @@ pub(crate) fn caelestia_shell(root: &serde_json::Value) -> Coverage {
 
 fn walk(value: &serde_json::Value, path: &str, out: &mut Coverage) {
     if let Some(info) = CAELESTIA.get(path) {
+        let text = value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned);
+        let already = info.already == Some(text.as_str());
         // A listed name covers all that is under it, such as every font size.
         out.add(
             0,
             path.to_owned(),
-            info.group.map(|g| (g, info.reason.to_owned())),
+            info.group
+                .filter(|_| !already)
+                .map(|g| (g, info.reason.to_owned())),
         );
     } else if let Some(object) = value.as_object() {
         for (key, value) in object {

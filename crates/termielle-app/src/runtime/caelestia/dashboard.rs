@@ -832,7 +832,7 @@ impl DashboardDrawer {
         let (tx, tw) = (x + 18, w - 36);
         ui::text(
             f,
-            &format!("{:02}:{:02}", c.hour, c.minute),
+            &format!("{:02}:{:02}", super::services::shown_hour(c.hour), c.minute),
             (tx, top + 14, 120, 42),
             ui::HERO,
             true,

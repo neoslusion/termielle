@@ -169,7 +169,11 @@ impl DesktopClockWidget {
         let h_px = (h_dp * scale).round() as u32;
         self.frame.resize_cleared(w_px, h_px, scale);
 
-        let time = format!("{:02}:{:02}", clock.hour, clock.minute);
+        let time = format!(
+            "{:02}:{:02}",
+            super::services::shown_hour(clock.hour),
+            clock.minute
+        );
         let date = format!(
             "{}, {} {}",
             WEEKDAYS[usize::from(clock.weekday % 7)],

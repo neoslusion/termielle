@@ -463,7 +463,11 @@ impl SidebarDrawer {
             true,
             scheme.primary,
         );
-        let time = format!("{:02}:{:02}", item.time.0, item.time.1);
+        let time = format!(
+            "{:02}:{:02}",
+            super::services::shown_hour(item.time.0),
+            item.time.1
+        );
         ui::right(
             &mut self.win.frame,
             &time,

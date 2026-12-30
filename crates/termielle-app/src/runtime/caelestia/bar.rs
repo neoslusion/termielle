@@ -1283,7 +1283,8 @@ impl VerticalBar {
 
     /// Iconic Stacked Vertical Clock (`HH` / `MM`)
     fn draw_clock(&mut self, input: &BarInput, pill_w: u32, mut bot_y: i32) -> i32 {
-        let (hh, mm) = (input.clock.hour, input.clock.minute);
+        let hh = super::services::shown_hour(input.clock.hour);
+        let mm = input.clock.minute;
         let h = 46u32;
         bot_y -= h as i32;
         let hovered = self.hovered == Some(HitTarget::Clock);

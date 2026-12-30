@@ -345,6 +345,47 @@ pub struct ShellDetails {
     pub notification_ms: Option<u32>,
     /// Lowest level first.
     pub battery_warnings: Vec<BatteryWarning>,
+    /// Panels whose `enabled` is off, by their section name (`dashboard`).
+    pub disabled_panels: Vec<String>,
+    /// `osd.enableBrightness`
+    pub osd_brightness: bool,
+    /// `services.clockFormat`; `None` follows Windows' own time format.
+    pub twelve_hour_clock: Option<bool>,
+    /// `launcher.hiddenApps` and `favouriteApps`; see [`AppList`].
+    pub hidden_apps: Vec<String>,
+    pub favourite_apps: Vec<String>,
+}
+
+/// Apps by name, as Caelestia lists them: `^...$` entries are patterns, the
+/// others whole names. Case doesn't matter, as in Windows' own app names.
+#[derive(Clone, Debug, Default)]
+pub struct AppList {
+    names: Vec<String>,
+    patterns: Vec<regex_lite::Regex>,
+}
+
+impl AppList {
+    #[must_use]
+    pub fn new(entries: &[String]) -> Self {
+        let mut list = Self::default();
+        for entry in entries {
+            if entry.starts_with('^') && entry.ends_with('$') {
+                let pattern = regex_lite::RegexBuilder::new(entry)
+                    .case_insensitive(true)
+                    .build();
+                list.patterns.extend(pattern);
+            } else {
+                list.names.push(entry.to_lowercase());
+            }
+        }
+        list
+    }
+
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        let lower = name.to_lowercase();
+        self.names.contains(&lower) || self.patterns.iter().any(|p| p.is_match(name))
+    }
 }
 
 impl Default for ShellDetails {
@@ -361,11 +402,21 @@ impl Default for ShellDetails {
                     message: BatteryWarning::usual_message(),
                 })
                 .to_vec(),
+            disabled_panels: Vec::new(),
+            osd_brightness: true,
+            twelve_hour_clock: None,
+            hidden_apps: Vec::new(),
+            favourite_apps: Vec::new(),
         }
     }
 }
 
 impl ShellDetails {
+    #[must_use]
+    pub fn panel_enabled(&self, panel: &str) -> bool {
+        !self.disabled_panels.iter().any(|p| p == panel)
+    }
+
     fn from_shell_json(root: &serde_json::Value) -> Self {
         let d = Self::default();
         let number = |path: &str| root.pointer(path).and_then(serde_json::Value::as_f64);
@@ -394,12 +445,42 @@ impl ShellDetails {
             }
         }
         battery_warnings.sort_by_key(|w| w.level);
+        let off = |path: &str| root.pointer(path).and_then(|v| v.as_bool()) == Some(false);
+        let names = |path: &str| -> Vec<String> {
+            root.pointer(path)
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        };
+        let clock = root.pointer("/services/clockFormat");
         Self {
             volume_step: percent("/services/audioIncrement", d.volume_step),
             brightness_step: percent("/services/brightnessIncrement", d.brightness_step),
             osd_hold_ms: millis("/osd/hideDelay", d.osd_hold_ms),
             notification_ms: expires.then(|| millis("/notifs/defaultExpireTimeout", 5000)),
             battery_warnings,
+            disabled_panels: [
+                "dashboard",
+                "launcher",
+                "osd",
+                "session",
+                "sidebar",
+                "utilities",
+            ]
+            .into_iter()
+            .filter(|panel| off(&format!("/{panel}/enabled")))
+            .map(str::to_owned)
+            .collect(),
+            osd_brightness: !off("/osd/enableBrightness"),
+            twelve_hour_clock: match clock.and_then(|v| v.as_str()) {
+                Some("TwelveHour") => Some(true),
+                Some("TwentyFourHour") => Some(false),
+                _ => None,
+            },
+            hidden_apps: names("/launcher/hiddenApps"),
+            favourite_apps: names("/launcher/favouriteApps"),
         }
     }
 }
@@ -3887,6 +3968,24 @@ bind = SUPER+ALT, L, global, caelestia:lock
         assert_eq!(levels, [5, 20]);
         assert_eq!(got.battery_warnings[0].title, "Battery warning");
         assert_eq!(got.battery_warnings[0].message, "Plug in now");
+    }
+
+    #[test]
+    fn reads_panel_switches_clock_format_and_app_lists() {
+        let got = parse_caelestia_shell_str(
+            r#"{"sidebar":{"enabled":false},"osd":{"enabled":true,"enableBrightness":false},
+                "services":{"clockFormat":"TwelveHour"},
+                "launcher":{"hiddenApps":["Notepad","^Visual Studio.*$"]}}"#,
+        )
+        .unwrap()
+        .shell_details
+        .unwrap();
+        assert!(!got.panel_enabled("sidebar") && got.panel_enabled("osd"));
+        assert!(!got.osd_brightness);
+        assert_eq!(got.twelve_hour_clock, Some(true));
+        let hidden = AppList::new(&got.hidden_apps);
+        assert!(hidden.contains("notepad") && hidden.contains("Visual Studio Code"));
+        assert!(!hidden.contains("Notepad++"));
     }
 
     #[test]

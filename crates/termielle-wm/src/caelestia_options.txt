@@ -48,6 +48,16 @@ notifs.expire
 osd.hideDelay
 services.audioIncrement
 services.brightnessIncrement
+osd.enabled
+osd.enableBrightness
+dashboard.enabled
+launcher.enabled
+session.enabled
+sidebar.enabled
+utilities.enabled
+services.clockFormat
+launcher.hiddenApps
+launcher.favouriteApps
 services.weatherLocation
 services.weatherUnits
 
@@ -68,33 +78,33 @@ background.desktopClock.invertColors
 background.desktopClock.shadow.blur
 background.desktopClock.shadow.enabled
 background.desktopClock.shadow.opacity
-background.enabled
+background.enabled =true
 background.visualiser.blur
 background.visualiser.rounding
 background.visualiser.spacing
-background.wallpaperEnabled
+background.wallpaperEnabled =true
 background.wallpaperTransition
 bar.activeWindow.compact
 bar.activeWindow.inverted
 bar.activeWindow.showOnHover
 bar.clock.background
-bar.clock.showDate
+bar.clock.showDate =false
 bar.clock.showIcon
 bar.clock.showSeconds
 bar.dragThreshold
 bar.entries
-bar.excludedScreens
-bar.persistent
+bar.excludedScreens =[]
+bar.persistent =true
 bar.popouts.activeWindow
-bar.popouts.statusIcons
+bar.popouts.statusIcons =true
 bar.popouts.tray
 bar.showOnHover
 bar.tray.background
 bar.tray.compact
-bar.tray.hiddenIcons
-bar.tray.iconSubs
-bar.tray.recolour
-bar.workspaces.activeIndicator
+bar.tray.hiddenIcons =[]
+bar.tray.iconSubs =[]
+bar.tray.recolour =false
+bar.workspaces.activeIndicator =true
 bar.workspaces.activeLabel
 bar.workspaces.activeTrail
 bar.workspaces.capitalisation
@@ -103,8 +113,8 @@ bar.workspaces.ignoredTags
 bar.workspaces.label
 bar.workspaces.occupiedBg
 bar.workspaces.occupiedLabel
-bar.workspaces.perMonitor
-bar.workspaces.showUnoccupied
+bar.workspaces.perMonitor =true
+bar.workspaces.showUnoccupied =true
 bar.workspaces.showWindowsOnSpecialWorkspaces
 bar.workspaces.specialDisplayType
 bar.workspaces.specialWorkspaceIcons
@@ -113,21 +123,20 @@ bar.workspaces.workspaceIcons
 border.screenRounding
 border.smoothing
 dashboard.dragThreshold
-dashboard.enabled
 dashboard.mediaUpdateInterval
 dashboard.performance.showBattery
-dashboard.performance.showCpu
+dashboard.performance.showCpu =true
 dashboard.performance.showGpu
-dashboard.performance.showMemory
+dashboard.performance.showMemory =true
 dashboard.performance.showNetwork
 dashboard.performance.showStorage
-dashboard.resourceUpdateInterval
+dashboard.resourceUpdateInterval =1000
 dashboard.showClockSeconds
-dashboard.showDashboard
-dashboard.showMedia
-dashboard.showPerformance
-dashboard.showWeather
-enabled
+dashboard.showDashboard =true
+dashboard.showMedia =true
+dashboard.showPerformance =true
+dashboard.showWeather =true
+enabled =true
 general.apps.audio
 general.apps.explorer
 general.apps.playback
@@ -136,20 +145,17 @@ general.language
 general.logo
 general.mediaGifSpeedAdjustment
 general.sessionGifSpeed
-launcher.actionPrefix
+launcher.actionPrefix =>
 launcher.dragThreshold
-launcher.enabled
-launcher.favouriteApps
-launcher.hiddenApps
 launcher.maxWallpapers
-launcher.showOnHover
+launcher.showOnHover =false
 launcher.specialPrefix
 launcher.useFuzzy.actions
 launcher.useFuzzy.apps
 launcher.useFuzzy.schemes
 launcher.useFuzzy.variants
 launcher.useFuzzy.wallpapers
-launcher.vimKeybinds
+launcher.vimKeybinds =false
 nexus.maxNetworksShown
 nexus.networkRescanInterval
 nexus.wallpapersPerRow
@@ -160,20 +166,17 @@ notifs.fullscreen
 notifs.fullscreenExpireTimeout
 notifs.groupPreviewNum
 notifs.openExpanded
-osd.enableBrightness
-osd.enabled
 paths.lockNoNotifsPic
 paths.lyricsDir
 paths.mediaGif
 paths.noNotifsPic
 paths.sessionGif
 paths.wallpaperDir
-services.clockFormat
 services.dataUnits
 services.defaultPlayer
 services.gpuType
 services.lyricsBackend
-services.maxVolume
+services.maxVolume =1.0
 services.playerAliases
 services.sensorUnits
 services.smartScheme
@@ -182,27 +185,24 @@ session.commands.logout
 session.commands.reboot
 session.commands.shutdown
 session.dragThreshold
-session.enabled
 session.icons.hibernate
 session.icons.logout
 session.icons.reboot
 session.icons.shutdown
-session.vimKeybinds
+session.vimKeybinds =false
 sidebar.dragThreshold
-sidebar.enabled
-sidebar.minHoverThreshold
+sidebar.minHoverThreshold =200
 utilities.cards.keepAwake
 utilities.cards.quickToggles
 utilities.cards.recorder
-utilities.enabled
 utilities.gameMode.options
-utilities.maxToasts
+utilities.maxToasts =4
 utilities.quickToggles
 utilities.showOnHover
 utilities.toasts.configLoaded
-utilities.toasts.fullscreen
+utilities.toasts.fullscreen =off
 utilities.toasts.kbLimit
-utilities.vpn.enabled
+utilities.vpn.enabled =false
 utilities.vpn.provider
 utilities.vpn.selectedProvider
 

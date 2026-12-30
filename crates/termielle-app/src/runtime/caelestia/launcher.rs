@@ -26,7 +26,7 @@ use crate::runtime::wm::{self, WmCommand};
 use crate::theme::wallpaper::CaelestiaScheme;
 use std::os::windows::ffi::OsStrExt as _;
 use termielle_core::{load_config, save_config_atomic};
-use termielle_wm::dotfiles::LauncherSize;
+use termielle_wm::dotfiles::{AppList, LauncherSize};
 use termielle_wm::schemes::PRESETS;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{
@@ -84,6 +84,34 @@ struct InstalledApp {
     name: String,
     lower: String,
     idlist: Vec<u8>,
+}
+
+/// The apps to list for `query`, best match first and favourites ahead of
+/// equal matches. Hidden apps never show.
+fn matching_apps<'a>(
+    apps: &'a [InstalledApp],
+    query: &str,
+    hidden: &AppList,
+    favourites: &AppList,
+) -> Vec<&'a InstalledApp> {
+    let mut found: Vec<_> = apps
+        .iter()
+        .filter_map(|app| {
+            let score = if query.is_empty() {
+                0
+            } else {
+                fuzzy_score(query, &app.lower)?
+            };
+            let key = (std::cmp::Reverse(score), !favourites.contains(&app.name));
+            (!hidden.contains(&app.name)).then_some((key, app))
+        })
+        .collect();
+    if query.is_empty() {
+        found.sort_by_key(|(key, _)| *key);
+    } else {
+        found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.lower.cmp(&b.1.lower)));
+    }
+    found.into_iter().map(|(_, app)| app).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -482,6 +510,8 @@ pub(crate) struct CaelestiaLauncher {
     thumbs: Thumbs,
     /// Actions from `shell.json` `launcher.actions`.
     user_actions: Vec<LauncherEntry>,
+    hidden: AppList,
+    favourites: AppList,
     /// The document index, started by the first search.
     files: Option<FileSearch>,
     folders: FolderSettings,
@@ -573,6 +603,8 @@ impl CaelestiaLauncher {
             composed,
             walls: None,
             user_actions: Vec::new(),
+            hidden: AppList::default(),
+            favourites: AppList::default(),
             thumbs: Arc::new(Mutex::new(HashMap::new())),
             files: None,
             folders: FolderSettings::default(),
@@ -587,6 +619,11 @@ impl CaelestiaLauncher {
     /// Takes any pending app/file launch handoff requested by [`Self::execute_selected`].
     pub(crate) fn take_pending_launch(&mut self) -> Option<Option<HWND>> {
         self.pending_launch.take()
+    }
+
+    pub(crate) fn set_app_lists(&mut self, hidden: &[String], favourites: &[String]) {
+        self.hidden = AppList::new(hidden);
+        self.favourites = AppList::new(favourites);
     }
 
     pub(crate) fn set_size(&mut self, size: LauncherSize) {
@@ -1450,23 +1487,7 @@ impl CaelestiaLauncher {
         self.request_files(&typed);
         let app_rows = max_rows - self.file_hits.len().min(MAX_FILE_ROWS.min(max_rows / 2));
         let apps_guard = self.apps.lock().unwrap_or_else(|e| e.into_inner());
-        let mut scored: Vec<(i32, &InstalledApp)> = if q_lower.is_empty() {
-            apps_guard
-                .iter()
-                .take(max_rows)
-                .map(|app| (0, app))
-                .collect()
-        } else {
-            let mut matches: Vec<(i32, &InstalledApp)> = apps_guard
-                .iter()
-                .filter_map(|app| fuzzy_score(&q_lower, &app.lower).map(|s| (s, app)))
-                .collect();
-            matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.lower.cmp(&b.1.lower)));
-            matches.truncate(max_rows);
-            matches
-        };
-
-        for (_, app) in scored.drain(..) {
+        for app in matching_apps(&apps_guard, &q_lower, &self.hidden, &self.favourites) {
             if out.len() >= app_rows {
                 break;
             }
@@ -2499,6 +2520,8 @@ mod tests {
                 None,
             )]))),
             user_actions: Vec::new(),
+            hidden: AppList::default(),
+            favourites: AppList::default(),
             files: None,
             folders: FolderSettings::default(),
             file_query: query.into(),
@@ -2733,6 +2756,24 @@ mod tests {
         assert!(l.handle_event(LauncherEvent::ImePreedit("x".into())));
         assert!(l.handle_event(LauncherEvent::ImeEnd));
         assert_eq!(l.ime_preedit, "");
+    }
+
+    #[test]
+    fn hidden_apps_never_show_and_favourites_come_first() {
+        let apps = ["Calculator", "Notepad", "Paint"].map(|name| InstalledApp {
+            name: name.to_owned(),
+            lower: name.to_lowercase(),
+            idlist: Vec::new(),
+        });
+        let list = |name: &str| AppList::new(&[name.to_owned()]);
+        let names = |query| -> Vec<&str> {
+            matching_apps(&apps, query, &list("notepad"), &list("Paint"))
+                .iter()
+                .map(|app| app.name.as_str())
+                .collect()
+        };
+        assert_eq!(names(""), ["Paint", "Calculator"]);
+        assert!(names("notepad").is_empty());
     }
 
     #[test]

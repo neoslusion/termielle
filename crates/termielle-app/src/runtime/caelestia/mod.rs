@@ -778,7 +778,10 @@ struct Shell {
     _compose: compose::ComposeThreadGuard,
 }
 
-fn sync_motion_config(params: &ShellParams) {
+/// Hands the settings that live outside [`Shell`] to their modules.
+fn sync_module_settings(params: &ShellParams) {
+    notifications::set_toast_time(params.details.notification_ms);
+    services::set_twelve_hour(params.details.twelve_hour_clock);
     let (style, speed) = if params.minimal_animations {
         (
             termielle_motion::Style::Calm,
@@ -798,8 +801,7 @@ impl Shell {
         termielle_motion::set_animations_enabled_probe(|| {
             !game_mode() && crate::win_util::system_animations_enabled()
         });
-        sync_motion_config(&params);
-        notifications::set_toast_time(params.details.notification_ms);
+        sync_module_settings(&params);
         let compose = compose::ComposeThreadGuard::new();
         if let Some(error) = compose.init_error() {
             crate::runtime::log_window_error(
@@ -1079,7 +1081,11 @@ impl Shell {
             None
         };
         let (clock, scheme) = (
-            format!("{:02}:{:02}", s.clock.hour, s.clock.minute),
+            format!(
+                "{:02}:{:02}",
+                services::shown_hour(s.clock.hour),
+                s.clock.minute
+            ),
             s.scheme,
         );
         let Some(i) = self.island.as_mut() else {
@@ -1595,7 +1601,10 @@ impl Shell {
     /// `showOnHover` asks; none while a fullscreen window has the screen.
     fn sync_edges(&mut self) {
         let on = !self.suppressed();
-        let hover = self.params.hover_panels;
+        let (mut hover, details) = (self.params.hover_panels, &self.params.details);
+        hover.dashboard &= details.panel_enabled("dashboard");
+        hover.osd &= details.panel_enabled("osd");
+        hover.sidebar &= details.panel_enabled("sidebar");
         let (left, edge) = (self.left_inset_dp(), self.edge_offset_dp());
         let (m, scale) = (self.services.monitor, self.services.scale);
         // On the frame when there is one, else a 2 px line.
@@ -1850,6 +1859,17 @@ impl Shell {
     fn on_commands(&mut self) {
         let mut changes = self.services.refresh();
         while let Ok(cmd) = self.rx.try_recv() {
+            let panel = match &cmd {
+                ShellMsg::ToggleLauncher => "launcher",
+                ShellMsg::ToggleDashboard => "dashboard",
+                ShellMsg::ToggleSession => "session",
+                ShellMsg::ToggleQuickSettings => "utilities",
+                ShellMsg::ToggleSidebar => "sidebar",
+                _ => "",
+            };
+            if !self.params.details.panel_enabled(panel) {
+                continue;
+            }
             match cmd {
                 ShellMsg::Reconfigure(next) => {
                     let dotfiles_changed = next.dotfiles != self.params.dotfiles
@@ -1858,8 +1878,7 @@ impl Shell {
                         self.watcher.reset();
                     }
                     self.params = *next;
-                    sync_motion_config(&self.params);
-                    notifications::set_toast_time(self.params.details.notification_ms);
+                    sync_module_settings(&self.params);
                     backdrop::set_look(self.params.transparency);
                     let _ = self.services.refresh();
                     self.sync_mic_watch();
@@ -1879,6 +1898,8 @@ impl Shell {
                         l.set_user_actions(&self.params.launcher_actions);
                         l.set_folders(&self.params.launcher_folders);
                         l.set_size(self.params.launcher_size);
+                        let details = &self.params.details;
+                        l.set_app_lists(&details.hidden_apps, &details.favourite_apps);
                         if l.toggle() {
                             l.present(s.panel.0, s.panel.1, left, bottom, s.scheme, true);
                         }
@@ -1893,6 +1914,8 @@ impl Shell {
                         l.set_user_actions(&self.params.launcher_actions);
                         l.set_folders(&self.params.launcher_folders);
                         l.set_size(self.params.launcher_size);
+                        let details = &self.params.details;
+                        l.set_app_lists(&details.hidden_apps, &details.favourite_apps);
                         l.open_with_query(">clip ");
                         l.present(s.panel.0, s.panel.1, left, bottom, s.scheme, true);
                     }
@@ -2028,8 +2051,10 @@ impl Shell {
                     }
                 }
                 ShellMsg::Brightness(level) => {
-                    self.brightness = Some(level);
-                    self.show_volume_osd();
+                    if self.params.details.osd_brightness {
+                        self.brightness = Some(level);
+                        self.show_volume_osd();
+                    }
                     self.sync_anim_timer(false);
                 }
                 ShellMsg::WallpaperChanged => {
@@ -2393,6 +2418,9 @@ impl Shell {
 
     /// Opens the volume pill and (re)starts its hold time.
     fn show_volume_osd(&mut self) {
+        if !self.params.details.panel_enabled("osd") {
+            return;
+        }
         if !self.panel_open {
             self.services.follow_pointer();
         }

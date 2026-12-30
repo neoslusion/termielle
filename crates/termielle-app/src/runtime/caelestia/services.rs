@@ -4,6 +4,8 @@
 //! every surface, together with a [`Changes`] set naming what differs since
 //! the last refresh. Surfaces redraw only for changes they show.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use termielle_wm::snapshot::{MonitorId, WmSnapshot};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -76,6 +78,30 @@ pub(super) struct Clock {
     pub(super) month: u16,
     pub(super) day: u16,
     pub(super) year: u16,
+}
+
+static TWELVE_HOUR: AtomicBool = AtomicBool::new(false);
+
+/// `None` follows Windows' own time format.
+pub(super) fn set_twelve_hour(on: Option<bool>) {
+    TWELVE_HOUR.store(on.unwrap_or_else(windows_twelve_hour), Ordering::Relaxed);
+}
+
+fn windows_twelve_hour() -> bool {
+    use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_ITIME};
+    let mut buf = [0u16; 4];
+    let len =
+        unsafe { GetLocaleInfoEx(windows::core::PCWSTR::null(), LOCALE_ITIME, Some(&mut buf)) };
+    len > 0 && buf[0] == u16::from(b'0')
+}
+
+/// The hour a clock shows, in the chosen format.
+pub(super) fn shown_hour(hour: u16) -> u16 {
+    if TWELVE_HOUR.load(Ordering::Relaxed) {
+        (hour + 11) % 12 + 1
+    } else {
+        hour
+    }
 }
 
 impl Clock {
