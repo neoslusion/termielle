@@ -175,6 +175,9 @@ impl AppConfig {
         if let Some(mic) = import.osd_microphone {
             self.island.wm.osd_microphone = mic;
         }
+        if let Some(ref details) = import.shell_details {
+            self.island.wm.shell_details = details.clone();
+        }
         if let Some(scroll) = import.bar_scroll {
             self.island.wm.bar_scroll = scroll;
         }
@@ -196,6 +199,15 @@ impl AppConfig {
         }
         if !import.keybinds.is_empty() {
             self.island.wm.keybinds = import.keybinds.clone();
+            if let Some(details) = &import.shell_details {
+                let step = details.brightness_step.min(100) as i8;
+                for bind in &mut self.island.wm.keybinds {
+                    if let termielle_wm::dotfiles::BindAction::Brightness(delta) = &mut bind.action
+                    {
+                        *delta = delta.signum() * step;
+                    }
+                }
+            }
         }
         if !import.exec_once.is_empty() {
             self.island.wm.exec_once = import.exec_once.clone();

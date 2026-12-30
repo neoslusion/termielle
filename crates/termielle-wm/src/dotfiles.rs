@@ -309,6 +309,101 @@ impl Default for BarScroll {
     }
 }
 
+/// A warning as the battery runs down (`general.battery.warnLevels`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatteryWarning {
+    pub level: u8,
+    #[serde(default = "BatteryWarning::usual_title")]
+    pub title: String,
+    #[serde(default = "BatteryWarning::usual_message")]
+    pub message: String,
+}
+
+impl BatteryWarning {
+    fn usual_title() -> String {
+        "Battery warning".to_owned()
+    }
+
+    fn usual_message() -> String {
+        "Battery level is low".to_owned()
+    }
+}
+
+/// Steps, times and warnings from `shell.json`; the numbers default to
+/// Caelestia's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShellDetails {
+    /// `services.audioIncrement`, in percent.
+    pub volume_step: u8,
+    /// `services.brightnessIncrement`, in percent.
+    pub brightness_step: u8,
+    /// `osd.hideDelay`, in milliseconds.
+    pub osd_hold_ms: u32,
+    /// `notifs.defaultExpireTimeout`, in milliseconds; `None` keeps
+    /// notifications up until they are closed (`notifs.expire` off).
+    pub notification_ms: Option<u32>,
+    /// Lowest level first.
+    pub battery_warnings: Vec<BatteryWarning>,
+}
+
+impl Default for ShellDetails {
+    fn default() -> Self {
+        Self {
+            volume_step: 10,
+            brightness_step: 10,
+            osd_hold_ms: 2000,
+            notification_ms: Some(5000),
+            battery_warnings: [5, 10, 20]
+                .map(|level| BatteryWarning {
+                    level,
+                    title: BatteryWarning::usual_title(),
+                    message: BatteryWarning::usual_message(),
+                })
+                .to_vec(),
+        }
+    }
+}
+
+impl ShellDetails {
+    fn from_shell_json(root: &serde_json::Value) -> Self {
+        let d = Self::default();
+        let number = |path: &str| root.pointer(path).and_then(serde_json::Value::as_f64);
+        let percent = |path: &str, default: u8| {
+            number(path).map_or(default, |v| (v * 100.0).round().clamp(1.0, 100.0) as u8)
+        };
+        let millis = |path: &str, default: u32| {
+            number(path)
+                .filter(|v| *v > 0.0)
+                .map_or(default, |v| v.clamp(200.0, 600_000.0) as u32)
+        };
+        let expires = root.pointer("/notifs/expire").and_then(|v| v.as_bool()) != Some(false);
+        let mut battery_warnings: Vec<BatteryWarning> = root
+            .pointer("/general/battery/warnLevels")
+            .and_then(serde_json::Value::as_array)
+            .map_or(d.battery_warnings, |levels| {
+                levels
+                    .iter()
+                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                    .collect()
+            });
+        for warning in &mut battery_warnings {
+            // Toasts here show plain text.
+            for tag in ["<b>", "</b>", "<i>", "</i>"] {
+                warning.message = warning.message.replace(tag, "");
+            }
+        }
+        battery_warnings.sort_by_key(|w| w.level);
+        Self {
+            volume_step: percent("/services/audioIncrement", d.volume_step),
+            brightness_step: percent("/services/brightnessIncrement", d.brightness_step),
+            osd_hold_ms: millis("/osd/hideDelay", d.osd_hold_ms),
+            notification_ms: expires.then(|| millis("/notifs/defaultExpireTimeout", 5000)),
+            battery_warnings,
+        }
+    }
+}
+
 /// Which short status toasts show (`shell.json` `utilities.toasts`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -392,6 +487,7 @@ pub struct DotfileImport {
     pub workspace_windows: Option<WorkspaceWindows>,
     /// `launcher.maxShown`: result rows in the launcher.
     pub launcher_max_shown: Option<u8>,
+    pub shell_details: Option<ShellDetails>,
     /// `shell-tokens.json` `sizes.launcher.itemWidth` / `itemHeight`.
     pub launcher_item_size: Option<(u32, u32)>,
     /// Enabled launcher actions; dangerous ones only with
@@ -1172,6 +1268,8 @@ pub fn parse_caelestia_shell_str(json: &str) -> Result<DotfileImport, String> {
         out.launcher_max_shown = Some(rows.min(u64::from(u8::MAX)) as u8);
     }
 
+    out.shell_details = Some(ShellDetails::from_shell_json(&root));
+
     // `utilities.toasts`
     if let Some(toasts) = root.pointer("/utilities/toasts") {
         let d = StatusToasts::default();
@@ -1340,6 +1438,7 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
     take_opt!(osd_microphone);
     take_opt!(workspace_windows);
     take_opt!(launcher_max_shown);
+    take_opt!(shell_details);
     take_opt!(launcher_item_size);
     take_opt!(launcher_actions);
     take_opt!(terminal);
@@ -3766,6 +3865,28 @@ bind = SUPER+ALT, L, global, caelestia:lock
                 ..StatusToasts::default()
             })
         );
+    }
+
+    #[test]
+    fn reads_steps_times_and_battery_warnings() {
+        let read = |text| {
+            parse_caelestia_shell_str(text)
+                .unwrap()
+                .shell_details
+                .unwrap()
+        };
+        assert_eq!(read("{}"), ShellDetails::default());
+        let got = read(
+            r#"{"services":{"audioIncrement":0.05},"osd":{"hideDelay":900},
+                "notifs":{"expire":false},"general":{"battery":{"warnLevels":[
+                {"level":20,"title":"Low"},{"level":5,"message":"Plug in <b>now</b>"}]}}}"#,
+        );
+        assert_eq!((got.volume_step, got.brightness_step), (5, 10));
+        assert_eq!((got.osd_hold_ms, got.notification_ms), (900, None));
+        let levels: Vec<u8> = got.battery_warnings.iter().map(|w| w.level).collect();
+        assert_eq!(levels, [5, 20]);
+        assert_eq!(got.battery_warnings[0].title, "Battery warning");
+        assert_eq!(got.battery_warnings[0].message, "Plug in now");
     }
 
     #[test]

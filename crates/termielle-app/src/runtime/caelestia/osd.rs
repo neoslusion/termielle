@@ -27,8 +27,6 @@ const OSD_CLASS: PCWSTR = w!("TermielleCaelestiaOsd");
 const OSD_W_DP: u32 = 44;
 const OSD_H_DP: u32 = 168;
 const OSD_SLIDE_DP: f32 = 18.0;
-/// How long the pill stays up after the last change, in ms.
-pub(super) const HOLD_MS: u32 = 1600;
 
 unsafe extern "system" fn osd_wndproc(
     hwnd: HWND,

@@ -277,6 +277,8 @@ pub(crate) struct VerticalBar {
     last_key: Option<BarKey>,
     /// What the wheel does (`bar.scrollActions`).
     scroll: termielle_wm::dotfiles::BarScroll,
+    /// Volume and brightness percent per wheel notch.
+    steps: (u8, u8),
     /// Caps Lock and Num Lock.
     locks: (bool, bool),
     privacy: termielle_platform::privacy::PrivacyState,
@@ -338,12 +340,14 @@ enum WheelAction {
 }
 
 /// Over the workspaces it switches workspace; elsewhere the top half of the
-/// bar steps the volume and the bottom half the brightness, by 10%.
+/// bar steps the volume and the bottom half the brightness, by
+/// `(volume, brightness)` percent.
 fn wheel_action(
     scroll: termielle_wm::dotfiles::BarScroll,
     on_workspaces: bool,
     upper_half: bool,
     delta: i16,
+    steps: (u8, u8),
 ) -> Option<WheelAction> {
     if delta == 0 {
         return None;
@@ -354,11 +358,16 @@ fn wheel_action(
             .workspaces
             .then_some(WheelAction::Workspace(if up { -1 } else { 1 }));
     }
-    let step = if up { 10 } else { -10 };
+    let step = |percent: u8| {
+        let percent = percent.min(100) as i8;
+        if up { percent } else { -percent }
+    };
     if upper_half {
-        scroll.volume.then_some(WheelAction::Volume(step))
+        scroll.volume.then_some(WheelAction::Volume(step(steps.0)))
     } else {
-        scroll.brightness.then_some(WheelAction::Brightness(step))
+        scroll
+            .brightness
+            .then_some(WheelAction::Brightness(step(steps.1)))
     }
 }
 
@@ -385,7 +394,13 @@ impl VerticalBar {
         out
     }
 
-    pub(crate) fn set_scroll(&mut self, scroll: termielle_wm::dotfiles::BarScroll) {
+    /// `steps` are the volume and brightness percent of one wheel notch.
+    pub(crate) fn set_scroll(
+        &mut self,
+        scroll: termielle_wm::dotfiles::BarScroll,
+        steps: (u8, u8),
+    ) {
+        self.steps = steps;
         self.scroll = scroll;
     }
 
@@ -440,6 +455,7 @@ impl VerticalBar {
             last_top: 0,
             last_key: None,
             scroll: termielle_wm::dotfiles::BarScroll::default(),
+            steps: (10, 10),
             locks: (false, false),
             privacy: termielle_platform::privacy::PrivacyState::default(),
             ws_windows: termielle_wm::dotfiles::WorkspaceWindows::default(),
@@ -576,7 +592,7 @@ impl VerticalBar {
                 });
                 let upper_half = pt.y < self.frame.height as i32 / 2;
                 self.focus_own_monitor();
-                match wheel_action(self.scroll, on_workspaces, upper_half, delta) {
+                match wheel_action(self.scroll, on_workspaces, upper_half, delta, self.steps) {
                     Some(WheelAction::Workspace(step)) => {
                         // With a special workspace shown, the wheel closes it first.
                         if let Some(name) = wm::latest_snapshot().active_special_workspace {
@@ -1653,19 +1669,19 @@ mod wheel_tests {
     fn wheel_switches_workspaces_then_volume_above_and_brightness_below() {
         let all = BarScroll::default();
         assert_eq!(
-            wheel_action(all, true, true, 120),
+            wheel_action(all, true, true, 120, (5, 10)),
             Some(WheelAction::Workspace(-1))
         );
         assert_eq!(
-            wheel_action(all, true, false, -120),
+            wheel_action(all, true, false, -120, (5, 10)),
             Some(WheelAction::Workspace(1))
         );
         assert_eq!(
-            wheel_action(all, false, true, 120),
-            Some(WheelAction::Volume(10))
+            wheel_action(all, false, true, 120, (5, 10)),
+            Some(WheelAction::Volume(5))
         );
         assert_eq!(
-            wheel_action(all, false, false, -120),
+            wheel_action(all, false, false, -120, (5, 10)),
             Some(WheelAction::Brightness(-10))
         );
         let none = BarScroll {
@@ -1673,8 +1689,8 @@ mod wheel_tests {
             volume: false,
             brightness: false,
         };
-        assert_eq!(wheel_action(none, true, true, 120), None);
-        assert_eq!(wheel_action(all, false, true, 0), None);
+        assert_eq!(wheel_action(none, true, true, 120, (5, 10)), None);
+        assert_eq!(wheel_action(all, false, true, 0, (5, 10)), None);
     }
 }
 

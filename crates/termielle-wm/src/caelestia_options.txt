@@ -42,6 +42,12 @@ utilities.toasts.kbLayoutChanged
 utilities.toasts.nowPlaying
 utilities.toasts.numLockChanged
 utilities.toasts.vpnChanged
+general.battery.warnLevels
+notifs.defaultExpireTimeout
+notifs.expire
+osd.hideDelay
+services.audioIncrement
+services.brightnessIncrement
 services.weatherLocation
 services.weatherUnits
 
@@ -126,7 +132,6 @@ general.apps.audio
 general.apps.explorer
 general.apps.playback
 general.battery.criticalLevel
-general.battery.warnLevels
 general.language
 general.logo
 general.mediaGifSpeedAdjustment
@@ -150,24 +155,19 @@ nexus.networkRescanInterval
 nexus.wallpapersPerRow
 notifs.actionOnClick
 notifs.clearThreshold
-notifs.defaultExpireTimeout
 notifs.expandThreshold
-notifs.expire
 notifs.fullscreen
 notifs.fullscreenExpireTimeout
 notifs.groupPreviewNum
 notifs.openExpanded
 osd.enableBrightness
 osd.enabled
-osd.hideDelay
 paths.lockNoNotifsPic
 paths.lyricsDir
 paths.mediaGif
 paths.noNotifsPic
 paths.sessionGif
 paths.wallpaperDir
-services.audioIncrement
-services.brightnessIncrement
 services.clockFormat
 services.dataUnits
 services.defaultPlayer

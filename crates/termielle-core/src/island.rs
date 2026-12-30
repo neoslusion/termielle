@@ -125,6 +125,8 @@ pub struct WmConfig {
     pub launcher_size: termielle_wm::dotfiles::LauncherSize,
     /// Which short status toasts the Caelestia shell shows.
     pub status_toasts: termielle_wm::dotfiles::StatusToasts,
+    /// Steps, times and battery warnings from Caelestia's `shell.json`.
+    pub shell_details: termielle_wm::dotfiles::ShellDetails,
     /// The microphone level beside the volume in the pop-up (Caelestia's
     /// `osd.enableMicrophone`, off by default there too).
     pub osd_microphone: bool,
@@ -245,6 +247,7 @@ impl Default for WmConfig {
             hover_panels: termielle_wm::dotfiles::HoverPanels::default(),
             bar_scroll: termielle_wm::dotfiles::BarScroll::default(),
             status_toasts: termielle_wm::dotfiles::StatusToasts::default(),
+            shell_details: termielle_wm::dotfiles::ShellDetails::default(),
             osd_microphone: false,
             workspace_windows: termielle_wm::dotfiles::WorkspaceWindows::default(),
             launcher_size: termielle_wm::dotfiles::LauncherSize::default(),

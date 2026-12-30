@@ -4,7 +4,7 @@
 //! corner of the outer frame with smooth slide+fade animation (`DrawerAnimator`),
 //! click-to-dismiss, "Clear All" pill, Do Not Disturb support, and auto-expiry.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,15 @@ const CARD_GAP_DP: u32 = 8;
 const CLEAR_ROW_H_DP: u32 = 26;
 const MAX_VISIBLE_TOASTS: usize = 4;
 const TOAST_SLIDE_DP: f32 = 22.0;
-const DEFAULT_TTL: Duration = Duration::from_millis(4500);
+/// How long a toast shows, in milliseconds (`shell.json`
+/// `notifs.defaultExpireTimeout`).
+static TOAST_MS: AtomicU32 = AtomicU32::new(5000);
+
+/// `None` keeps toasts up until they are closed.
+pub(super) fn set_toast_time(ms: Option<u32>) {
+    const A_DAY: u32 = 24 * 60 * 60 * 1000;
+    TOAST_MS.store(ms.unwrap_or(A_DAY), Ordering::Relaxed);
+}
 /// Notifications the sidebar keeps after their toast is gone.
 const HISTORY_LEN: usize = 50;
 
@@ -207,7 +215,8 @@ impl ToastQueue {
                 body,
                 link,
                 avatar,
-                expires_at: now + DEFAULT_TTL,
+                expires_at: now
+                    + Duration::from_millis(u64::from(TOAST_MS.load(Ordering::Relaxed))),
             },
         );
         self.items.truncate(MAX_VISIBLE_TOASTS);

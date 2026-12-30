@@ -175,6 +175,7 @@ struct ShellParams {
     motion_scale: f32,
     bar_scroll: termielle_wm::dotfiles::BarScroll,
     status_toasts: termielle_wm::dotfiles::StatusToasts,
+    details: termielle_wm::dotfiles::ShellDetails,
     osd_microphone: bool,
     workspace_windows: termielle_wm::dotfiles::WorkspaceWindows,
     launcher_actions: Vec<termielle_wm::dotfiles::LauncherActionDef>,
@@ -210,6 +211,7 @@ impl ShellParams {
             motion_scale: cfg.wm.motion_scale,
             bar_scroll: cfg.wm.bar_scroll,
             status_toasts: cfg.wm.status_toasts,
+            details: cfg.wm.shell_details.clone(),
             osd_microphone: cfg.wm.osd_microphone,
             workspace_windows: cfg.wm.workspace_windows,
             launcher_actions: cfg.wm.launcher_actions.clone(),
@@ -529,6 +531,23 @@ fn status_toasts(
     out
 }
 
+/// The warning for a battery that ran down past one of `levels` (lowest
+/// first) since the last look; plugged in or not seen before counts as full.
+fn battery_warning(
+    prev: Option<StatusState>,
+    now: StatusState,
+    levels: &[termielle_wm::dotfiles::BatteryWarning],
+) -> Option<&termielle_wm::dotfiles::BatteryWarning> {
+    let (plugged, level) = now.charging?;
+    let before = match prev.and_then(|p| p.charging) {
+        Some((false, level)) => level,
+        _ => 100,
+    };
+    levels
+        .iter()
+        .find(|w| !plugged && level <= w.level && before > w.level)
+}
+
 /// The language name Windows gives a keyboard layout, such as
 /// "English (United States)".
 fn layout_name(langid: u16) -> String {
@@ -780,6 +799,7 @@ impl Shell {
             !game_mode() && crate::win_util::system_animations_enabled()
         });
         sync_motion_config(&params);
+        notifications::set_toast_time(params.details.notification_ms);
         let compose = compose::ComposeThreadGuard::new();
         if let Some(error) = compose.init_error() {
             crate::runtime::log_window_error(
@@ -1001,7 +1021,10 @@ impl Shell {
                 p.frame_rounding,
                 s.scheme,
             );
-            c.bar.set_scroll(p.bar_scroll);
+            c.bar.set_scroll(
+                p.bar_scroll,
+                (p.details.volume_step, p.details.brightness_step),
+            );
             c.bar.set_workspace_windows(p.workspace_windows);
             anim |= c.bar.render(&bar::BarInput {
                 fullscreen_suppressed: suppressed,
@@ -1435,7 +1458,10 @@ impl Shell {
         let primary = shown.iter().find(|m| m.primary);
         let bar_anim = others_anim
             | self.vbar.as_mut().is_some_and(|bar| {
-                bar.set_scroll(p.bar_scroll);
+                bar.set_scroll(
+                    p.bar_scroll,
+                    (p.details.volume_step, p.details.brightness_step),
+                );
                 bar.set_workspace_windows(p.workspace_windows);
                 bar.set_monitor(primary.map(|m| m.id));
                 notifications::set_dnd_toast(p.status_toasts.dnd);
@@ -1616,7 +1642,9 @@ impl Shell {
             Some(Edge::Osd) => {
                 if self.vol_osd.as_ref().is_some_and(VolumeOsd::is_open) {
                     // Keeps it up while the pointer stays on the edge.
-                    self.osd_timer = unsafe { SetTimer(None, self.osd_timer, osd::HOLD_MS, None) };
+                    self.osd_timer = unsafe {
+                        SetTimer(None, self.osd_timer, self.params.details.osd_hold_ms, None)
+                    };
                 } else {
                     self.pulse_edge_light();
                     let _ = self.services.refresh_volume();
@@ -1831,6 +1859,7 @@ impl Shell {
                     }
                     self.params = *next;
                     sync_motion_config(&self.params);
+                    notifications::set_toast_time(self.params.details.notification_ms);
                     backdrop::set_look(self.params.transparency);
                     let _ = self.services.refresh();
                     self.sync_mic_watch();
@@ -2379,7 +2408,8 @@ impl Shell {
             }
             self.sync_island();
             // Passing the running id restarts the hold time.
-            self.osd_timer = unsafe { SetTimer(None, self.osd_timer, osd::HOLD_MS, None) };
+            self.osd_timer =
+                unsafe { SetTimer(None, self.osd_timer, self.params.details.osd_hold_ms, None) };
             return;
         }
         let right = self.edge_offset_dp();
@@ -2397,7 +2427,8 @@ impl Shell {
             s.scheme,
         );
         // Passing the running id restarts the hold time.
-        self.osd_timer = unsafe { SetTimer(None, self.osd_timer, osd::HOLD_MS, None) };
+        self.osd_timer =
+            unsafe { SetTimer(None, self.osd_timer, self.params.details.osd_hold_ms, None) };
     }
 
     fn on_notification_input(&mut self) {
@@ -2701,6 +2732,11 @@ impl Shell {
             for (title, body) in status_toasts(prev, now, self.params.status_toasts) {
                 notifications::push_status_toast(title, body);
             }
+        }
+        if let Some(warning) =
+            battery_warning(self.status, now, &self.params.details.battery_warnings)
+        {
+            notifications::push_status_toast(&warning.title, warning.message.clone());
         }
         let locks_changed = self
             .status
@@ -3212,6 +3248,28 @@ mod status_tests {
         );
         // An unknown layout (no focused window) is no change.
         assert!(status_toasts(base, StatusState { layout: 0, ..base }, all).is_empty());
+    }
+
+    #[test]
+    fn each_battery_warning_shows_once_on_the_way_down() {
+        let levels = [5, 20].map(|level| termielle_wm::dotfiles::BatteryWarning {
+            level,
+            title: String::new(),
+            message: String::new(),
+        });
+        let at = |plugged, level| StatusState {
+            caps: false,
+            num: false,
+            charging: Some((plugged, level)),
+            layout: 0,
+        };
+        let warned = |prev, now| super::battery_warning(prev, now, &levels).map(|w| w.level);
+        assert_eq!(warned(Some(at(false, 21)), at(false, 20)), Some(20));
+        assert_eq!(warned(Some(at(false, 20)), at(false, 19)), None);
+        assert_eq!(warned(Some(at(false, 30)), at(false, 4)), Some(5));
+        assert_eq!(warned(Some(at(true, 15)), at(false, 15)), Some(20));
+        assert_eq!(warned(Some(at(false, 21)), at(true, 20)), None);
+        assert_eq!(warned(None, at(false, 12)), Some(20), "low at the start");
     }
 
     #[test]
