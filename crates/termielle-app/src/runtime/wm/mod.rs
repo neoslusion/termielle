@@ -38,7 +38,7 @@ use termielle_core::{IslandConfig, WmConfig};
 use termielle_wm::dotfiles::{BindAction, resolve_cross_env_command};
 use termielle_wm::geometry::{Direction, Rect};
 use termielle_wm::groupbar::TabBar;
-use termielle_wm::rules::{WindowAlphas, WindowDescriptor};
+use termielle_wm::rules::{IdleInhibit, WindowAlphas, WindowDescriptor};
 use termielle_wm::snapshot::{
     ClientInfo, LayoutMode, MonitorId, MonitorSnapshot, WindowId, WmSnapshot,
 };
@@ -53,6 +53,9 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
@@ -565,7 +568,9 @@ struct WmRuntime {
     cloaked: HashSet<isize>,
     opacity: opacity::Opacity,
     /// What the rules say about each window: matching them is slow.
-    looks: HashMap<isize, (WindowAlphas, Option<u8>)>,
+    looks: HashMap<isize, Look>,
+    /// Whether a window's `idle_inhibit` rule keeps the screen on now.
+    awake: bool,
     /// Windows seen since they were created: rules place only new ones.
     known: HashSet<isize>,
     slider: Slider,
@@ -615,6 +620,7 @@ impl WmRuntime {
             cloaked: HashSet::new(),
             opacity: opacity::Opacity::default(),
             looks: HashMap::new(),
+            awake: false,
             known: HashSet::new(),
             slider: Slider::default(),
             slide_count: 0,
@@ -1495,13 +1501,31 @@ impl WmRuntime {
         let focused = self.wm.focused_window();
         let mut now = HashMap::new();
         let mut wanted = Vec::new();
+        let mut keep_shape = Vec::new();
+        let mut awake = false;
         for id in self.wm.managed_windows().filter(|_| self.config.enabled) {
-            let look = self.looks.get(&id.0).copied().unwrap_or_else(|| {
-                let alphas = self.wm.window_alphas(id, self.config.window_opacity);
-                (alphas, self.wm.window_rounding(id))
+            let look = self.looks.get(&id.0).copied().unwrap_or_else(|| Look {
+                alphas: self.wm.window_alphas(id, self.config.window_opacity),
+                rounding: self.wm.window_rule(id, |r| r.rounding),
+                idle: self
+                    .wm
+                    .window_rule(id, |r| r.idle_inhibit)
+                    .unwrap_or_default(),
+                keep_shape: self.wm.window_rule(id, |r| r.keep_aspect_ratio) == Some(true),
             });
+            if look.keep_shape && self.wm.is_floating(id) {
+                keep_shape.push(id);
+            }
+            awake |= match look.idle {
+                IdleInhibit::None => false,
+                IdleInhibit::Always => true,
+                IdleInhibit::Focus => focused == Some(id),
+                IdleInhibit::Fullscreen => {
+                    !self.cloaked.contains(&id.0) && covers_its_monitor(HWND(id.0 as *mut c_void))
+                }
+            };
             now.insert(id.0, look);
-            let ([active, inactive, fullscreen], _) = look;
+            let [active, inactive, fullscreen] = look.alphas;
             let usual = if focused == Some(id) {
                 active
             } else {
@@ -1516,6 +1540,23 @@ impl WmRuntime {
         }
         self.looks = now;
         self.opacity.sync(wanted.into_iter());
+        mouse::set_keep_shape(keep_shape);
+        self.set_awake(awake);
+    }
+
+    /// Windows drops the request by itself if this thread ends.
+    fn set_awake(&mut self, on: bool) {
+        if on == self.awake {
+            return;
+        }
+        let flags = if on {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        if unsafe { SetThreadExecutionState(flags) }.0 != 0 {
+            self.awake = on;
+        }
     }
 
     /// Moving pictures cover the windows during an animation; the tabs come
@@ -1579,7 +1620,7 @@ impl WmRuntime {
                 }),
         );
         let radius = focused
-            .and_then(|id| self.looks.get(&id.0)?.1)
+            .and_then(|id| self.looks.get(&id.0)?.rounding)
             .map_or(self.config.border_radius, u32::from);
         border.sync(target, enabled, self.config.border_width, radius, scheme);
     }
@@ -1590,6 +1631,15 @@ impl WmRuntime {
         }
         persist_cloak_journal(&self.cloaked);
     }
+}
+
+/// How the rules make a window look and behave.
+#[derive(Clone, Copy)]
+struct Look {
+    alphas: WindowAlphas,
+    rounding: Option<u8>,
+    idle: IdleInhibit,
+    keep_shape: bool,
 }
 
 /// Whether an app fills the screen, as games and videos do. A maximized window

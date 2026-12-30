@@ -36,6 +36,7 @@ struct ActiveDrag {
     start_cursor: POINT,
     start_rect: RECT,
     corner: Corner,
+    keep_shape: bool,
     /// Held by a key (`bindm = Super, Z, movewindow`), not a mouse button.
     by_key: bool,
 }
@@ -53,6 +54,7 @@ impl ActiveDrag {
                 left: pt.x < (rect.left + rect.right) / 2,
                 top: pt.y < (rect.top + rect.bottom) / 2,
             },
+            keep_shape: KEEP_SHAPE.with_borrow(|w| w.contains(&WindowId(hwnd.0 as isize))),
             by_key,
         })
     }
@@ -62,8 +64,18 @@ impl ActiveDrag {
         let r = self.start_rect;
         let dx = pt.x - self.start_cursor.x;
         let dy = pt.y - self.start_cursor.y;
-        let w = (r.right - r.left + if self.corner.left { -dx } else { dx }).max(240);
-        let h = (r.bottom - r.top + if self.corner.top { -dy } else { dy }).max(160);
+        let (old_w, old_h) = (r.right - r.left, r.bottom - r.top);
+        let mut w = (old_w + if self.corner.left { -dx } else { dx }).max(240);
+        let mut h = (old_h + if self.corner.top { -dy } else { dy }).max(160);
+        if self.keep_shape && old_w > 0 && old_h > 0 {
+            // As Hyprland does, the side pulled further decides.
+            let ratio = f64::from(old_h) / f64::from(old_w);
+            if f64::from(w) * ratio > f64::from(h) {
+                h = (f64::from(w) * ratio).round() as i32;
+            } else {
+                w = (f64::from(h) / ratio).round() as i32;
+            }
+        }
         let x = if self.corner.left {
             r.right - w
         } else {
@@ -157,9 +169,15 @@ thread_local! {
     static WHEEL_BINDS: RefCell<Vec<(ModMask, bool, WmCommand)>> = const { RefCell::new(Vec::new()) };
     /// Scrolling not yet worth a full notch.
     static WHEEL_REST: Cell<i32> = const { Cell::new(0) };
+    /// Floating windows that keep their shape when resized.
+    static KEEP_SHAPE: RefCell<Vec<WindowId>> = const { RefCell::new(Vec::new()) };
     static DRAG_STATE: RefCell<Option<ActiveDrag>> = const { RefCell::new(None) };
     static MOUSE_ENABLED: RefCell<bool> = const { RefCell::new(false) };
     static MOUSE_MOD: RefCell<ModSpec> = const { RefCell::new(ModSpec { ctrl: false, alt: false, win: true }) };
+}
+
+pub(super) fn set_keep_shape(windows: Vec<WindowId>) {
+    KEEP_SHAPE.set(windows);
 }
 
 fn wheel_command(held: ModMask, down: bool) -> Option<WmCommand> {
@@ -376,6 +394,31 @@ impl Drop for AltMouseHook {
 mod tests {
     use super::*;
     use termielle_wm::dotfiles::BindAction;
+
+    #[test]
+    fn resizing_keeps_the_shape_when_a_rule_asks() {
+        let mut drag = ActiveDrag {
+            kind: DragKind::Resize,
+            hwnd: HWND::default(),
+            start_cursor: POINT { x: 0, y: 0 },
+            start_rect: RECT {
+                left: 1000,
+                top: 1000,
+                right: 1800,
+                bottom: 1400,
+            },
+            corner: Corner {
+                left: true,
+                top: true,
+            },
+            keep_shape: true,
+            by_key: false,
+        };
+        let to = POINT { x: -200, y: 0 };
+        assert_eq!(drag.resized(to), (800, 900, 1000, 500));
+        drag.keep_shape = false;
+        assert_eq!(drag.resized(to), (800, 1000, 1000, 400));
+    }
 
     #[test]
     fn dotfile_wheel_binds_replace_the_default_steps() {

@@ -444,9 +444,13 @@ impl WindowManager {
         })
     }
 
-    /// The corner radius the rules give a window.
-    pub fn window_rounding(&self, window: WindowId) -> Option<u8> {
-        rules::window_rounding(self.descriptors.get(&window)?, &self.settings.rules)
+    /// What the rules give a window; see [`rules::last_match`].
+    pub fn window_rule<T>(
+        &self,
+        window: WindowId,
+        value: impl Fn(&WindowRule) -> Option<T>,
+    ) -> Option<T> {
+        rules::last_match(self.descriptors.get(&window)?, &self.settings.rules, value)
     }
 
     pub fn is_ignored(&self, window: WindowId) -> bool {

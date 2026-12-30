@@ -116,10 +116,47 @@ pub fn window_alphas(
     })
 }
 
-/// The corner radius the rules give a window; later rules win.
-pub fn window_rounding(desc: &WindowDescriptor, rules: &[WindowRule]) -> Option<u8> {
-    let mut rules = rules.iter().rev().filter(|r| r.rounding.is_some());
-    rules.find(|r| r.matches(desc)).and_then(|r| r.rounding)
+/// `idle_inhibit`: when a window keeps the screen on.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IdleInhibit {
+    #[default]
+    None,
+    Always,
+    Focus,
+    Fullscreen,
+}
+
+impl IdleInhibit {
+    pub fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "none" => Self::None,
+            "always" => Self::Always,
+            "focus" => Self::Focus,
+            "fullscreen" => Self::Fullscreen,
+            _ => return None,
+        })
+    }
+
+    /// As written in a Hyprland rule.
+    pub fn to_hypr(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Always => "always",
+            Self::Focus => "focus",
+            Self::Fullscreen => "fullscreen",
+        }
+    }
+}
+
+/// What the last matching rule that sets `value` gives a window.
+pub fn last_match<T>(
+    desc: &WindowDescriptor,
+    rules: &[WindowRule],
+    value: impl Fn(&WindowRule) -> Option<T>,
+) -> Option<T> {
+    let mut rules = rules.iter().rev().filter(|r| value(r).is_some());
+    rules.find(|r| r.matches(desc)).and_then(&value)
 }
 
 /// Declarative window matching rule (case-insensitive substring / exact match).
@@ -146,6 +183,9 @@ pub struct WindowRule {
     pub opaque: Option<bool>,
     /// `rounding`: the corner radius.
     pub rounding: Option<u8>,
+    pub idle_inhibit: Option<IdleInhibit>,
+    /// `keep_aspect_ratio`: mouse resizing keeps a floating window's shape.
+    pub keep_aspect_ratio: Option<bool>,
     /// `match:fullscreen`, checked for `opacity` and `opaque` alone: the
     /// importer refuses rules that do anything else on this condition.
     pub fullscreen: Option<bool>,

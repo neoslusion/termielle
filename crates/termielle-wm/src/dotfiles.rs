@@ -10,7 +10,7 @@ use crate::animation::Animations;
 use crate::coverage::{self, Coverage, Group, Skip};
 use crate::geometry::Direction;
 use crate::groupbar::{GroupBar, GroupBorders};
-use crate::rules::{Alpha, RuleAction, RuleLen, WindowAlphas, WindowRule};
+use crate::rules::{Alpha, IdleInhibit, RuleAction, RuleLen, WindowAlphas, WindowRule};
 use crate::snapshot::{LayoutMode, WindowId};
 
 /// A portable WM keybinding parsed from Hyprland `bind = MOD, KEY, DISPATCHER, ARG`.
@@ -1708,6 +1708,15 @@ pub fn export_hyprland_conf(params: &HyprExport<'_>) -> String {
             if let Some(radius) = rule.rounding {
                 out.push_str(&format!("windowrulev2 = rounding {radius}, {cond_str}\n"));
             }
+            if let Some(mode) = rule.idle_inhibit {
+                let mode = mode.to_hypr();
+                out.push_str(&format!("windowrulev2 = idle_inhibit {mode}, {cond_str}\n"));
+            }
+            if let Some(on) = rule.keep_aspect_ratio {
+                out.push_str(&format!(
+                    "windowrulev2 = keep_aspect_ratio {on}, {cond_str}\n"
+                ));
+            }
         }
     }
 
@@ -2830,6 +2839,13 @@ fn parse_window_rule(
                     .map(str::to_owned)
             }
             "opaque" => e.opaque = Some(flag),
+            "keep_aspect_ratio" | "keepaspectratio" => e.keep_aspect_ratio = Some(flag),
+            "idle_inhibit" | "idleinhibit" => {
+                e.idle_inhibit = args.first().and_then(|v| IdleInhibit::parse(v));
+                if e.idle_inhibit.is_none() {
+                    ignored.push(lower.clone());
+                }
+            }
             "rounding" => {
                 e.rounding = args.first().and_then(|v| v.parse().ok());
                 if e.rounding.is_none() {
@@ -2852,8 +2868,8 @@ fn parse_window_rule(
     if fullscreen && (arranges(&rule.effect) || rule.adds_tag.is_some()) {
         unsupported = Some("a match on `fullscreen`".to_owned());
     }
-    // `size`, `move`, `center` and `pin` act on floating windows alone, so
-    // there this condition says nothing new.
+    // `size`, `move`, `center`, `pin` and `keep_aspect_ratio` act on floating
+    // windows alone, so there this condition says nothing new.
     let implied = floating == Some(true)
         && rule.adds_tag.is_none()
         && !has_effect(&WindowRule {
@@ -2861,6 +2877,7 @@ fn parse_window_rule(
             position: None,
             center: false,
             pin: false,
+            keep_aspect_ratio: None,
             ..rule.effect.clone()
         });
     if floating.is_some() && !implied {
@@ -2916,6 +2933,8 @@ fn arranges(r: &WindowRule) -> bool {
         || r.position.is_some()
         || r.center
         || r.pin
+        || r.idle_inhibit.is_some()
+        || r.keep_aspect_ratio.is_some()
 }
 
 /// Turns parsed rules into window rules. A rule on a tag applies to each
@@ -4100,10 +4119,15 @@ bind = SUPER+ALT, L, global, caelestia:lock
              windowrule = opacity 0.5, match:float true\n\
              windowrule = rounding 10, match:class steam\n\
              windowrule = rounding 3, match:xwayland 1, match:title win[0-9]+\n\
+             windowrule = idle_inhibit always, match:class game\n\
+             windowrule = keep_aspect_ratio true, match:float true\n\
+             windowrule = idle_inhibit sometimes, match:class game\n\
              misc:on_focus_under_fullscreen = 1\n",
             ImportOptions::default(),
         );
-        assert_eq!(read.rules.len(), 2, "{:?}", read.rules);
+        assert_eq!(read.rules.len(), 4, "{:?}", read.rules);
+        assert_eq!(read.rules[2].idle_inhibit, Some(IdleInhibit::Always));
+        assert_eq!(read.rules[3].keep_aspect_ratio, Some(true));
         assert!(read.rules[0].center && read.rules[0].process.is_none());
         assert_eq!(read.rules[1].rounding, Some(10));
         assert_eq!(read.focus_ends_maximized, Some(false));
