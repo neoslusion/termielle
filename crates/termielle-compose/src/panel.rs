@@ -67,6 +67,7 @@ use windows::core::{BOOL, GUID, HSTRING, Interface, PCWSTR, Result, h, w};
 use windows_numerics::{Vector2, Vector3};
 
 use crate::FrameBuffer;
+use crate::text_layer::{TextLayer, TextStrip, arrive, detach};
 use termielle_motion::{Animated, DrawerAnimator, Spring, animations_enabled, current_motion};
 use termielle_platform::win_util::{mark_shell_overlay, trim_process_heap};
 
@@ -310,7 +311,7 @@ pub(crate) struct ComposeGfx {
     factory: ID2D1Factory1,
     d3d: RefCell<ID3D11Device>,
     device: RefCell<ID2D1Device>,
-    surfaces: windows::UI::Composition::CompositionGraphicsDevice,
+    pub(crate) surfaces: windows::UI::Composition::CompositionGraphicsDevice,
 }
 
 fn create_d3d_device() -> Result<ID3D11Device> {
@@ -456,6 +457,8 @@ struct HighlightVisual {
 
 /// Parameters for a zero-CPU GPU scrolling marquee strip (`parts::Marquee`).
 pub struct MarqueeSpec<'a> {
+    /// The [`TextStrip`] slot this text takes the place of.
+    pub slot: &'static str,
     /// Visible slot in physical pixels `(x, y, w, h)`.
     pub rect: (f32, f32, f32, f32),
     /// Horizontal repeat stride in physical pixels (text width + gap).
@@ -469,6 +472,7 @@ pub struct MarqueeSpec<'a> {
 }
 
 struct MarqueeVisual {
+    slot: &'static str,
     visual: SpriteVisual,
     _surface: CompositionDrawingSurface,
     key: (i32, i32, i32, i32, i32, u64),
@@ -610,6 +614,7 @@ pub struct ComposedPanel {
     caret: Option<(SpriteVisual, [u8; 4])>,
     /// Zero-CPU DWM scrolling marquee with soft left/right mask edges.
     marquee: Option<MarqueeVisual>,
+    texts: TextLayer,
     /// Character frames uploaded once as a vertical strip over `content`.
     flipbook: Option<FlipbookVisual>,
     pressed: bool,
@@ -710,6 +715,7 @@ impl ComposedPanel {
             bloom: None,
             caret: None,
             marquee: None,
+            texts: TextLayer::default(),
             flipbook: None,
             pressed: false,
             pill_morph: None,
@@ -933,20 +939,41 @@ impl ComposedPanel {
         let _ = self.root.StartAnimation(h!("Offset.Y"), &a);
     }
 
+    /// Shows exactly these texts over the picture, one of them scrolling if
+    /// `marquee` is given. A slot whose text changed fades to the new one.
+    pub fn set_texts(
+        &mut self,
+        texts: &[TextStrip],
+        marquee: Option<MarqueeSpec<'_>>,
+    ) -> Result<()> {
+        let was = self.marquee.as_ref().map(|m| m.slot);
+        let is = marquee.as_ref().map(|m| m.slot);
+        let swapped = is.is_some_and(|slot| was == Some(slot) || self.texts.has(slot));
+        let kids = self.content.Children()?;
+        self.texts.set(&self.gfx, &kids, texts, was, is)?;
+        if is.is_none()
+            && was.is_some_and(|slot| self.texts.has(slot))
+            && let Some(prev) = self.marquee.take()
+        {
+            self.texts.leave(prev.visual);
+        }
+        self.set_marquee(marquee, swapped);
+        Ok(())
+    }
+
     /// Places or clears a zero-CPU GPU scrolling marquee strip (`parts::Marquee`)
-    /// with soft left/right alpha fades.
-    pub fn set_marquee(&mut self, spec: Option<MarqueeSpec<'_>>) {
+    /// with soft left/right alpha fades. `swapped` fades it in for the text
+    /// that was there.
+    fn set_marquee(&mut self, spec: Option<MarqueeSpec<'_>>, swapped: bool) {
         let Some(spec) = spec else {
-            if let Some(prev) = self.marquee.take()
-                && let Ok(kids) = self.body.Children()
-            {
-                let _ = kids.Remove(&prev.visual);
+            if let Some(prev) = self.marquee.take() {
+                detach(&prev.visual);
             }
             return;
         };
         let (rx, ry, rw, rh) = spec.rect;
         if rw <= 1.0 || rh <= 1.0 || spec.strip.width == 0 || spec.strip.height == 0 {
-            self.set_marquee(None);
+            self.set_marquee(None, false);
             return;
         }
         let key = (
@@ -960,10 +987,18 @@ impl ComposedPanel {
         if self.marquee.as_ref().is_some_and(|m| m.key == key) {
             return;
         }
-        if let Some(prev) = self.marquee.take()
-            && let Ok(kids) = self.body.Children()
-        {
-            let _ = kids.Remove(&prev.visual);
+        // Moved or resized with the same text, it is only replaced.
+        let fades = swapped
+            && self
+                .marquee
+                .as_ref()
+                .is_none_or(|m| m.key.5 != spec.content_key);
+        if let Some(prev) = self.marquee.take() {
+            if fades {
+                self.texts.leave(prev.visual);
+            } else {
+                detach(&prev.visual);
+            }
         }
         let gfx = self.gfx.clone();
         let c = &gfx.compositor;
@@ -1009,6 +1044,9 @@ impl ComposedPanel {
             })?;
             visual.SetSize(Vector2 { X: rw, Y: rh })?;
             visual.SetBrush(&masked)?;
+            if fades {
+                arrive(&visual)?;
+            }
             self.body.Children()?.InsertAtTop(&visual)?;
 
             if animations_enabled() && spec.stride_px > 1.0 {
@@ -1025,6 +1063,7 @@ impl ComposedPanel {
             }
 
             Ok(MarqueeVisual {
+                slot: spec.slot,
                 visual,
                 _surface: surface,
                 key,
@@ -1821,8 +1860,10 @@ impl ComposedPanel {
         }
         self.surface = None;
         self.surface_size = (0, 0);
-        // The flipbook's pixels died with the device; the caller re-sets it.
+        // The pixels of these died with the device; the caller re-sets them.
         let _ = self.remove_flipbook();
+        self.texts.clear();
+        self.set_marquee(None, false);
         self.draw_pixels(w, h, pixels)
     }
 
@@ -2373,6 +2414,7 @@ impl ComposedPanel {
         visual.SetBrush(&brush)?;
         let clip = c.CreateRoundedRectangleGeometry()?;
         visual.SetClip(&c.CreateGeometricClipWithGeometry(&clip)?)?;
+        self.texts.move_to(&visual.Children()?)?;
         self.root.Children()?.InsertBelow(&visual, &self.body)?;
         self.shrink_tail = Some(ShrinkTail {
             visual,
@@ -2503,11 +2545,8 @@ impl ComposedPanel {
         if let Some((v, _)) = self.caret.as_ref() {
             let _ = v.SetIsVisible(false);
         }
-        if let Some(prev) = self.marquee.take()
-            && let Ok(kids) = self.body.Children()
-        {
-            let _ = kids.Remove(&prev.visual);
-        }
+        self.set_marquee(None, false);
+        self.texts.clear();
         let _ = self.remove_flipbook();
         let _ = self.ambient_glow.SetIsVisible(false);
         let _ = put(&self.ambient_glow, h!("Opacity"), 0.0);
@@ -2898,7 +2937,7 @@ fn stack_frames<'a>(
 }
 
 /// Uploads premultiplied BGRA pixels into a `CompositionDrawingSurface`.
-fn upload_surface_pixels(
+pub(crate) fn upload_surface_pixels(
     surface: &CompositionDrawingSurface,
     w: i32,
     h: i32,
@@ -3144,7 +3183,7 @@ fn animate_axis(
     }
 }
 
-fn fade_from(
+pub(crate) fn fade_from(
     visual: &impl Interface,
     from: Option<f32>,
     to: f32,
@@ -3163,6 +3202,26 @@ fn fade_from(
     anim.InsertKeyFrameWithEasingFunction(1.0, to, &ease(&c)?)?;
     anim.SetDuration(span(duration))?;
     anim.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
+    visual.StartAnimation(h!("Opacity"), &anim)
+}
+
+/// Keeps `visual` clear for `wait`, then fades it in.
+pub(crate) fn fade_in_after(
+    visual: &impl Interface,
+    wait: Duration,
+    duration: Duration,
+) -> Result<()> {
+    let total = wait + duration;
+    if total.is_zero() {
+        return Ok(());
+    }
+    let visual: Visual = visual.cast()?;
+    let c = visual.Compositor()?;
+    let anim = c.CreateScalarKeyFrameAnimation()?;
+    anim.InsertKeyFrame(0.0, 0.0)?;
+    anim.InsertKeyFrame(wait.as_secs_f32() / total.as_secs_f32(), 0.0)?;
+    anim.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease(&c)?)?;
+    anim.SetDuration(span(total))?;
     visual.StartAnimation(h!("Opacity"), &anim)
 }
 

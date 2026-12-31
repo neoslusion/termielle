@@ -403,8 +403,8 @@ impl WindowInfoDrawer {
             &active.title
         };
         let mut y = pad;
-        ui::text(
-            &mut self.win.frame,
+        self.win.fading_text(
+            "title",
             title,
             (pad, y, inner_w, 22),
             ui::TITLE,
@@ -417,8 +417,8 @@ impl WindowInfoDrawer {
         } else {
             &self.app.name
         };
-        ui::text(
-            &mut self.win.frame,
+        self.win.fading_text(
+            "app",
             app,
             (pad, y, inner_w, 18),
             ui::CAPTION,

@@ -20,12 +20,16 @@ use super::compose::ComposedPanel;
 use super::panel_window::PanelWindow;
 use super::{space, ui};
 use crate::animation::FrameBuffer;
+use crate::animation::notch::Align;
 use crate::runtime::layered::present_layered;
+use termielle_compose::TextStrip;
 
 pub(super) struct Drawer {
     pub(super) hwnd: HWND,
     pub(super) anim: DrawerAnimator,
     pub(super) frame: FrameBuffer,
+    /// Texts of the current drawing that fade when they change.
+    texts: Vec<TextStrip>,
     composed: Option<ComposedPanel>,
     #[cfg(test)]
     pub(super) backdrop: PanelBackdrop,
@@ -57,6 +61,7 @@ impl Drawer {
             hwnd,
             anim: DrawerAnimator::default(),
             frame: FrameBuffer::default(),
+            texts: Vec::new(),
             composed,
             #[cfg(test)]
             backdrop: PanelBackdrop::default(),
@@ -113,6 +118,26 @@ impl Drawer {
         self.scale = scale;
         let px = |v: u32| (v as f32 * scale).round() as u32;
         self.frame.resize_cleared(px(w), px(h), scale);
+        self.texts.clear();
+    }
+
+    /// Like `ui::text`, but fades when the text in `slot` changes. The layered
+    /// fallback just draws it.
+    pub(super) fn fading_text(
+        &mut self,
+        slot: &'static str,
+        s: &str,
+        rect: ui::Rect,
+        size: i32,
+        bold: bool,
+        ink: [u8; 4],
+    ) {
+        if self.composed.is_some() {
+            let strip = ui::strip(slot, self.scale, s, rect, size, bold, ink, Align::Left);
+            self.texts.push(strip);
+        } else {
+            ui::text(&mut self.frame, s, rect, size, bold, ink);
+        }
     }
 
     /// Shows the redrawn image at `origin`, slid by the current glide.
@@ -131,6 +156,7 @@ impl Drawer {
                 radius_px,
                 false,
             ));
+            crate::runtime::log_draw_result(panel.set_texts(&self.texts, None));
             if self.from_frame {
                 panel.slide_from_frame(space::frame());
             }
@@ -178,6 +204,7 @@ impl Drawer {
     pub(super) fn hide(&mut self) {
         self.anim.snap_closed();
         self.frame = FrameBuffer::default();
+        self.texts.clear();
         if let Some(panel) = self.composed.as_mut() {
             panel.hide(&self.anim);
         }

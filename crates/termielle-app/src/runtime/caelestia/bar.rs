@@ -24,6 +24,7 @@ use crate::animation::{FrameBuffer, dwrite};
 use crate::runtime::layered::present_layered;
 use crate::runtime::wm::{self, WmCommand};
 use crate::theme::wallpaper::CaelestiaScheme;
+use termielle_compose::TextStrip;
 use termielle_platform::link::NetworkLink;
 use termielle_wm::snapshot::{MonitorId, WmSnapshot};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -297,6 +298,10 @@ pub(crate) struct VerticalBar {
     ws_windows: termielle_wm::dotfiles::WorkspaceWindows,
     monitor: Option<MonitorId>,
     composed: Option<ComposedPanel>,
+    /// The window title over the frame, when composed.
+    title: Option<TextStrip>,
+    /// The last title and the key it fades by.
+    title_key: (String, u64),
 }
 
 /// Horizontal inset of the bar's pills, in logical dp.
@@ -472,6 +477,8 @@ impl VerticalBar {
             ws_windows: termielle_wm::dotfiles::WorkspaceWindows::default(),
             monitor: None,
             composed,
+            title: None,
+            title_key: Default::default(),
         })
     }
 
@@ -1311,6 +1318,7 @@ impl VerticalBar {
     /// Active window title, read top to bottom in the space between the
     /// top and bottom clusters, as in Caelestia's bar.
     fn draw_title(&mut self, input: &BarInput, pill_w: u32, cur_y: i32, bot_y: i32) {
+        self.title = None;
         let icon_h = 22i32;
         let len_dp = bot_y - 10 - (cur_y + icon_h + 4);
         if len_dp >= 40 {
@@ -1342,13 +1350,27 @@ impl VerticalBar {
             };
             let x = PAD_X + (pill_w as i32 - TITLE_LINE_DP as i32) / 2;
             let y = cur_y + icon_h + 4;
-            draw_vertical_title(
-                &mut self.frame,
-                text,
-                (x, y),
-                len_dp as u32,
-                input.scheme.primary,
+            let strip = vertical_title(text, len_dp as u32, input.scale, input.scheme.primary);
+            let pos = (
+                (x as f32 * input.scale).round() as i32,
+                (y as f32 * input.scale).round() as i32,
             );
+            if self.composed.is_some() {
+                if title_fades(&self.title_key.0, text) {
+                    self.title_key.1 += 1;
+                }
+                if self.title_key.0 != text {
+                    self.title_key.0 = text.to_owned();
+                }
+                self.title = Some(TextStrip {
+                    slot: "title",
+                    key: self.title_key.1,
+                    pos,
+                    strip,
+                });
+            } else {
+                blit_over(&mut self.frame, &strip, pos);
+            }
             self.hits.push(HitZone {
                 target: HitTarget::Title,
                 x: PAD_X,
@@ -1371,6 +1393,7 @@ impl VerticalBar {
                 false,
                 false,
             ));
+            crate::runtime::log_draw_result(panel.set_texts(self.title.as_slice(), None));
             let [b, g, r, _] = input.scheme.accent;
             let (rect, radius) = match active_pill {
                 Some((x, y, w, h, rad)) => (Some((x, y, w, h)), rad),
@@ -1489,64 +1512,69 @@ const TITLE_LINE_DP: u32 = 18;
 /// Most tray icons the bar shows; the rest stay reachable through Explorer.
 const MAX_TRAY_ROWS: usize = 8;
 
-/// Draws `text` reading top to bottom, `len_dp` long at logical (`x`, `y`),
-/// cut with an ellipsis when it does not fit.
-fn draw_vertical_title(
-    frame: &mut FrameBuffer,
-    text: &str,
-    (x, y): (i32, i32),
-    len_dp: u32,
-    color: [u8; 4],
-) {
-    let scale = frame.scale;
-    let mut strip = FrameBuffer::default();
-    strip.resize_cleared(
+/// Whether the title changed enough to fade. As in Caelestia, up to two edited
+/// characters just replace it: a counter or a spinner would never stop fading.
+fn title_fades(old: &str, new: &str) -> bool {
+    let new: Vec<char> = new.chars().collect();
+    // Levenshtein distance, one row at a time.
+    let mut row: Vec<usize> = (0..=new.len()).collect();
+    for (i, a) in old.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, b) in new.iter().enumerate() {
+            let swap = diagonal + usize::from(a != *b);
+            diagonal = row[j + 1];
+            row[j + 1] = swap.min(diagonal + 1).min(row[j] + 1);
+        }
+    }
+    row[new.len()] > 2
+}
+
+/// `text` reading top to bottom, `len_dp` long, cut with an ellipsis when it
+/// does not fit.
+fn vertical_title(text: &str, len_dp: u32, scale: f32, color: [u8; 4]) -> FrameBuffer {
+    let mut line = FrameBuffer::default();
+    line.resize_cleared(
         (len_dp as f32 * scale).round() as u32,
         (TITLE_LINE_DP as f32 * scale).round() as u32,
         scale,
     );
     ui::text(
-        &mut strip,
+        &mut line,
         text,
         (0, 0, len_dp, TITLE_LINE_DP),
         ui::CAPTION,
         false,
         color,
     );
-    blit_rotated_cw(
-        frame,
-        &strip,
-        (x as f32 * scale).round() as i32,
-        (y as f32 * scale).round() as i32,
-    );
+    // A quarter turn clockwise.
+    let (w, h) = (line.width as usize, line.height as usize);
+    let mut turned = FrameBuffer::default();
+    turned.resize_cleared(line.height, line.width, scale);
+    for y in 0..h {
+        for x in 0..w {
+            let (s, d) = ((y * w + x) * 4, (x * h + h - 1 - y) * 4);
+            turned.pixels_pbgra[d..d + 4].copy_from_slice(&line.pixels_pbgra[s..s + 4]);
+        }
+    }
+    turned
 }
 
-/// Draws `src` turned a quarter clockwise over `dst`, its top-left corner at
-/// device pixel (`x`, `y`). Both hold premultiplied pixels.
-fn blit_rotated_cw(dst: &mut FrameBuffer, src: &FrameBuffer, x: i32, y: i32) {
-    let (sw, sh) = (src.width as i32, src.height as i32);
+/// Draws `src` over `dst`, its top-left corner at device pixel (`x`, `y`). Both
+/// hold premultiplied pixels.
+fn blit_over(dst: &mut FrameBuffer, src: &FrameBuffer, (x, y): (i32, i32)) {
     let (dw, dh) = (dst.width as i32, dst.height as i32);
-    for sy in 0..sh {
-        let dx = x + (sh - 1 - sy);
-        if dx < 0 || dx >= dw {
+    for (i, s) in src.pixels_pbgra.chunks_exact(4).enumerate() {
+        let (sx, sy) = (i as i32 % src.width as i32, i as i32 / src.width as i32);
+        let (dx, dy) = (x + sx, y + sy);
+        if s[3] == 0 || dx < 0 || dx >= dw || dy < 0 || dy >= dh {
             continue;
         }
-        for sx in 0..sw {
-            let dy = y + sx;
-            if dy < 0 || dy >= dh {
-                continue;
-            }
-            let s = ((sy * sw + sx) * 4) as usize;
-            let a = u32::from(src.pixels_pbgra[s + 3]);
-            if a == 0 {
-                continue;
-            }
-            let d = ((dy * dw + dx) * 4) as usize;
-            for c in 0..4 {
-                let under = u32::from(dst.pixels_pbgra[d + c]) * (255 - a) / 255;
-                dst.pixels_pbgra[d + c] =
-                    (u32::from(src.pixels_pbgra[s + c]) + under).min(255) as u8;
-            }
+        let a = u32::from(s[3]);
+        let d = ((dy * dw + dx) * 4) as usize;
+        for (under, over) in dst.pixels_pbgra[d..d + 4].iter_mut().zip(s) {
+            let kept = u32::from(*under) * (255 - a) / 255;
+            *under = (u32::from(*over) + kept).min(255) as u8;
         }
     }
 }
@@ -1679,6 +1707,14 @@ mod wheel_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_counter_in_the_title_does_not_fade() {
+        assert!(!title_fades("Inbox (9)", "Inbox (10)"));
+        assert!(!title_fades("Notes", "Notes"));
+        assert!(title_fades("Notes", "Inbox (10)"));
+        assert!(title_fades("", "Notes"));
+    }
+
     fn ink_bounds(frame: &FrameBuffer) -> Option<(u32, u32, u32, u32)> {
         let mut b: Option<(u32, u32, u32, u32)> = None;
         for y in 0..frame.height {
@@ -1747,26 +1783,12 @@ mod tests {
     }
 
     #[test]
-    fn rotated_blit_turns_clockwise() {
-        let mut src = FrameBuffer::default();
-        src.resize_cleared(3, 2, 1.0);
-        // Top-right source pixel lands at the bottom-right of the turned image.
-        let s = 2 * 4;
-        src.pixels_pbgra[s..s + 4].copy_from_slice(&[10, 20, 30, 255]);
-        let mut dst = FrameBuffer::default();
-        dst.resize_cleared(10, 10, 1.0);
-        blit_rotated_cw(&mut dst, &src, 1, 1);
-        assert_eq!(ink_bounds(&dst), Some((2, 3, 2, 3)));
-        let d = ((3 * 10 + 2) * 4) as usize;
-        assert_eq!(&dst.pixels_pbgra[d..d + 4], &[10, 20, 30, 255]);
-    }
-
-    #[test]
     fn title_runs_down_and_stays_in_its_slot() {
         for title in ["Visual Studio Code", &"very long window title ".repeat(30)] {
             let mut frame = FrameBuffer::default();
             frame.resize_cleared(48, 400, 1.0);
-            draw_vertical_title(&mut frame, title, (15, 40), 200, [255, 255, 255, 255]);
+            let strip = vertical_title(title, 200, 1.0, [255, 255, 255, 255]);
+            blit_over(&mut frame, &strip, (15, 40));
             let (x0, y0, x1, y1) = ink_bounds(&frame).expect("title drew nothing");
             assert!(x0 >= 15 && x1 < 15 + TITLE_LINE_DP, "x {x0}..{x1}");
             assert!(y0 >= 40 && y1 < 240, "y {y0}..{y1}");
@@ -1775,5 +1797,8 @@ mod tests {
                 "text should run down: {x0},{y0}..{x1},{y1}"
             );
         }
+        // Clockwise: a short title starts at the top of its slot.
+        let short = vertical_title("Hi", 200, 1.0, [255; 4]);
+        assert!(ink_bounds(&short).expect("title drew nothing").3 < 100);
     }
 }

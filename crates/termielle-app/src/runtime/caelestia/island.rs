@@ -20,7 +20,8 @@ use super::panel_window::PanelWindow;
 use super::space;
 use super::ui::{self, icon};
 use crate::animation::notch::{
-    blend_frame_over, blit_rounded_pixels, draw_rounded_rect, smoothstep, sx,
+    Align, Face, blend_frame_over, blit_rounded_pixels, draw_label, draw_rounded_rect, smoothstep,
+    sx,
 };
 use crate::animation::{FrameBuffer, dwrite};
 use crate::bar::volume::VolumeSnapshot;
@@ -173,8 +174,16 @@ pub(crate) enum IslandEvent {
     Leave,
 }
 
+/// The texts of one drawing that fade when they change.
+#[derive(Default)]
+struct TextLayers {
+    texts: Vec<termielle_compose::TextStrip>,
+    marquee: Option<IslandMarquee>,
+}
+
 /// Pending GPU scrolling marquee computed during `draw_view` (logical slot + strip).
 struct IslandMarquee {
+    slot: &'static str,
     slot_dp: (i32, i32, u32, u32),
     stride_px: f32,
     strip: FrameBuffer,
@@ -307,8 +316,9 @@ pub(crate) struct Island {
     pending_morph: Option<(u32, u32, u32)>,
     pending_hop: bool,
     pending_dip: bool,
-    /// Prepared GPU marquee for the current frame, positioned relative to `self.frame`.
-    marquee: Option<(i32, i32, IslandMarquee)>,
+    /// Texts over the current frame. The marquee is placed from the content's
+    /// corner, which is given in dp.
+    layers: ((i32, i32), TextLayers),
 }
 
 impl Island {
@@ -357,7 +367,7 @@ impl Island {
             pending_morph: None,
             pending_hop: false,
             pending_dip: false,
-            marquee: None,
+            layers: Default::default(),
         })
     }
 
@@ -638,7 +648,7 @@ impl Island {
         self.pending_morph = None;
         self.pending_hop = false;
         self.pending_dip = false;
-        self.marquee = None;
+        self.layers = Default::default();
         self.size = self
             .view
             .size(self.with_character, self.rendered_privacy_dots);
@@ -648,7 +658,6 @@ impl Island {
         self.base = FrameBuffer::default();
         self.hits.clear();
         if let Some(panel) = self.composed.as_mut() {
-            panel.set_marquee(None);
             panel.hide_static();
         }
         if self.shown {
@@ -792,15 +801,14 @@ impl Island {
             scale,
         );
         self.hits.clear();
-        let mut marquee_out = None;
-        let use_marquee = self.composed.is_some();
+        let mut layers = self.composed.is_some().then(TextLayers::default);
         draw_view(
             &mut self.content_scratch,
             &self.view,
             (tw - room - dots_room(&self.view, dots), th),
             self.scheme,
             &mut self.hits,
-            use_marquee.then_some(&mut marquee_out),
+            layers.as_mut(),
         );
         if has_character(&self.view) {
             draw_privacy_dots(&mut self.content_scratch, (tw - room, th), dots);
@@ -810,7 +818,12 @@ impl Island {
             fillet as i32 + (w as i32 - tw as i32) / 2 + room as i32,
             (h as i32 - th as i32) / 2,
         );
-        self.marquee = marquee_out.map(|m| (dx, dy, m));
+        let mut layers = layers.unwrap_or_default();
+        for text in &mut layers.texts {
+            text.pos.0 += (dx as f32 * scale).round() as i32;
+            text.pos.1 += (dy as f32 * scale).round() as i32;
+        }
+        self.layers = ((dx, dy), layers);
         blend_frame_over(&mut self.frame, &self.content_scratch, dx, dy, alpha);
         for (_, rect) in &mut self.hits {
             let (ox, oy) = (
@@ -888,10 +901,12 @@ impl Island {
             crate::runtime::log_draw_result(panel.set_flipbook(
                 character_at.and_then(|pos| flipbook_spec(&self.character, &self.frame, pos)),
             ));
-            if let Some((dx, dy, ref m)) = self.marquee {
-                let s = placement.scale;
+            let ((dx, dy), layers) = &self.layers;
+            let s = placement.scale;
+            let marquee = layers.marquee.as_ref().map(|m| {
                 let (sx, sy, sw, sh) = m.slot_dp;
-                panel.set_marquee(Some(termielle_compose::MarqueeSpec {
+                termielle_compose::MarqueeSpec {
+                    slot: m.slot,
                     rect: (
                         (dx + sx) as f32 * s,
                         (dy + sy) as f32 * s,
@@ -902,10 +917,9 @@ impl Island {
                     strip: &m.strip,
                     soft_px: 8.0 * s,
                     content_key: m.content_key,
-                }));
-            } else {
-                panel.set_marquee(None);
-            }
+                }
+            });
+            crate::runtime::log_draw_result(panel.set_texts(&layers.texts, marquee));
             play_pending_motion(
                 panel,
                 placement,
@@ -1014,6 +1028,7 @@ fn dominant_art_color(art: &ThumbBitmap) -> Option<[u8; 4]> {
 /// Builds a pre-rendered double-copy strip for a GPU scrolling marquee if
 /// `text` overflows `slot.2` logical dp.
 fn build_marquee_strip(
+    slot: &'static str,
     text: &str,
     font_size: i32,
     bold: bool,
@@ -1059,6 +1074,7 @@ fn build_marquee_strip(
     font_size.hash(&mut hasher);
     bold.hash(&mut hasher);
     Some(IslandMarquee {
+        slot,
         slot_dp,
         stride_px: stride_dp as f32 * scale,
         strip,
@@ -1079,6 +1095,33 @@ fn draw_privacy_dots(frame: &mut FrameBuffer, size: (u32, u32), (mic, cam): (boo
     }
 }
 
+/// Draws a song's text into `frame`, or onto `layers` so that it fades to the
+/// next song's; there, one that `scrolls` moves when it does not fit.
+fn draw_song_text(
+    frame: &mut FrameBuffer,
+    layers: Option<&mut TextLayers>,
+    slot: &'static str,
+    text: &str,
+    rect: ui::Rect,
+    (size, bold, ink, align): (i32, bool, [u8; 4], Align),
+    scrolls: bool,
+) {
+    let Some(layers) = layers else {
+        draw_label(frame, text, rect, size, bold, ink, align, Face::Text);
+        return;
+    };
+    let scale = frame.scale;
+    let marquee = scrolls
+        .then(|| build_marquee_strip(slot, text, size, bold, ink, rect, scale))
+        .flatten();
+    if marquee.is_some() {
+        layers.marquee = marquee;
+    } else {
+        let strip = ui::strip(slot, scale, text, rect, size, bold, ink, align);
+        layers.texts.push(strip);
+    }
+}
+
 /// Lays out `view` in a `size` box (dp), recording the player's buttons in
 /// device pixels.
 fn draw_view(
@@ -1087,7 +1130,7 @@ fn draw_view(
     size: (u32, u32),
     scheme: CaelestiaScheme,
     hits: &mut Vec<(Hit, RECT)>,
-    marquee_out: Option<&mut Option<IslandMarquee>>,
+    layers: Option<&mut TextLayers>,
 ) {
     let (w, h) = size;
     match view {
@@ -1200,18 +1243,8 @@ fn draw_view(
             };
             let x = 8 + h; // past the cover, which is as wide as it is high
             let slot = (x as i32, 0, w - x - 14, h);
-            let drawn_marquee = if let Some(out) = marquee_out
-                && let Some(m) =
-                    build_marquee_strip(&line, ui::BODY, false, scheme.primary, slot, frame.scale)
-            {
-                *out = Some(m);
-                true
-            } else {
-                false
-            };
-            if !drawn_marquee {
-                ui::text(frame, &line, slot, ui::BODY, false, scheme.primary);
-            }
+            let style = (ui::BODY, false, scheme.primary, Align::Left);
+            draw_song_text(frame, layers, "line", &line, slot, style, true);
         }
         View::Level(level) => {
             let color = if level.muted {
@@ -1307,37 +1340,24 @@ fn draw_view(
             let text_x = 12 + art_size as i32 + 14;
             let text_w = w - text_x as u32 - 16;
             let title_slot = (text_x, 12, text_w, 22);
-            let title_marquee = if let Some(out) = marquee_out
-                && let Some(m) = build_marquee_strip(
-                    &track.title,
-                    ui::TITLE,
-                    true,
-                    scheme.primary,
-                    title_slot,
-                    frame.scale,
-                ) {
-                *out = Some(m);
-                true
-            } else {
-                false
-            };
-            if !title_marquee {
-                ui::centred(
-                    frame,
-                    &track.title,
-                    title_slot,
-                    ui::TITLE,
-                    true,
-                    scheme.primary,
-                );
-            }
-            ui::centred(
+            let mut layers = layers;
+            draw_song_text(
                 frame,
+                layers.as_deref_mut(),
+                "title",
+                &track.title,
+                title_slot,
+                (ui::TITLE, true, scheme.primary, Align::Centre),
+                true,
+            );
+            draw_song_text(
+                frame,
+                layers,
+                "artist",
                 &track.artist,
                 (text_x, 34, text_w, 18),
-                ui::CAPTION,
+                (ui::CAPTION, false, scheme.secondary, Align::Centre),
                 false,
-                scheme.secondary,
             );
             let scale = frame.scale;
             let px = |v: i32| (v as f32 * scale).round() as i32;
@@ -1508,7 +1528,7 @@ mod tests {
             pending_morph: None,
             pending_hop: false,
             pending_dip: false,
-            marquee: None,
+            layers: Default::default(),
         }
     }
 

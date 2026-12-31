@@ -152,6 +152,15 @@ impl Motion {
         self.time(95.0)
     }
 
+    /// A changed text leaving, then its replacement arriving.
+    pub fn text_out(&self) -> Duration {
+        self.time(150.0)
+    }
+
+    pub fn text_in(&self) -> Duration {
+        self.time(200.0)
+    }
+
     pub fn bloom(&self) -> Duration {
         self.time(420.0)
     }

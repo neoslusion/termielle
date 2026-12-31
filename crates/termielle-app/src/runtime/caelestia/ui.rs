@@ -4,6 +4,7 @@
 use crate::animation::FrameBuffer;
 use crate::animation::notch::{Align, Face, draw_label, draw_progress_bar, draw_rounded_rect};
 use crate::theme::wallpaper::CaelestiaScheme;
+use termielle_compose::TextStrip;
 
 /// `x, y, w, h` in dp.
 pub(super) type Rect = (i32, i32, u32, u32);
@@ -128,6 +129,48 @@ pub(super) fn centred_in(
 /// Text ending at the right edge of `rect`.
 pub(super) fn right(f: &mut FrameBuffer, s: &str, rect: Rect, size: i32, bold: bool, ink: [u8; 4]) {
     draw_label(f, s, rect, size, bold, ink, Align::Right, Face::Text);
+}
+
+/// Names a text for [`TextStrip::key`].
+pub(super) fn text_key(s: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+/// The text `draw_label` would put at `rect`, on a layer of its own so that it
+/// fades when it changes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn strip(
+    slot: &'static str,
+    scale: f32,
+    s: &str,
+    (x, y, w, h): Rect,
+    size: i32,
+    bold: bool,
+    ink: [u8; 4],
+    align: Align,
+) -> TextStrip {
+    let px = |v: f32| (v * scale).round();
+    let mut strip = FrameBuffer::default();
+    strip.resize_cleared(px(w as f32) as u32, px(h as f32) as u32, scale);
+    draw_label(
+        &mut strip,
+        s,
+        (0, 0, w, h),
+        size,
+        bold,
+        ink,
+        align,
+        Face::Text,
+    );
+    TextStrip {
+        slot,
+        key: text_key(s),
+        pos: (px(x as f32) as i32, px(y as f32) as i32),
+        strip,
+    }
 }
 
 /// The left edge and width of column `i` of `n` that together fill `w` exactly.
@@ -265,6 +308,41 @@ mod tests {
             let (x, last) = column(14, w, n - 1, n, gap);
             assert_eq!(x + last as i32, 14 + w as i32);
             assert_eq!(column(14, w, 0, n, gap).0, 14);
+        }
+    }
+
+    #[test]
+    fn a_text_on_its_own_layer_looks_as_if_drawn_in_place() {
+        for scale in [1.0, 1.25, 1.5] {
+            for align in [Align::Left, Align::Centre] {
+                let (rect, ink) = ((13, 7, 90, 18), [200, 220, 240, 255]);
+                let mut direct = FrameBuffer::default();
+                direct.resize_cleared(200, 60, scale);
+                let mut layered = direct.clone();
+                draw_label(
+                    &mut direct,
+                    "Song gy",
+                    rect,
+                    BODY,
+                    false,
+                    ink,
+                    align,
+                    Face::Text,
+                );
+                let text = strip("t", scale, "Song gy", rect, BODY, false, ink, align);
+                let (w, x) = (text.strip.width as usize, text.pos.0 as usize);
+                for (row, line) in text.strip.pixels_pbgra.chunks_exact(w * 4).enumerate() {
+                    let at = ((row + text.pos.1 as usize) * 200 + x) * 4;
+                    layered.pixels_pbgra[at..at + w * 4].copy_from_slice(line);
+                }
+                let off = direct
+                    .pixels_pbgra
+                    .iter()
+                    .zip(&layered.pixels_pbgra)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max();
+                assert!(off <= Some(1), "scale {scale}: off by {off:?}");
+            }
         }
     }
 }

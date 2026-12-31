@@ -887,24 +887,24 @@ impl DashboardDrawer {
             Some(m) => {
                 draw_cover(f, m, (x + 14, top + 14, 60, 60), 12, scheme);
                 let (tx, tw) = (x + 88, w - 102);
-                ui::text(
-                    f,
+                self.win.fading_text(
+                    "dash-title",
                     &m.title,
                     (tx, top + 14, tw, 20),
                     ui::TITLE,
                     true,
                     scheme.primary,
                 );
-                ui::text(
-                    f,
+                self.win.fading_text(
+                    "dash-artist",
                     &m.artist,
                     (tx, top + 35, tw, 18),
                     ui::BODY,
                     false,
                     scheme.secondary,
                 );
-                ui::text(
-                    f,
+                self.win.fading_text(
+                    "dash-app",
                     &pretty_app_label(&m.app),
                     (tx, top + 55, tw, 16),
                     ui::CAPTION,
@@ -1000,24 +1000,24 @@ impl DashboardDrawer {
                 i.and_then(|i| lyrics.lines.get(i))
                     .map_or("", |(_, s)| s.as_str())
             };
-            ui::text(
-                f,
+            self.win.fading_text(
+                "lyric-before",
                 at(now.and_then(|i| i.checked_sub(1))),
                 (lx, y + 18, lw, 18),
                 ui::CAPTION,
                 false,
                 scheme.secondary,
             );
-            ui::text(
-                f,
+            self.win.fading_text(
+                "lyric-now",
                 at(now),
                 (lx, y + 38, lw, 24),
                 ui::TITLE,
                 true,
                 scheme.accent,
             );
-            ui::text(
-                f,
+            self.win.fading_text(
+                "lyric-next",
                 at(Some(now.map_or(0, |i| i + 1))),
                 (lx, y + 64, lw, 18),
                 ui::CAPTION,
@@ -1025,24 +1025,24 @@ impl DashboardDrawer {
                 scheme.secondary,
             );
         }
-        ui::text(
-            f,
+        self.win.fading_text(
+            "media-title",
             &m.title,
             (tx, y + 16, tw, 28),
             ui::LARGE,
             true,
             scheme.primary,
         );
-        ui::text(
-            f,
+        self.win.fading_text(
+            "media-artist",
             &m.artist,
             (tx, y + 45, tw, 20),
             ui::BODY,
             false,
             scheme.secondary,
         );
-        ui::text(
-            f,
+        self.win.fading_text(
+            "media-app",
             &pretty_app_label(&m.app),
             (tx, y + 66, tw, 18),
             ui::CAPTION,
@@ -1050,6 +1050,7 @@ impl DashboardDrawer {
             scheme.secondary,
         );
 
+        let f = &mut self.win.frame;
         let bar_y = y + 104;
         if let Some(t) = timeline {
             let ratio = t.position_ms as f32 / t.duration_ms as f32;
