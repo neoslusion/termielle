@@ -72,12 +72,12 @@ use termielle_core::{IslandConfig, WmConfig, load_config, save_config_atomic};
 use termielle_platform::clipboard::ClipboardHistory;
 use termielle_platform::picker::{ColorPicker, PickerEvent, format_hex};
 use termielle_platform::privacy::{PrivacyMonitor, PrivacyState};
+use termielle_platform::window::{WindowFacts, WindowKind, is_cloaked};
 use termielle_wm::snapshot::{MonitorId, MonitorSnapshot, WmSnapshot};
 use tooltip::Tooltip;
 use watcher::DotfileWatcher;
 use window_info::{MSG_WININFO_INPUT, WindowInfoDrawer, drain_window_info_events};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{
@@ -85,11 +85,10 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EnumWindows, GA_ROOT,
-    GWL_EXSTYLE, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetLastActivePopup,
-    GetMessageW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, KillTimer, MSG, OBJID_WINDOW, PostThreadMessageW, SetTimer, TranslateMessage,
-    WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_TIMER,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GetAncestor, GetCursorPos, GetForegroundWindow, GetLastActivePopup, GetMessageW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer, MSG, OBJID_WINDOW,
+    PostThreadMessageW, SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_APP, WM_TIMER, WS_EX_APPWINDOW,
 };
 
 use crate::animation::dwrite;
@@ -3036,26 +3035,13 @@ impl LaunchHandoff {
     }
 }
 
-fn is_window_cloaked(hwnd: HWND) -> bool {
-    let mut cloaked = 0u32;
-    unsafe {
-        let _ = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            std::mem::size_of::<u32>() as u32,
-        );
-    }
-    cloaked != 0
-}
-
 fn is_promotable_window(hwnd: HWND) -> bool {
     unsafe {
         if hwnd.is_invalid()
             || !IsWindow(Some(hwnd)).as_bool()
             || !IsWindowVisible(hwnd).as_bool()
             || GetAncestor(hwnd, GA_ROOT) != hwnd
-            || is_window_cloaked(hwnd)
+            || is_cloaked(hwnd)
         {
             return false;
         }
@@ -3064,23 +3050,13 @@ fn is_promotable_window(hwnd: HWND) -> bool {
         if pid == 0 || pid == GetCurrentProcessId() {
             return false;
         }
-        let ex = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
-        if ex.contains(WS_EX_TRANSPARENT | WS_EX_LAYERED) || ex.contains(WS_EX_NOACTIVATE) {
-            return false;
+        let facts = WindowFacts::read(hwnd);
+        match facts.kind() {
+            WindowKind::App | WindowKind::Fullscreen | WindowKind::Popup => true,
+            // Windows gives it a taskbar button all the same.
+            WindowKind::Helper => facts.ex_style & WS_EX_APPWINDOW.0 != 0,
+            WindowKind::System => false,
         }
-        if ex.contains(WS_EX_TOOLWINDOW) && !ex.contains(WS_EX_APPWINDOW) {
-            return false;
-        }
-        let mut buf = [0u16; 64];
-        let len = GetClassNameW(hwnd, &mut buf).max(0) as usize;
-        !matches!(
-            String::from_utf16_lossy(&buf[..len]).as_str(),
-            "Progman"
-                | "WorkerW"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "XamlExplorerHostIslandWindow"
-        )
     }
 }
 

@@ -36,6 +36,7 @@ use morph::{Change, Closing, Morpher, Motions, Move, Snapshot};
 use mouse::AltMouseHook;
 use slide::{Slider, Switch};
 use termielle_core::{IslandConfig, WmConfig};
+use termielle_platform::window::{WindowFacts, WindowKind, class_name, is_cloaked, is_fullscreen};
 use termielle_wm::dotfiles::{BindAction, WorkspacePlace, resolve_cross_env_command};
 use termielle_wm::geometry::{Direction, Rect};
 use termielle_wm::groupbar::TabBar;
@@ -46,9 +47,7 @@ use termielle_wm::snapshot::{
 use termielle_wm::tree::{Corner, dragged_edge};
 use termielle_wm::{MasterCommand, MonitorWorkArea, WindowManager};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
-};
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromWindow,
@@ -69,15 +68,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
-    EndDeferWindowPos, EnumWindows, FindWindowExW, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
-    GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, MSG, OBJID_WINDOW, PostThreadMessageW, RegisterClassW,
-    SW_HIDE, SW_RESTORE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-    ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
+    EndDeferWindowPos, EnumWindows, FindWindowExW, GA_ROOT, GetAncestor, GetForegroundWindow,
+    GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, MSG, OBJID_WINDOW, PostThreadMessageW,
+    RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_TIMER, WNDCLASSW, WS_MAXIMIZEBOX, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -737,7 +734,7 @@ impl WmRuntime {
             return false;
         }
         // Rules may size or place a new floating window (`size`, `move`, `center`).
-        let fills = unsafe { IsZoomed(hwnd) }.as_bool() || covers_its_monitor(hwnd);
+        let fills = unsafe { IsZoomed(hwnd) }.as_bool() || is_fullscreen(hwnd);
         if self.known.insert(id.0)
             && !fills
             && let Some(now) = current_visible_rect(hwnd)
@@ -767,22 +764,11 @@ impl WmRuntime {
             if pid == 0 || pid == self.own_pid {
                 return false;
             }
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            if (style & WS_CHILD.0) != 0 {
+            if !WindowFacts::read(hwnd).may_join_layout() {
                 return false;
-            }
-            if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 {
-                return false;
-            }
-            // Skip owned transient popups unless they have a real app caption.
-            if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
-                if !owner.0.is_null() && (style & WS_CAPTION.0) != WS_CAPTION.0 {
-                    return false;
-                }
             }
             // Skip already-cloaked UWP/shell background windows (unless WE cloaked them).
-            if !self.cloaked.contains(&(hwnd.0 as isize)) && is_dwm_cloaked(hwnd) {
+            if !self.cloaked.contains(&(hwnd.0 as isize)) && is_cloaked(hwnd) {
                 return false;
             }
             let mut rect = RECT::default();
@@ -800,8 +786,12 @@ impl WmRuntime {
         {
             return false;
         }
-        let now = covers_its_monitor(hwnd).then_some(hwnd.0 as isize);
+        let now = is_fullscreen(hwnd).then_some(hwnd.0 as isize);
         let before = std::mem::replace(&mut self.fullscreen, now);
+        // The shell hears of a new focus itself, but not of F11 in a browser.
+        if now != before && event == EVENT_OBJECT_LOCATIONCHANGE {
+            crate::runtime::caelestia::notify_wm_or_theme_changed();
+        }
         now.is_some() && (event == EVENT_SYSTEM_FOREGROUND || now != before)
     }
 
@@ -809,15 +799,10 @@ impl WmRuntime {
     /// OneDrive's, out from under the bar. One on top of all windows covers it.
     fn clear_of_the_bar(&self, hwnd: HWND) {
         let id = WindowId(hwnd.0 as isize);
-        let (style, ex_style) = window_styles(hwnd);
-        let owned = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null());
         if self.wm.is_managed(id)
-            || owned
             || !unsafe { IsWindowVisible(hwnd) }.as_bool()
             || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd
-            || style & WS_POPUP.0 == 0
-            || style & WS_CAPTION.0 == WS_CAPTION.0
-            || ex_style & (WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0) != 0
+            || !WindowFacts::read(hwnd).may_be_under_the_bar()
         {
             return;
         }
@@ -927,8 +912,8 @@ impl WmRuntime {
             // cloaked by a virtual desktop switch and keep their place.
             EVENT_OBJECT_CLOAKED
                 if !self.cloaked.contains(&id.0)
-                    && window_class(hwnd) == STORE_FRAME_CLASS
-                    && is_dwm_cloaked(hwnd) =>
+                    && class_name(hwnd) == STORE_FRAME_CLASS
+                    && is_cloaked(hwnd) =>
             {
                 if self.wm.unmanage_window(id) {
                     self.apply_and_publish(border);
@@ -1569,7 +1554,7 @@ impl WmRuntime {
             || plan
                 .visible
                 .iter()
-                .any(|w| covers_its_monitor(HWND(w.0 as *mut c_void)))
+                .any(|w| is_fullscreen(HWND(w.0 as *mut c_void)))
         {
             return;
         }
@@ -1686,7 +1671,7 @@ impl WmRuntime {
                 IdleInhibit::Always => true,
                 IdleInhibit::Focus => focused == Some(id),
                 IdleInhibit::Fullscreen => {
-                    !self.cloaked.contains(&id.0) && covers_its_monitor(HWND(id.0 as *mut c_void))
+                    !self.cloaked.contains(&id.0) && is_fullscreen(HWND(id.0 as *mut c_void))
                 }
             };
             now.insert(id.0, look);
@@ -1696,7 +1681,7 @@ impl WmRuntime {
             } else {
                 inactive
             };
-            let alpha = if usual != fullscreen && covers_its_monitor(HWND(id.0 as *mut c_void)) {
+            let alpha = if usual != fullscreen && is_fullscreen(HWND(id.0 as *mut c_void)) {
                 fullscreen
             } else {
                 usual
@@ -1840,24 +1825,6 @@ fn monitor_rect(id: MonitorId) -> Option<RECT> {
     unsafe { GetMonitorInfoW(HMONITOR(id.0 as *mut c_void), &mut info) }
         .as_bool()
         .then_some(info.rcMonitor)
-}
-
-/// Whether an app fills the screen, as games and videos do. A maximized window
-/// doesn't count, even if it is as large.
-fn covers_its_monitor(hwnd: HWND) -> bool {
-    let mut rect = RECT::default();
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let known = unsafe {
-        !IsZoomed(hwnd).as_bool()
-            && GetWindowRect(hwnd, &mut rect).is_ok()
-            && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
-                .as_bool()
-    };
-    let sides = |r: RECT| (r.left, r.top, r.right, r.bottom);
-    known && termielle_platform::desktop::covers_monitor(sides(rect), sides(info.rcMonitor))
 }
 
 /// Whether event time `a` is later than `b`; the clock wraps every 49 days.
@@ -2035,20 +2002,6 @@ fn set_cloaked(hwnd: HWND, cloak: bool) {
     }
 }
 
-fn is_dwm_cloaked(hwnd: HWND) -> bool {
-    let mut cloaked: u32 = 0;
-    unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
-        .is_ok()
-            && cloaked != 0
-    }
-}
-
 fn enumerate_monitors(cfg: &WmConfig) -> Vec<MonitorWorkArea> {
     let mut out: Vec<(HMONITOR, RECT, RECT, bool)> = Vec::new();
     unsafe extern "system" fn cb(
@@ -2107,17 +2060,6 @@ fn enumerate_monitors(cfg: &WmConfig) -> Vec<MonitorWorkArea> {
 /// The window class of a Store app's outer frame.
 const STORE_FRAME_CLASS: &str = "ApplicationFrameWindow";
 
-fn window_styles(hwnd: HWND) -> (u32, u32) {
-    let get = |index| unsafe { GetWindowLongPtrW(hwnd, index) } as u32;
-    (get(GWL_STYLE), get(GWL_EXSTYLE))
-}
-
-fn window_class(hwnd: HWND) -> String {
-    let mut buf = [0u16; 256];
-    let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-    String::from_utf16_lossy(&buf[..len.min(buf.len())])
-}
-
 fn window_title(hwnd: HWND) -> String {
     let len = unsafe { GetWindowTextLengthW(hwnd) };
     if len <= 0 {
@@ -2129,11 +2071,11 @@ fn window_title(hwnd: HWND) -> String {
 }
 
 fn inspect_window(hwnd: HWND) -> WindowDescriptor {
-    let class_name = window_class(hwnd);
+    let facts = WindowFacts::read(hwnd);
     let title = window_title(hwnd);
 
     // Windows hosts a Store app's frame; the app itself owns the window inside.
-    let app_window = if class_name == STORE_FRAME_CLASS {
+    let app_window = if facts.class == STORE_FRAME_CLASS {
         unsafe { FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), None) }
             .unwrap_or(hwnd)
     } else {
@@ -2145,22 +2087,16 @@ fn inspect_window(hwnd: HWND) -> WindowDescriptor {
     }
     let process_name = termielle_platform::win_util::process_basename(pid).unwrap_or_default();
 
-    let (style, ex_style) = window_styles(hwnd);
-    let resizable = (style & WS_THICKFRAME.0) != 0 || (style & WS_MAXIMIZEBOX.0) != 0;
-    let is_dialog = class_name == "#32770";
-    let topmost = ex_style & WS_EX_TOPMOST.0 != 0;
-    let popup = style & WS_CAPTION.0 != WS_CAPTION.0
-        && (topmost || style & WS_MINIMIZEBOX.0 == 0)
-        && !covers_its_monitor(hwnd);
+    let resizable = facts.style & (WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0) != 0;
 
     WindowDescriptor {
         process_name,
-        class_name,
         title,
         resizable,
-        is_dialog,
-        popup,
-        topmost,
+        is_dialog: facts.class == "#32770",
+        popup: facts.kind() == WindowKind::Popup,
+        topmost: facts.topmost(),
+        class_name: facts.class,
     }
 }
 

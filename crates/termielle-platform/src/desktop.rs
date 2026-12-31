@@ -2,10 +2,7 @@
 use windows::{
     Win32::{
         Foundation::{LPARAM, RECT},
-        Graphics::{
-            Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
-            Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
-        },
+        Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
         UI::WindowsAndMessaging::*,
     },
     core::BOOL,
@@ -72,14 +69,14 @@ pub fn displays() -> Vec<Display> {
     list.sort_by(|a, b| b.primary.cmp(&a.primary).then(a.device.cmp(&b.device)));
     list
 }
-fn is_capture_overlay(file_name: &str) -> bool {
+pub(crate) fn is_capture_overlay(file_name: &str) -> bool {
     ["snippingtool.exe", "screenclippinghost.exe"]
         .iter()
         .any(|name| file_name.eq_ignore_ascii_case(name))
 }
 
 /// The executable's file name, or `None` when the process cannot be queried.
-fn process_file_name(pid: u32) -> Option<String> {
+pub(crate) fn process_file_name(pid: u32) -> Option<String> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -117,22 +114,6 @@ pub fn covers_monitor(window: (i32, i32, i32, i32), monitor: (i32, i32, i32, i32
         && i64::from(b) >= i64::from(mb) - 1
 }
 
-/// Whether a window that covers the screen is only a see-through layer: Windows
-/// draws its flyouts in such windows, and apps catch clicks beside a popup with them.
-fn is_overlay(class: &str, ex_style: u32) -> bool {
-    ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0
-        || matches!(
-            class,
-            // A Store app's own window is an ApplicationFrameWindow.
-            "Windows.UI.Core.CoreWindow"
-                | "ControlCenterWindow"
-                | "XamlExplorerHostIslandWindow"
-                | "TopLevelWindowForOverflowXamlIsland"
-                | "NotifyIconOverflowWindow"
-                | "ForegroundStaging"
-        )
-}
-
 pub fn foreground_fullscreen(monitor: RECT) -> bool {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_invalid()
@@ -145,72 +126,14 @@ pub fn foreground_fullscreen(monitor: RECT) -> bool {
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
-    if pid == std::process::id() {
-        return false;
-    }
-    let mut class = [0u16; 128];
-    let length = unsafe { GetClassNameW(hwnd, &mut class) };
-    let class = String::from_utf16_lossy(&class[..length.max(0) as usize]);
-    if matches!(
-        class.as_str(),
-        "Progman"
-            | "WorkerW"
-            | "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "MultitaskingViewFrame"
-    ) {
-        return false;
-    }
-    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
-    if is_overlay(&class, ex_style) {
-        return false;
-    }
-    // Screen capture overlays (Snipping Tool) cover the screen for a moment
-    // and want it as it is, bar included: they are not fullscreen apps.
-    if process_file_name(pid).is_some_and(|name| is_capture_overlay(&name)) {
-        return false;
-    }
-    // A maximized normal window can cover the whole monitor before the
-    // AppBar reservation lands. It is not exclusive fullscreen, and treating
-    // it as such hid the bar at logon and left it hidden until the window was
-    // restored. True fullscreen games and video are borderless popups, not
-    // WS_MAXIMIZE windows.
-    const WS_MAXIMIZE: u32 = 0x0100_0000;
-    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-    if style & WS_MAXIMIZE != 0 {
-        return false;
-    }
-    let mut rect = RECT::default();
-    if unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&mut rect as *mut RECT).cast(),
-            std::mem::size_of::<RECT>() as u32,
-        )
-    }
-    .is_err()
-        && unsafe { GetWindowRect(hwnd, &mut rect) }.is_err()
-    {
-        return false;
-    }
-    covers_monitor(
-        (rect.left, rect.top, rect.right, rect.bottom),
-        (monitor.left, monitor.top, monitor.right, monitor.bottom),
-    )
+    pid != std::process::id()
+        && crate::window::covers(hwnd, monitor)
+        && crate::window::is_fullscreen(hwnd)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_capture_overlay, is_overlay};
-
-    #[test]
-    fn flyout_layers_are_not_fullscreen_apps() {
-        assert!(is_overlay("Windows.UI.Core.CoreWindow", 0));
-        assert!(is_overlay("AnyApp", 0x80), "tool window");
-        assert!(!is_overlay("TscShellContainerClass", 0), "Remote Desktop");
-        assert!(!is_overlay("ApplicationFrameWindow", 0x8), "topmost game");
-    }
+    use super::is_capture_overlay;
 
     #[test]
     fn the_snipping_overlay_is_not_a_fullscreen_app() {

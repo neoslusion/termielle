@@ -446,7 +446,7 @@ impl Cover {
         windows.retain(|&hwnd| {
             hwnd != self.hwnd
                 && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
-                && !super::is_dwm_cloaked(hwnd)
+                && !termielle_platform::window::is_cloaked(hwnd)
         });
         let lowest_topmost = windows.iter().copied().rfind(|&hwnd| is_topmost(hwnd));
         windows.retain(|&hwnd| !is_topmost(hwnd));

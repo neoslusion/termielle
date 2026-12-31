@@ -126,7 +126,9 @@ impl Blur {
             layer.hide();
             return;
         };
-        let radius = if unsafe { IsZoomed(hwnd).as_bool() } || super::covers_its_monitor(hwnd) {
+        let radius = if unsafe { IsZoomed(hwnd).as_bool() }
+            || termielle_platform::window::is_fullscreen(hwnd)
+        {
             0.0
         } else {
             CORNER * unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0

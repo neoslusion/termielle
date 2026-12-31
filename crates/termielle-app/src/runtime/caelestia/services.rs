@@ -6,8 +6,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use termielle_platform::window::{class_name, is_desktop_class};
 use termielle_wm::snapshot::{MonitorId, WmSnapshot};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
 };
@@ -17,7 +18,7 @@ use windows::Win32::System::SystemInformation::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    GetCursorPos, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
 };
 
 use crate::bar::volume::VolumeSnapshot;
@@ -145,7 +146,8 @@ impl ActiveWindow {
         if pid == unsafe { GetCurrentProcessId() } {
             return last.clone();
         }
-        if is_desktop_class(hwnd) {
+        // The desktop and the (hidden) taskbar stand for "no window".
+        if is_desktop_class(&class_name(hwnd)) {
             return Self::default();
         }
         let mut buf = [0u16; 256];
@@ -155,16 +157,6 @@ impl ActiveWindow {
             title: String::from_utf16_lossy(&buf[..len]),
         }
     }
-}
-
-/// The desktop and the (hidden) taskbar stand for "no window".
-fn is_desktop_class(hwnd: HWND) -> bool {
-    let mut buf = [0u16; 32];
-    let len = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
-    matches!(
-        String::from_utf16_lossy(&buf[..len]).as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd"
-    )
 }
 
 /// Memory and battery.
