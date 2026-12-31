@@ -18,7 +18,7 @@ use super::anim::{DrawerAnimator, slide_offset_px};
 use super::backdrop::PanelBackdrop;
 use super::compose::ComposedPanel;
 use super::panel_window::PanelWindow;
-use super::ui;
+use super::{space, ui};
 use crate::animation::FrameBuffer;
 use crate::runtime::layered::present_layered;
 
@@ -34,6 +34,8 @@ pub(super) struct Drawer {
     pub(super) scale: f32,
     /// How far from `origin` the closed panel sits, in dp.
     slide: (f32, f32),
+    /// Slides its whole size out from under the frame.
+    from_frame: bool,
 }
 
 impl Drawer {
@@ -61,6 +63,7 @@ impl Drawer {
             origin: (0, 0),
             scale: 1.0,
             slide,
+            from_frame: false,
         })
     }
 
@@ -71,12 +74,10 @@ impl Drawer {
         }
     }
 
-    /// Slides the whole panel out from under the frame `gap_dp` away. The
-    /// layered fallback can't be cut off there, so it keeps its short slide.
-    pub(super) fn slide_from_frame(mut self, gap_dp: f32) -> Self {
-        if let Some(panel) = self.composed.as_mut() {
-            panel.slide_from_frame(gap_dp);
-        }
+    /// Slides the whole panel out from under the frame. The layered fallback
+    /// can't be cut off there, so it keeps its short slide.
+    pub(super) fn slide_from_frame(mut self) -> Self {
+        self.from_frame = true;
         self
     }
 
@@ -130,6 +131,9 @@ impl Drawer {
                 radius_px,
                 false,
             ));
+            if self.from_frame {
+                panel.slide_from_frame(space::frame());
+            }
             panel.sync_animation(&self.anim, self.slide, self.scale);
             return panel.needs_tick(&self.anim);
         }

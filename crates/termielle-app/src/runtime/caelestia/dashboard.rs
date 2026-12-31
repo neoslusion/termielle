@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::drawer::Drawer;
+use super::space;
 use super::truncate_chars;
 use super::ui::{self, icon};
 
@@ -38,15 +39,15 @@ const DASH_CLASS: PCWSTR = w!("TermielleCaelestiaDash");
 const WM_MOUSELEAVE: u32 = 0x02A3;
 pub(crate) const MSG_DASH_INPUT: u32 = WM_APP + 43;
 
-/// Width of the tab content; the dash tab adds the calendar column beside it.
-const DASH_W_DP: u32 = 580;
-const CAL_COL_DP: u32 = 216;
-/// Width of the whole panel.
-const PANEL_W_DP: u32 = DASH_W_DP + CAL_COL_DP;
-const DASH_H_DP: u32 = 276;
+/// Widths of the dash tab's cards, in dp.
+const CLOCK_W_DP: u32 = 248;
+const MEDIA_W_DP: u32 = 288;
+const CAL_W_DP: u32 = 204;
+/// Heights of the tab strip and of the dash tab's two rows, in dp.
+const STRIP_H_DP: u32 = 32;
+const CARD_H_DP: u32 = 132;
+const GAUGE_H_DP: u32 = 64;
 const DASH_SLIDE_DP: f32 = 18.0;
-/// Space between the frame along the top edge and the open dashboard.
-const FRAME_GAP_DP: f32 = 6.0;
 const MEDIA_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug)]
@@ -268,15 +269,42 @@ struct TelemetrySnapshot {
     clock: Clock,
 }
 
+/// Between the dashboard's cards, in dp.
+fn gap() -> u32 {
+    space::gap(space::M) as u32
+}
+
+/// The width of the dash tab's columns left of the calendar, in dp.
+fn left_w() -> u32 {
+    CLOCK_W_DP + gap() + MEDIA_W_DP
+}
+
+/// The area under the tab strip that each tab fills, in dp.
+fn content() -> ui::Rect {
+    (
+        space::panel(),
+        space::pad(space::M) + (STRIP_H_DP + gap()) as i32,
+        left_w() + gap() + CAL_W_DP,
+        CARD_H_DP + gap() + GAUGE_H_DP,
+    )
+}
+
+/// The whole panel's width and height, in dp.
+fn size() -> (u32, u32) {
+    let (x, y, w, h) = content();
+    (w + 2 * x as u32, y as u32 + h + x as u32)
+}
+
 /// Where the open dashboard sits: centred along the top edge.
 pub(crate) fn placement(monitor: RECT, scale: f32, left_inset_dp: u32, top_offset_dp: u32) -> RECT {
-    let w_px = (PANEL_W_DP as f32 * scale).round() as i32;
-    let h_px = (DASH_H_DP as f32 * scale).round() as i32;
+    let (w_dp, h_dp) = size();
+    let w_px = (w_dp as f32 * scale).round() as i32;
+    let h_px = (h_dp as f32 * scale).round() as i32;
     let left_px = (left_inset_dp as f32 * scale).round() as i32;
     let edge_px = (top_offset_dp as f32 * scale).round() as i32;
     let avail_w = (monitor.right - monitor.left - left_px - edge_px).max(w_px);
     let left = monitor.left + left_px + (avail_w - w_px) / 2;
-    let top = monitor.top + edge_px + (FRAME_GAP_DP * scale).round() as i32;
+    let top = monitor.top + edge_px + (space::frame() * scale).round() as i32;
     RECT {
         left,
         top,
@@ -305,7 +333,7 @@ impl DashboardDrawer {
         let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "windows".to_owned());
         Ok(Self {
             win: Drawer::new(DASH_CLASS, Some(dash_wndproc), (0.0, -DASH_SLIDE_DP))?
-                .slide_from_frame(FRAME_GAP_DP),
+                .slide_from_frame(),
             active_tab: DashTab::Dash,
             hits: Vec::new(),
             hovered: None,
@@ -558,13 +586,12 @@ impl DashboardDrawer {
         let clients_count = wm::client_count();
         let monitors_count = wm::monitor_count().max(1);
 
-        let _w_px = (PANEL_W_DP as f32 * scale).round() as u32;
-        let _h_px = (DASH_H_DP as f32 * scale).round() as u32;
-        self.win.begin(PANEL_W_DP, DASH_H_DP, scale);
+        let (w_dp, h_dp) = size();
+        self.win.begin(w_dp, h_dp, scale);
 
         self.hits.clear();
 
-        ui::panel(&mut self.win.frame, PANEL_W_DP, DASH_H_DP, scheme);
+        ui::panel(&mut self.win.frame, w_dp, h_dp, scheme);
 
         self.paint_tab_bar(scheme);
 
@@ -587,8 +614,9 @@ impl DashboardDrawer {
     }
 
     fn paint_tab_bar(&mut self, scheme: CaelestiaScheme) {
-        let (strip_w, strip_h, tab_w) = (432u32, 32u32, 106u32);
-        let (strip_x, strip_y) = ((PANEL_W_DP - strip_w) as i32 / 2, 12i32);
+        let (strip_w, strip_h, tab_w) = (432u32, STRIP_H_DP, 106u32);
+        let (w_dp, pad) = (size().0, space::panel());
+        let (strip_x, strip_y) = ((w_dp - strip_w) as i32 / 2, space::pad(space::M));
         let f = &mut self.win.frame;
         ui::fill(
             f,
@@ -621,13 +649,13 @@ impl DashboardDrawer {
         ui::text(
             f,
             &self.user_host,
-            (20, strip_y, 150, strip_h),
+            (pad, strip_y, 150, strip_h),
             ui::CAPTION,
             false,
             scheme.secondary,
         );
 
-        let close = (PANEL_W_DP as i32 - 44, strip_y + 2, 28, 28);
+        let close = (w_dp as i32 - pad - 28, strip_y + 2, 28, 28);
         ui::icon_button(
             f,
             icon::CLOSE,
@@ -641,7 +669,8 @@ impl DashboardDrawer {
 
     /// This month, today marked, as Caelestia's dash calendar.
     fn paint_calendar(&mut self, today: Clock, scheme: CaelestiaScheme) {
-        let (x, y, w, h) = (DASH_W_DP as i32 - 4, 54i32, CAL_COL_DP - 12, DASH_H_DP - 70);
+        let (left, y, _, h) = content();
+        let (x, w) = (left + (left_w() + gap()) as i32, CAL_W_DP);
         let f = &mut self.win.frame;
         ui::card(f, (x, y, w, h), scheme);
         self.hits
@@ -706,13 +735,13 @@ impl DashboardDrawer {
 
     /// Now and the coming days, as Caelestia's weather tab.
     fn paint_weather_tab(&mut self, scheme: CaelestiaScheme) {
-        let (x, y, w) = (16i32, 54i32, PANEL_W_DP - 32);
+        let (x, y, w, h) = content();
         let f = &mut self.win.frame;
         let Some(now) = super::weather::latest() else {
-            ui::card(f, (x, y, w, DASH_H_DP - 70), scheme);
+            ui::card(f, (x, y, w, h), scheme);
             empty_state(
                 f,
-                (x, y, w, DASH_H_DP - 70),
+                (x, y, w, h),
                 icon::CLOUD,
                 "No weather yet",
                 "Set services.weatherLocation in shell.json, or turn on Windows location",
@@ -772,10 +801,10 @@ impl DashboardDrawer {
         if days == 0 {
             return;
         }
-        let card_y = y + 94;
-        let card_h = DASH_H_DP - 16 - card_y as u32;
+        let card_y = y + 84 + gap() as i32;
+        let card_h = h - 84 - gap();
         for (i, day) in now.days.iter().take(days).enumerate() {
-            let (cx, cw) = ui::column(x, w, i, days, 8);
+            let (cx, cw) = ui::column(x, w, i, days, space::gap(space::S));
             let (bg, name) = if i == 0 {
                 (scheme.selection, "Today")
             } else {
@@ -826,11 +855,12 @@ impl DashboardDrawer {
         clients_count: usize,
         scheme: CaelestiaScheme,
     ) {
-        let (top, card_h) = (54i32, 132u32);
+        let (left, top, ..) = content();
+        let card_h = CARD_H_DP;
         let f = &mut self.win.frame;
 
         // Clock and weather.
-        let (x, w) = (16i32, 248u32);
+        let (x, w) = (left, CLOCK_W_DP);
         ui::card(f, (x, top, w, card_h), scheme);
         let c = t.clock;
         let (tx, tw) = (x + 18, w - 36);
@@ -897,8 +927,8 @@ impl DashboardDrawer {
         }
 
         // Now playing.
-        let x = x + w as i32 + 12;
-        let w = DASH_W_DP - x as u32 - 16;
+        let x = x + (w + gap()) as i32;
+        let w = MEDIA_W_DP;
         ui::card(f, (x, top, w, card_h), scheme);
         match media.filter(|m| !m.title.is_empty()) {
             Some(m) => {
@@ -941,9 +971,8 @@ impl DashboardDrawer {
         }
 
         // CPU, memory and power.
-        let row_y = top + card_h as i32 + 10;
-        let (row_h, gap) = (DASH_H_DP - 16 - row_y as u32, 10u32);
-        let gauge_w = (DASH_W_DP - 32 - 2 * gap) / 3;
+        let (gap, row_h) = (gap(), GAUGE_H_DP);
+        let row_y = top + (card_h + gap) as i32;
         let (power, ratio) = match t.bat_pct {
             Some(p) => (format!("{p}%"), p as f32 / 100.0),
             None => ("Plugged in".to_owned(), 1.0),
@@ -974,18 +1003,14 @@ impl DashboardDrawer {
         ];
         let f = &mut self.win.frame;
         for (i, (glyph, label, value, ratio, color)) in gauges.into_iter().enumerate() {
-            let rect = (
-                16 + (i as u32 * (gauge_w + gap)) as i32,
-                row_y,
-                gauge_w,
-                row_h,
-            );
+            let (x, w) = ui::column(left, left_w(), i, 3, gap as i32);
+            let rect = (x, row_y, w, row_h);
             draw_gauge(f, rect, glyph, label, &value, ratio, color, scheme);
         }
     }
 
     fn paint_media_tab(&mut self, media: Option<&MediaInfo>, scheme: CaelestiaScheme) {
-        let (x, y, w, h) = (16i32, 54i32, PANEL_W_DP - 32, DASH_H_DP - 70);
+        let (x, y, w, h) = content();
         let f = &mut self.win.frame;
         ui::card(f, (x, y, w, h), scheme);
         let Some(m) = media.filter(|m| !m.title.is_empty()) else {
@@ -1144,7 +1169,8 @@ impl DashboardDrawer {
         monitors_count: usize,
         scheme: CaelestiaScheme,
     ) {
-        let (x, top, w) = (16i32, 54i32, PANEL_W_DP - 32);
+        let (x, top, w, h) = content();
+        let row_gap = space::gap(space::S);
         let f = &mut self.win.frame;
         let (power, ratio) = match t.bat_pct {
             Some(p) if t.charging => (format!("{p}%, charging"), p as f32 / 100.0),
@@ -1171,7 +1197,7 @@ impl DashboardDrawer {
             (icon::BATTERY[10], "Power", power, ratio, scheme.accent),
         ];
         for (i, (glyph, label, value, ratio, color)) in rows.into_iter().enumerate() {
-            let rect = (x, top + i as i32 * 56, w, 48);
+            let rect = (x, top + i as i32 * (48 + row_gap), w, 48);
             ui::card(f, rect, scheme);
             ui::centred(
                 f,
@@ -1200,7 +1226,7 @@ impl DashboardDrawer {
             ui::meter(f, (x + 50, rect.1 + 32, w - 66, 6), ratio, color, scheme);
         }
 
-        let act_y = top + 172;
+        let act_y = top + h as i32 - 32;
         let weather = weather_app_installed().then_some((DashTarget::Weather, "Weather", 84u32));
         let actions: Vec<(DashTarget, &str, u32)> = weather
             .into_iter()
@@ -1210,7 +1236,8 @@ impl DashboardDrawer {
                 (DashTarget::SyncDotfiles, "Reload config", 108u32),
             ])
             .collect();
-        let mut ax = x + w as i32 - actions.iter().map(|a| a.2 as i32 + 8).sum::<i32>() + 8;
+        let mut ax =
+            x + w as i32 - actions.iter().map(|a| a.2 as i32 + row_gap).sum::<i32>() + row_gap;
         let summary = format!(
             "Up {}   Workspace {} ({})   {} on {}",
             format_uptime(t.uptime_secs),
@@ -1231,7 +1258,7 @@ impl DashboardDrawer {
             let rect = (ax, act_y, w, 32);
             ui::button(f, label, rect, false, self.hovered == Some(target), scheme);
             self.hits.push(DashHit::new(target, rect));
-            ax += w as i32 + 8;
+            ax += w as i32 + row_gap;
         }
     }
 

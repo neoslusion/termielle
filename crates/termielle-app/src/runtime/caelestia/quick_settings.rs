@@ -29,14 +29,20 @@ use windows::core::{PCWSTR, w};
 use super::drawer::Drawer;
 use super::input::InputQueue;
 use super::notifications;
+use super::space;
 use super::ui::{self, icon};
 
 const QS_CLASS: PCWSTR = w!("TermielleCaelestiaQuickSettings");
 const WM_MOUSELEAVE: u32 = 0x02A3;
 pub(crate) const MSG_QS_INPUT: u32 = WM_APP + 47;
 
-const QS_W_DP: u32 = 304;
-const QS_H_DP: u32 = 376;
+/// The panel's width inside its padding, and the heights of its rows, in dp.
+const INNER_W_DP: u32 = 276;
+const HEADER_H_DP: i32 = 28;
+const VOLUME_H_DP: i32 = 46;
+const TILE_H_DP: i32 = 48;
+const TILE_ROWS: i32 = 4;
+const LINK_H_DP: i32 = 32;
 
 /// Wi-Fi and Bluetooth: on, off, or `None` without that radio. Read off the
 /// shell thread, since the radio stack can take a moment.
@@ -80,8 +86,6 @@ fn radio_label(state: Option<bool>) -> &'static str {
     }
 }
 const QS_SLIDE_DP: f32 = 18.0;
-/// Gap between the panel and the bar it slides out from, in dp.
-const FRAME_GAP_DP: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum QuickSettingsEvent {
@@ -223,8 +227,7 @@ pub(crate) struct QuickSettingsDrawer {
 impl QuickSettingsDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
-            win: Drawer::new(QS_CLASS, Some(qs_wndproc), (-QS_SLIDE_DP, 0.0))?
-                .slide_from_frame(FRAME_GAP_DP),
+            win: Drawer::new(QS_CLASS, Some(qs_wndproc), (-QS_SLIDE_DP, 0.0))?.slide_from_frame(),
             hits: Vec::new(),
             game_mode_toast: true,
             hovered: None,
@@ -400,23 +403,28 @@ impl QuickSettingsDrawer {
         if !self.win.anim.is_active() {
             return;
         }
-        let _w_px = (QS_W_DP as f32 * scale).round() as u32;
-        let h_px = (QS_H_DP as f32 * scale).round() as u32;
-        self.win.begin(QS_W_DP, QS_H_DP, scale);
+        let (pad, inner_w) = (space::panel(), INNER_W_DP);
+        let (gap, group_gap) = (space::gap(space::S), space::gap(space::M));
+        let vol_y = pad + HEADER_H_DP + gap;
+        let tiles_y = vol_y + VOLUME_H_DP + gap;
+        let links_y = tiles_y + TILE_ROWS * TILE_H_DP + (TILE_ROWS - 1) * gap + group_gap;
+        let w_dp = inner_w + 2 * pad as u32;
+        let h_dp = (links_y + LINK_H_DP + pad) as u32;
+        let h_px = (h_dp as f32 * scale).round() as u32;
+        self.win.begin(w_dp, h_dp, scale);
         self.hits.clear();
 
         let f = &mut self.win.frame;
-        ui::panel(f, QS_W_DP, QS_H_DP, scheme);
-        let inner_w = QS_W_DP - 28;
+        ui::panel(f, w_dp, h_dp, scheme);
         ui::text(
             f,
             "Quick settings",
-            (18, 10, 180, 28),
+            (pad, pad, 180, HEADER_H_DP as u32),
             ui::TITLE,
             true,
             scheme.primary,
         );
-        let close = (QS_W_DP as i32 - 40, 11, 26, 26);
+        let close = (w_dp as i32 - pad - 26, pad + 1, 26, 26);
         ui::icon_button(
             f,
             icon::CLOSE,
@@ -432,10 +440,9 @@ impl QuickSettingsDrawer {
             level: 0,
             muted: true,
         });
-        let vol_y = 44i32;
-        ui::card(f, (14, vol_y, inner_w, 46), scheme);
+        ui::card(f, (pad, vol_y, inner_w, VOLUME_H_DP as u32), scheme);
         let silent = vol.muted || vol.level == 0;
-        let mute = (22, vol_y + 8, 30, 30);
+        let mute = (pad + 8, vol_y + 8, 30, 30);
         let hovered = self.hovered == Some(QsTarget::MuteToggle);
         ui::icon_button(
             f,
@@ -446,7 +453,7 @@ impl QuickSettingsDrawer {
             scheme,
         );
         self.hits.push(QsHit::new(QsTarget::MuteToggle, mute));
-        let (slider_x, slider_w) = (60i32, QS_W_DP - 122);
+        let (slider_x, slider_w) = (pad + 46, inner_w - 94);
         self.slider_rect = (slider_x, slider_w);
         let level = if vol.muted { 0 } else { vol.level.min(100) };
         ui::meter(
@@ -463,7 +470,7 @@ impl QuickSettingsDrawer {
         ui::right(
             f,
             &format!("{}%", vol.level.min(100)),
-            (QS_W_DP as i32 - 66, vol_y + 13, 40, 20),
+            (w_dp as i32 - pad - 52, vol_y + 13, 40, 20),
             ui::BODY,
             true,
             scheme.primary,
@@ -537,11 +544,11 @@ impl QuickSettingsDrawer {
                 false,
             ),
         ];
-        let tile_w = (inner_w - 8) / 2;
+        let tile_w = (inner_w - gap as u32) / 2;
         for (idx, (target, glyph, title, sub, on)) in tiles.into_iter().enumerate() {
-            let tx = 14 + (idx % 2) as i32 * (tile_w as i32 + 8);
-            let ty = 98 + (idx / 2) as i32 * 56;
-            let rect = (tx, ty, tile_w, 48);
+            let tx = pad + (idx % 2) as i32 * (tile_w as i32 + gap);
+            let ty = tiles_y + (idx / 2) as i32 * (TILE_H_DP + gap);
+            let rect = (tx, ty, tile_w, TILE_H_DP as u32);
             let (bg, ink) = ui::state(on, self.hovered == Some(target), scheme);
             let (glyph_ink, sub_ink) = if on {
                 (ink, ink)
@@ -582,15 +589,15 @@ impl QuickSettingsDrawer {
             (QsTarget::WallpaperSync, "Recolour"),
         ];
         for (i, (target, label)) in links.into_iter().enumerate() {
-            let (x, w) = ui::column(14, inner_w, i, 3, 8);
-            let rect = (x, QS_H_DP as i32 - 46, w, 32);
+            let (x, w) = ui::column(pad, inner_w, i, 3, gap);
+            let rect = (x, links_y, w, LINK_H_DP as u32);
             ui::button(f, label, rect, false, self.hovered == Some(target), scheme);
             self.hits.push(QsHit::new(target, rect));
         }
 
         let left_px = (left_inset_dp as f32 * scale).round() as i32;
         let bot_px = (bottom_offset_dp as f32 * scale).round() as i32;
-        let gap_px = (FRAME_GAP_DP * scale).round() as i32;
+        let gap_px = (space::frame() * scale).round() as i32;
         let origin_x = monitor.left + left_px + gap_px;
         let origin_y = monitor.bottom - bot_px - gap_px - h_px as i32;
         self.win.present((origin_x, origin_y));

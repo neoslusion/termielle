@@ -257,6 +257,41 @@ impl Default for WorkspaceWindows {
     }
 }
 
+/// Factors on the shell's distances: `shell.json` `appearance.spacing.scale`
+/// (between things) and `appearance.padding.scale` (inside them).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpaceScale {
+    pub spacing: f32,
+    pub padding: f32,
+}
+
+impl Default for SpaceScale {
+    fn default() -> Self {
+        Self {
+            spacing: 1.0,
+            padding: 1.0,
+        }
+    }
+}
+
+impl SpaceScale {
+    /// Within values that keep the panels usable.
+    pub fn clamped(self) -> Self {
+        let within = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 2.0)
+            } else {
+                1.0
+            }
+        };
+        Self {
+            spacing: within(self.spacing),
+            padding: within(self.padding),
+        }
+    }
+}
+
 /// See-through, blurred panels: `shell.json` `appearance.transparency`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -610,6 +645,7 @@ pub struct DotfileImport {
     pub frame_rounding: Option<u32>,
     pub transparency: Option<Transparency>,
     pub fonts: Option<Fonts>,
+    pub space_scale: Option<SpaceScale>,
     pub show_over_fullscreen: Option<bool>,
     pub active_border_colors: Option<([u8; 4], [u8; 4])>,
     pub inactive_border_color: Option<[u8; 4]>,
@@ -1317,6 +1353,17 @@ pub fn parse_caelestia_shell_str(json: &str) -> Result<DotfileImport, String> {
                 .map(Transparency::clamped);
         }
         out.fonts = app.get("font").filter(|f| f.is_object()).map(Fonts::read);
+        let factor = |path| app.pointer(path).and_then(serde_json::Value::as_f64);
+        let (spacing, padding) = (factor("/spacing/scale"), factor("/padding/scale"));
+        if spacing.or(padding).is_some() {
+            out.space_scale = Some(
+                SpaceScale {
+                    spacing: spacing.unwrap_or(1.0) as f32,
+                    padding: padding.unwrap_or(1.0) as f32,
+                }
+                .clamped(),
+            );
+        }
         if let Some(scale) = app
             .pointer("/anim/durations/scale")
             .and_then(serde_json::Value::as_f64)
@@ -1653,6 +1700,7 @@ pub fn merge_imports(mut base: DotfileImport, overlay: DotfileImport) -> Dotfile
     take_opt!(frame_rounding);
     take_opt!(transparency);
     take_opt!(fonts);
+    take_opt!(space_scale);
     take_opt!(show_over_fullscreen);
     take_opt!(active_border_colors);
     take_opt!(inactive_border_color);
@@ -4081,6 +4129,21 @@ windowrule {
         assert_eq!(caption.axes, [("slnt".to_owned(), -4.0)].into());
         assert_eq!(fonts.large.size, 33.0);
         assert_eq!(fonts.large.axes, [("ROND".to_owned(), 25.0)].into());
+    }
+
+    #[test]
+    fn reads_the_spacing_and_padding_scales() {
+        let read = |json| parse_caelestia_shell_str(json).unwrap().space_scale;
+        assert_eq!(read(r#"{"appearance":{}}"#), None);
+        let scale = |spacing, padding| Some(SpaceScale { spacing, padding });
+        assert_eq!(
+            read(r#"{"appearance":{"spacing":{"scale":1.5}}}"#),
+            scale(1.5, 1.0)
+        );
+        assert_eq!(
+            read(r#"{"appearance":{"spacing":{"scale":-1},"padding":{"scale":9}}}"#),
+            scale(0.0, 2.0)
+        );
     }
 
     #[test]

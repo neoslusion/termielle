@@ -20,6 +20,7 @@ use super::drawer::Drawer;
 use super::input::InputQueue;
 use super::preview::LivePreview;
 use super::services::ActiveWindow;
+use super::space;
 use super::ui;
 
 const WININFO_CLASS: PCWSTR = w!("TermielleCaelestiaWindowInfo");
@@ -27,14 +28,10 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 pub(crate) const MSG_WININFO_INPUT: u32 = WM_APP + 53;
 
 const W_DP: u32 = 280;
-const PAD: i32 = 16;
 const ROW_H: i32 = 20;
 const CHIP: i32 = 26;
-const CHIP_GAP: i32 = 6;
 const BUTTON_H: u32 = 32;
 const SLIDE_DP: f32 = 16.0;
-/// Gap between the panel and the bar it slides out from, in dp.
-const FRAME_GAP_DP: f32 = 8.0;
 /// Tallest the live preview gets, in dp.
 const PREVIEW_MAX_H: i32 = 170;
 
@@ -163,7 +160,7 @@ impl WindowInfoDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
             win: Drawer::new(WININFO_CLASS, Some(window_info_wndproc), (-SLIDE_DP, 0.0))?
-                .slide_from_frame(FRAME_GAP_DP),
+                .slide_from_frame(),
             hits: Vec::new(),
             hovered: None,
             shown: None,
@@ -365,11 +362,13 @@ impl WindowInfoDrawer {
         } else {
             Vec::new()
         };
-        let per_row = ((W_DP as i32 - 2 * PAD + CHIP_GAP) / (CHIP + CHIP_GAP)).max(1) as usize;
+        let (pad, gap) = (space::panel(), space::gap(space::M));
+        let chip_gap = space::gap(space::S);
+        let per_row = ((W_DP as i32 - 2 * pad + chip_gap) / (CHIP + chip_gap)).max(1) as usize;
         let chip_rows = workspaces.len().div_ceil(per_row) as i32;
 
         // Live preview slot, shaped like the window, under the app name.
-        let inner_w_dp = (W_DP - 2 * PAD as u32) as i32;
+        let inner_w_dp = (W_DP - 2 * pad as u32) as i32;
         if self.preview.is_none() && active.hwnd.is_some() {
             self.preview = LivePreview::new().ok();
         }
@@ -379,23 +378,23 @@ impl WindowInfoDrawer {
         let slot_h = source_size.map_or(0, |(sw, sh)| {
             (inner_w_dp * sh / sw.max(1)).clamp(60, PREVIEW_MAX_H)
         });
-        let mut h = PAD + 22 + 18 + 10 + rows.len() as i32 * ROW_H;
+        let mut h = pad + 22 + 18 + gap + rows.len() as i32 * ROW_H;
         if slot_h > 0 {
-            h += slot_h + 10;
+            h += slot_h + gap;
         }
         if chip_rows > 0 {
-            h += 12 + 18 + chip_rows * (CHIP + CHIP_GAP);
+            h += gap + 18 + chip_rows * (CHIP + chip_gap);
         }
         if active.hwnd.is_some() {
-            h += 10 + BUTTON_H as i32;
+            h += gap + BUTTON_H as i32;
         }
-        h += PAD;
+        h += pad;
 
         self.win.begin(W_DP, h as u32, scale);
         ui::panel(&mut self.win.frame, W_DP, h as u32, scheme);
         self.hits.clear();
 
-        let inner_w = W_DP - 2 * PAD as u32;
+        let inner_w = W_DP - 2 * pad as u32;
         let title = if active.hwnd.is_none() {
             "Desktop"
         } else if active.title.is_empty() {
@@ -403,11 +402,11 @@ impl WindowInfoDrawer {
         } else {
             &active.title
         };
-        let mut y = PAD;
+        let mut y = pad;
         ui::text(
             &mut self.win.frame,
             title,
-            (PAD, y, inner_w, 22),
+            (pad, y, inner_w, 22),
             ui::TITLE,
             true,
             scheme.primary,
@@ -421,17 +420,17 @@ impl WindowInfoDrawer {
         ui::text(
             &mut self.win.frame,
             app,
-            (PAD, y, inner_w, 18),
+            (pad, y, inner_w, 18),
             ui::CAPTION,
             false,
             scheme.secondary,
         );
-        y += 18 + 10;
-        self.slot = source_size.map(|size| ((PAD, y, inner_w_dp, slot_h), size));
+        y += 18 + gap;
+        self.slot = source_size.map(|size| ((pad, y, inner_w_dp, slot_h), size));
         if slot_h > 0 {
             draw_rounded_rect(
                 &mut self.win.frame,
-                PAD,
+                pad,
                 y,
                 inner_w_dp as u32,
                 slot_h as u32,
@@ -439,14 +438,14 @@ impl WindowInfoDrawer {
                 scheme.surface,
                 ui::CLEAR,
             );
-            y += slot_h + 10;
+            y += slot_h + gap;
         }
 
         for (label, value) in &rows {
             ui::text(
                 &mut self.win.frame,
                 label,
-                (PAD, y, 96, ROW_H as u32),
+                (pad, y, 96, ROW_H as u32),
                 ui::CAPTION,
                 false,
                 scheme.secondary,
@@ -454,7 +453,7 @@ impl WindowInfoDrawer {
             ui::text(
                 &mut self.win.frame,
                 value,
-                (PAD + 96, y, inner_w - 96, ROW_H as u32),
+                (pad + 96, y, inner_w - 96, ROW_H as u32),
                 ui::CAPTION,
                 false,
                 scheme.primary,
@@ -463,11 +462,11 @@ impl WindowInfoDrawer {
         }
 
         if chip_rows > 0 {
-            y += 12;
+            y += gap;
             ui::text(
                 &mut self.win.frame,
                 "Move to workspace",
-                (PAD, y, inner_w, 18),
+                (pad, y, inner_w, 18),
                 ui::CAPTION,
                 true,
                 scheme.secondary,
@@ -475,8 +474,8 @@ impl WindowInfoDrawer {
             y += 18;
             let current = client.as_ref().map(|c| c.workspace_id);
             for (i, id) in workspaces.iter().enumerate() {
-                let x = PAD + (i % per_row) as i32 * (CHIP + CHIP_GAP);
-                let cy = y + (i / per_row) as i32 * (CHIP + CHIP_GAP);
+                let x = pad + (i % per_row) as i32 * (CHIP + chip_gap);
+                let cy = y + (i / per_row) as i32 * (CHIP + chip_gap);
                 let target = Target::Workspace(*id);
                 let (fill, ink) = if self.hovered == Some(target) {
                     (scheme.accent, scheme.on_accent)
@@ -511,20 +510,20 @@ impl WindowInfoDrawer {
                     h: CHIP,
                 });
             }
-            y += chip_rows * (CHIP + CHIP_GAP);
+            y += chip_rows * (CHIP + chip_gap);
         }
 
         if active.hwnd.is_some() {
-            y += 10;
+            y += gap;
             let mut buttons: Vec<(Target, &str)> = Vec::new();
             if let Some(c) = &client {
                 buttons.push((Target::Float, if c.floating { "Tile" } else { "Float" }));
             }
             buttons.push((Target::Close, "Close"));
-            let gap = 8;
+            let gap = space::gap(space::S);
             let bw = (inner_w as i32 - gap * (buttons.len() as i32 - 1)) / buttons.len() as i32;
             for (i, (target, label)) in buttons.iter().enumerate() {
-                let x = PAD + i as i32 * (bw + gap);
+                let x = pad + i as i32 * (bw + gap);
                 let hovered = self.hovered == Some(*target);
                 let destructive = *target == Target::Close;
                 let (fill, ink) = match (hovered, destructive) {
@@ -563,7 +562,7 @@ impl WindowInfoDrawer {
 
         let h_px = self.win.frame.height as i32;
         let origin_x =
-            monitor.left + ((left_inset_dp as f32 + FRAME_GAP_DP) * scale).round() as i32;
+            monitor.left + ((left_inset_dp as f32 + space::frame()) * scale).round() as i32;
         let origin_y = monitor.top + (monitor.bottom - monitor.top - h_px) / 2;
         // After the card, so the preview sits above it.
         self.win.present((origin_x, origin_y));

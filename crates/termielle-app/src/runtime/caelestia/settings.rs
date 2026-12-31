@@ -20,6 +20,7 @@ use crate::theme::wallpaper::CaelestiaScheme;
 
 use super::drawer::Drawer;
 use super::input::InputQueue;
+use super::space;
 use super::ui;
 
 const SETTINGS_CLASS: PCWSTR = w!("TermielleCaelestiaSettings");
@@ -27,14 +28,11 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 pub(crate) const MSG_SETTINGS_INPUT: u32 = WM_APP + 57;
 
 const W_DP: u32 = 380;
-const PAD: i32 = 16;
 const HEADER_H: i32 = 26;
 const ROW_H: i32 = 34;
 const TAB_H: i32 = 28;
 const BUTTON_H: u32 = 30;
 const SLIDE_DP: f32 = 20.0;
-/// Gap between the panel and the screen frame it slides out from, in dp.
-const FRAME_GAP_DP: f32 = 8.0;
 
 /// Where a setting lives in `shell.json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -513,7 +511,7 @@ impl SettingsDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
             win: Drawer::new(SETTINGS_CLASS, Some(settings_wndproc), (SLIDE_DP, 0.0))?
-                .slide_from_frame(FRAME_GAP_DP),
+                .slide_from_frame(),
             hits: Vec::new(),
             hovered: None,
             path: None,
@@ -627,34 +625,35 @@ impl SettingsDrawer {
         } else {
             0
         };
-        let h = PAD
+        let (pad, gap) = (space::panel(), space::gap(space::M));
+        let h = pad
             + HEADER_H
-            + 10
+            + gap
             + TAB_H
-            + 10
+            + gap
             + rows * ROW_H
-            + 10
+            + gap
             + BUTTON_H as i32
             + i32::from(note.is_some()) * 24
-            + PAD;
+            + pad;
 
         self.win.begin(W_DP, h as u32, scale);
         ui::panel(&mut self.win.frame, W_DP, h as u32, scheme);
         self.hits.clear();
-        let inner_w = W_DP - 2 * PAD as u32;
+        let inner_w = W_DP - 2 * pad as u32;
 
-        let mut y = PAD;
+        let mut y = pad;
         ui::text(
             &mut self.win.frame,
             "Settings",
-            (PAD, y, inner_w, HEADER_H as u32),
+            (pad, y, inner_w, HEADER_H as u32),
             ui::TITLE,
             true,
             scheme.primary,
         );
-        y += HEADER_H + 10;
+        y += HEADER_H + gap;
         for (i, name) in TABS.iter().enumerate() {
-            let (x, tab_w) = ui::column(PAD, inner_w, i, TABS.len(), 4);
+            let (x, tab_w) = ui::column(pad, inner_w, i, TABS.len(), space::gap(space::XS));
             let (selected, hovered) = (self.tab == i, self.hovered == Some(Target::Tab(i)));
             ui::button(
                 &mut self.win.frame,
@@ -672,7 +671,7 @@ impl SettingsDrawer {
                 h: TAB_H,
             });
         }
-        y += TAB_H + 10;
+        y += TAB_H + gap;
         let rows_top = y;
         if let Some(root) = &root {
             for (i, s) in self
@@ -686,7 +685,7 @@ impl SettingsDrawer {
                 if hovered {
                     ui::fill(
                         &mut self.win.frame,
-                        (PAD - 6, y, inner_w + 12, ROW_H as u32),
+                        (pad - 6, y, inner_w + 12, ROW_H as u32),
                         10,
                         scheme.surface,
                     );
@@ -695,12 +694,12 @@ impl SettingsDrawer {
                 ui::text(
                     &mut self.win.frame,
                     s.label,
-                    (PAD, y, inner_w - 120, ROW_H as u32),
+                    (pad, y, inner_w - 120, ROW_H as u32),
                     ui::BODY,
                     false,
                     scheme.primary,
                 );
-                let right = PAD + inner_w as i32;
+                let right = pad + inner_w as i32;
                 if let Value::Bool(on) = value {
                     draw_switch(&mut self.win.frame, (right - 40, y + 6), on, scheme);
                 } else {
@@ -722,7 +721,7 @@ impl SettingsDrawer {
                 }
                 self.hits.push(Hit {
                     target,
-                    x: PAD - 6,
+                    x: pad - 6,
                     y,
                     w: inner_w as i32 + 12,
                     h: ROW_H,
@@ -731,19 +730,19 @@ impl SettingsDrawer {
             }
             y = rows_top + rows * ROW_H;
         }
-        y += 10;
+        y += gap;
         let hovered = self.hovered == Some(Target::OpenFile);
         ui::button(
             &mut self.win.frame,
             "Edit shell.json",
-            (PAD, y, inner_w, BUTTON_H),
+            (pad, y, inner_w, BUTTON_H),
             false,
             hovered,
             scheme,
         );
         self.hits.push(Hit {
             target: Target::OpenFile,
-            x: PAD,
+            x: pad,
             y,
             w: inner_w as i32,
             h: BUTTON_H as i32,
@@ -753,14 +752,14 @@ impl SettingsDrawer {
             ui::text(
                 &mut self.win.frame,
                 note,
-                (PAD, y + 4, inner_w, 20),
+                (pad, y + 4, inner_w, 20),
                 ui::CAPTION,
                 false,
                 scheme.secondary,
             );
         }
 
-        let edge_px = ((edge_dp as f32 + FRAME_GAP_DP) * scale).round() as i32;
+        let edge_px = ((edge_dp as f32 + space::frame()) * scale).round() as i32;
         let origin_x = monitor.right - self.win.frame.width as i32 - edge_px;
         let origin_y = monitor.top + edge_px;
         self.win.present((origin_x, origin_y));

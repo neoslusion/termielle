@@ -33,16 +33,14 @@ use super::compose::{self, ComposedPanel};
 use super::input::InputQueue;
 use super::panel_window::PanelWindow;
 use super::preview::LivePreview;
+use super::space;
 use super::ui::{self, icon};
 
 const OVERVIEW_CLASS: PCWSTR = w!("TermielleCaelestiaOverview");
 const SLIDE_DP: f32 = 16.0;
 const MAX_PREVIEWS: usize = 12;
-const PAD_DP: i32 = 22;
 const HEADER_H_DP: i32 = 40;
-const CARD_GAP_DP: i32 = 12;
 const WS_HEADER_H_DP: i32 = 24;
-const WS_GAP_DP: i32 = 16;
 
 pub(crate) const MSG_OVERVIEW_INPUT: u32 = WM_APP + 67;
 
@@ -539,11 +537,13 @@ impl WorkspaceOverview {
         self.ws_headers.clear();
 
         // Header bar with title and live filter indicator.
-        let inner_w = w_dp.saturating_sub(PAD_DP as u32 * 2);
+        let pad = space::pad(space::XL);
+        let (card_gap, ws_gap) = (space::gap(space::M), space::gap(space::L));
+        let inner_w = w_dp.saturating_sub(pad as u32 * 2);
         ui::text(
             &mut self.frame,
             "Workspace Overview",
-            (PAD_DP, PAD_DP - 4, 240, HEADER_H_DP as u32),
+            (pad, pad - 4, 240, HEADER_H_DP as u32),
             ui::LARGE,
             true,
             scheme.primary,
@@ -557,8 +557,8 @@ impl WorkspaceOverview {
             &mut self.frame,
             &hint,
             (
-                PAD_DP + 240,
-                PAD_DP - 4,
+                pad + 240,
+                pad - 4,
                 inner_w.saturating_sub(240),
                 HEADER_H_DP as u32,
             ),
@@ -571,11 +571,11 @@ impl WorkspaceOverview {
             },
         );
 
-        let mut y = PAD_DP + HEADER_H_DP + 6;
-        let max_y = h_dp as i32 - PAD_DP;
+        let mut y = pad + HEADER_H_DP + 6;
+        let max_y = h_dp as i32 - pad;
         let mut flat_idx = 0usize;
         let cols = 3usize;
-        let card_w = (inner_w.saturating_sub(CARD_GAP_DP as u32 * (cols as u32 - 1))) / cols as u32;
+        let card_w = (inner_w.saturating_sub(card_gap as u32 * (cols as u32 - 1))) / cols as u32;
         let card_h = ((card_w as f32 * 0.56).round() as u32).clamp(112, 176);
 
         let mut preview_slots: Vec<(isize, (i32, i32, u32, u32))> = Vec::new();
@@ -587,7 +587,7 @@ impl WorkspaceOverview {
             let badge_w = 116u32;
             draw_rounded_rect(
                 &mut self.frame,
-                PAD_DP,
+                pad,
                 y,
                 badge_w,
                 WS_HEADER_H_DP as u32,
@@ -602,7 +602,7 @@ impl WorkspaceOverview {
             ui::centred(
                 &mut self.frame,
                 &format!("Workspace {ws_id}"),
-                (PAD_DP, y, badge_w, WS_HEADER_H_DP as u32),
+                (pad, y, badge_w, WS_HEADER_H_DP as u32),
                 ui::CAPTION,
                 true,
                 if is_active {
@@ -613,21 +613,21 @@ impl WorkspaceOverview {
             );
             self.ws_headers.push(WsHeaderHit {
                 workspace: ws_id,
-                rect_dp: (PAD_DP, y, badge_w, WS_HEADER_H_DP as u32),
+                rect_dp: (pad, y, badge_w, WS_HEADER_H_DP as u32),
             });
             y += WS_HEADER_H_DP + 8;
 
             if wins.is_empty() {
-                ui::fill(&mut self.frame, (PAD_DP, y, card_w, 54), 14, scheme.surface);
+                ui::fill(&mut self.frame, (pad, y, card_w, 54), 14, scheme.surface);
                 ui::centred(
                     &mut self.frame,
                     "Empty workspace",
-                    (PAD_DP, y, card_w, 54),
+                    (pad, y, card_w, 54),
                     ui::CAPTION,
                     false,
                     scheme.secondary,
                 );
-                y += 54 + WS_GAP_DP;
+                y += 54 + ws_gap;
                 continue;
             }
 
@@ -640,7 +640,7 @@ impl WorkspaceOverview {
                     let Some(client) = wins.get(r * cols + c_idx) else {
                         break;
                     };
-                    let cx = PAD_DP + c_idx as i32 * (card_w as i32 + CARD_GAP_DP);
+                    let cx = pad + c_idx as i32 * (card_w as i32 + card_gap);
                     let selected = flat_idx == self.selected;
                     let fill = if selected {
                         scheme.selection
@@ -721,9 +721,9 @@ impl WorkspaceOverview {
                     });
                     flat_idx += 1;
                 }
-                y += card_h as i32 + CARD_GAP_DP;
+                y += card_h as i32 + card_gap;
             }
-            y += WS_GAP_DP - CARD_GAP_DP;
+            y += ws_gap - card_gap;
         }
         self.selected = self.selected.min(self.cards.len().saturating_sub(1));
 

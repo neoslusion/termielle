@@ -2,6 +2,8 @@
 # `@used` must match what `parse_caelestia_shell_str` and the app's `weather.rs` read.
 
 @used
+appearance.padding.scale
+appearance.spacing.scale
 appearance.anim.durations.scale
 appearance.font.body
 appearance.font.clock
@@ -73,9 +75,7 @@ services.weatherUnits
 
 @yet
 appearance.deformScale
-appearance.padding.scale
 appearance.rounding.scale
-appearance.spacing.scale
 background.desktopClock.background.blur
 background.desktopClock.background.enabled
 background.desktopClock.background.opacity

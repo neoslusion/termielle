@@ -119,6 +119,8 @@ pub struct WmConfig {
     pub transparency: termielle_wm::dotfiles::Transparency,
     /// The text styles (`shell.json` `appearance.font`); Windows' own font without.
     pub fonts: Option<termielle_wm::fonts::Fonts>,
+    /// Factors on the panels' gaps and padding (`shell.json` `appearance.spacing` and `padding`).
+    pub space_scale: termielle_wm::dotfiles::SpaceScale,
     /// Keep the Caelestia bar/frame visible above fullscreen windows (`shell.json` `general.showOverFullscreen`).
     pub show_over_fullscreen: bool,
     /// Caelestia's desktop clock (`shell.json` `background.desktopClock`); off by default.
@@ -259,6 +261,7 @@ impl Default for WmConfig {
             frame_rounding: 25,
             transparency: termielle_wm::dotfiles::Transparency::default(),
             fonts: None,
+            space_scale: termielle_wm::dotfiles::SpaceScale::default(),
             show_over_fullscreen: false,
             desktop_clock: termielle_wm::dotfiles::DesktopClock::default(),
             visualiser: termielle_wm::dotfiles::Visualiser::default(),
@@ -311,6 +314,7 @@ impl WmConfig {
         self.bar_width = self.bar_width.clamp(36, 72);
         self.frame_thickness = self.frame_thickness.min(28);
         self.frame_rounding = self.frame_rounding.min(40);
+        self.space_scale = self.space_scale.clamped();
         self.default_split_ratio = if self.default_split_ratio.is_finite() {
             self.default_split_ratio.clamp(0.2, 0.8)
         } else {

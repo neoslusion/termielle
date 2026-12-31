@@ -33,6 +33,7 @@ mod services;
 mod session;
 mod settings;
 mod sidebar;
+mod space;
 mod standalone;
 pub(crate) mod theming;
 mod tooltip;
@@ -163,6 +164,7 @@ struct ShellParams {
     frame_rounding: u32,
     transparency: termielle_wm::dotfiles::Transparency,
     fonts: Option<termielle_wm::fonts::Fonts>,
+    space_scale: termielle_wm::dotfiles::SpaceScale,
     show_over_fullscreen: bool,
     reserve_space: bool,
     watch_dotfiles: bool,
@@ -201,6 +203,7 @@ impl ShellParams {
             ),
             transparency: cfg.wm.transparency,
             fonts: cfg.wm.fonts.clone(),
+            space_scale: cfg.wm.space_scale,
             show_over_fullscreen: cfg.wm.show_over_fullscreen,
             reserve_space: cfg.bar.reserve_space,
             watch_dotfiles: cfg.wm.watch_dotfiles && cfg.wm.dotfiles.enabled,
@@ -838,6 +841,7 @@ impl Shell {
         }
         backdrop::set_look(params.transparency);
         dwrite::set_fonts(params.fonts.as_ref());
+        space::set_scale(params.space_scale);
         let dash = DashboardDrawer::new().ok();
         Self {
             params,
@@ -1891,6 +1895,7 @@ impl Shell {
                     sync_module_settings(&self.params);
                     backdrop::set_look(self.params.transparency);
                     dwrite::set_fonts(self.params.fonts.as_ref());
+                    space::set_scale(self.params.space_scale);
                     let _ = self.services.refresh();
                     self.sync_mic_watch();
                     self.sync_net_watch();

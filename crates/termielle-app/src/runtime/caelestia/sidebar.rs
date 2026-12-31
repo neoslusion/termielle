@@ -17,6 +17,7 @@ use windows::core::{PCWSTR, w};
 use super::drawer::Drawer;
 use super::input::InputQueue;
 use super::notifications::{self, HistoryItem};
+use super::space;
 use super::ui::{self, icon};
 
 const SIDEBAR_CLASS: PCWSTR = w!("TermielleCaelestiaSidebar");
@@ -24,17 +25,13 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 pub(crate) const MSG_SIDEBAR_INPUT: u32 = WM_APP + 56;
 
 const W_DP: u32 = 340;
-const PAD: i32 = 16;
 const HEADER_H: i32 = 26;
 const CONTROLS_H: u32 = 30;
 const CARD_H: i32 = 58;
-const CARD_GAP: i32 = 8;
 const EMPTY_H: i32 = 80;
 const MORE_H: i32 = 22;
 const CLOSE_DP: i32 = 22;
 const SLIDE_DP: f32 = 20.0;
-/// Gap between the panel and the screen frame it slides out from, in dp.
-const FRAME_GAP_DP: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SidebarEvent {
@@ -128,13 +125,14 @@ struct Hit {
 /// How many cards fit in `avail_dp` of list height, and whether a
 /// "+N older" line is needed for the rest.
 fn fit_cards(total: usize, avail_dp: i32) -> (usize, bool) {
-    let fits = |n: i32| n * CARD_H + (n - 1).max(0) * CARD_GAP;
+    let card_gap = space::gap(space::S);
+    let fits = |n: i32| n * CARD_H + (n - 1).max(0) * card_gap;
     let all = total as i32;
     if fits(all) <= avail_dp {
         return (total, false);
     }
     let mut n = all;
-    while n > 0 && fits(n) + CARD_GAP + MORE_H > avail_dp {
+    while n > 0 && fits(n) + card_gap + MORE_H > avail_dp {
         n -= 1;
     }
     (n as usize, true)
@@ -144,13 +142,14 @@ fn fit_cards(total: usize, avail_dp: i32) -> (usize, bool) {
 /// `avail_dp` of list height: (first index, count, more below). Scrolling
 /// stops once the oldest notification is in view.
 fn window_cards(total: usize, scroll: usize, avail_dp: i32) -> (usize, usize, bool) {
+    let card_gap = space::gap(space::S);
     let mut first = scroll.min(total.saturating_sub(1));
     loop {
-        let line = if first > 0 { CARD_GAP + MORE_H } else { 0 };
+        let line = if first > 0 { card_gap + MORE_H } else { 0 };
         let (shown, more) = fit_cards(total - first, avail_dp - line);
         // Past the end: step back while the cards above would still fit.
         if !more && first > 0 {
-            let back_line = if first > 1 { CARD_GAP + MORE_H } else { 0 };
+            let back_line = if first > 1 { card_gap + MORE_H } else { 0 };
             let (back_shown, back_more) = fit_cards(total - first + 1, avail_dp - back_line);
             if !back_more && back_shown == total - first + 1 {
                 first -= 1;
@@ -173,7 +172,7 @@ impl SidebarDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
             win: Drawer::new(SIDEBAR_CLASS, Some(sidebar_wndproc), (SLIDE_DP, 0.0))?
-                .slide_from_frame(FRAME_GAP_DP),
+                .slide_from_frame(),
             hits: Vec::new(),
             hovered: None,
             scroll: 0,
@@ -279,13 +278,15 @@ impl SidebarDrawer {
         if !self.win.anim.is_active() {
             return;
         }
+        let (pad, gap) = (space::panel(), space::gap(space::M));
+        let card_gap = space::gap(space::S);
         let (_, history) = notifications::history();
         let dnd = notifications::is_dnd();
 
         let mon_h_dp = ((monitor.bottom - monitor.top) as f32 / scale) as i32;
-        let max_h = mon_h_dp - 2 * (edge_dp as i32 + 8);
-        let top = PAD + HEADER_H + 10 + CONTROLS_H as i32 + 14;
-        let avail = max_h - top - PAD;
+        let max_h = mon_h_dp - 2 * (edge_dp as i32 + space::frame() as i32);
+        let top = pad + HEADER_H + gap + CONTROLS_H as i32 + gap;
+        let avail = max_h - top - pad;
         let (first, shown, more) = window_cards(history.len(), self.scroll, avail);
         self.scroll = first;
         let newer = first > 0;
@@ -294,20 +295,20 @@ impl SidebarDrawer {
         } else {
             let n = shown as i32;
             let lines = i32::from(newer) + i32::from(more);
-            n * CARD_H + (n - 1).max(0) * CARD_GAP + lines * (CARD_GAP + MORE_H)
+            n * CARD_H + (n - 1).max(0) * card_gap + lines * (card_gap + MORE_H)
         };
-        let h = (top + list_h + PAD).min(max_h.max(top + EMPTY_H + PAD));
+        let h = (top + list_h + pad).min(max_h.max(top + EMPTY_H + pad));
 
         self.win.begin(W_DP, h as u32, scale);
         ui::panel(&mut self.win.frame, W_DP, h as u32, scheme);
         self.hits.clear();
-        let inner_w = W_DP - 2 * PAD as u32;
+        let inner_w = W_DP - 2 * pad as u32;
 
-        let mut y = PAD;
+        let mut y = pad;
         ui::text(
             &mut self.win.frame,
             "Notifications",
-            (PAD, y, inner_w, HEADER_H as u32),
+            (pad, y, inner_w, HEADER_H as u32),
             ui::TITLE,
             true,
             scheme.primary,
@@ -317,22 +318,21 @@ impl SidebarDrawer {
             ui::right(
                 &mut self.win.frame,
                 &count,
-                (PAD, y, inner_w - 4, HEADER_H as u32),
+                (pad, y, inner_w - 4, HEADER_H as u32),
                 ui::BODY,
                 true,
                 scheme.secondary,
             );
         }
-        y += HEADER_H + 10;
+        y += HEADER_H + gap;
 
-        let gap = 8;
-        let bw = (inner_w as i32 - gap) / 2;
+        let bw = (inner_w as i32 - card_gap) / 2;
         let controls = [
             (Target::Dnd, "Do not disturb", dnd),
             (Target::ClearAll, "Clear all", false),
         ];
         for (i, (target, label, active)) in controls.into_iter().enumerate() {
-            let x = PAD + i as i32 * (bw + gap);
+            let x = pad + i as i32 * (bw + card_gap);
             let hovered = self.hovered == Some(target);
             ui::button(
                 &mut self.win.frame,
@@ -350,13 +350,13 @@ impl SidebarDrawer {
                 h: CONTROLS_H as i32,
             });
         }
-        y += CONTROLS_H as i32 + 14;
+        y += CONTROLS_H as i32 + gap;
 
         if history.is_empty() {
             ui::centred(
                 &mut self.win.frame,
                 icon::BELL,
-                (PAD, y + 6, inner_w, 30),
+                (pad, y + 6, inner_w, 30),
                 ui::ICON_LARGE,
                 false,
                 scheme.accent,
@@ -364,7 +364,7 @@ impl SidebarDrawer {
             ui::centred(
                 &mut self.win.frame,
                 "No notifications",
-                (PAD, y + 42, inner_w, 20),
+                (pad, y + 42, inner_w, 20),
                 ui::BODY,
                 false,
                 scheme.secondary,
@@ -376,26 +376,26 @@ impl SidebarDrawer {
             ui::centred(
                 &mut self.win.frame,
                 &label,
-                (PAD, y, inner_w, MORE_H as u32),
+                (pad, y, inner_w, MORE_H as u32),
                 ui::CAPTION,
                 false,
                 scheme.secondary,
             );
-            y += MORE_H + CARD_GAP;
+            y += MORE_H + card_gap;
         }
         let cards_top = y;
         for item in history.iter().skip(first).take(shown) {
             self.paint_card(item, y, inner_w, scheme);
-            y += CARD_H + CARD_GAP;
+            y += CARD_H + card_gap;
         }
-        let cards_bottom = (y - CARD_GAP).max(cards_top);
+        let cards_bottom = (y - card_gap).max(cards_top);
         if more {
             let rest = history.len() - first - shown;
             let label = format!("+{rest} older");
             ui::centred(
                 &mut self.win.frame,
                 &label,
-                (PAD, y, inner_w, MORE_H as u32),
+                (pad, y, inner_w, MORE_H as u32),
                 ui::CAPTION,
                 false,
                 scheme.secondary,
@@ -406,7 +406,7 @@ impl SidebarDrawer {
             if newer && cards_bottom > list_top + fade_h as i32 {
                 crate::animation::notch::draw_vertical_fade(
                     &mut self.win.frame,
-                    (PAD, cards_top, inner_w, fade_h),
+                    (pad, cards_top, inner_w, fade_h),
                     scheme.bar_tint,
                     true,
                 );
@@ -414,7 +414,7 @@ impl SidebarDrawer {
             if more && cards_bottom > cards_top + fade_h as i32 {
                 crate::animation::notch::draw_vertical_fade(
                     &mut self.win.frame,
-                    (PAD, cards_bottom - fade_h as i32, inner_w, fade_h),
+                    (pad, cards_bottom - fade_h as i32, inner_w, fade_h),
                     scheme.bar_tint,
                     false,
                 );
@@ -422,33 +422,34 @@ impl SidebarDrawer {
         }
 
         let w_px = self.win.frame.width as i32;
-        let edge_px = ((edge_dp as f32 + FRAME_GAP_DP) * scale).round() as i32;
+        let edge_px = ((edge_dp as f32 + space::frame()) * scale).round() as i32;
         let origin_x = monitor.right - w_px - edge_px;
         let origin_y = monitor.top + edge_px;
         self.win.present((origin_x, origin_y));
     }
 
     fn paint_card(&mut self, item: &HistoryItem, y: i32, inner_w: u32, scheme: CaelestiaScheme) {
+        let pad = space::panel();
         ui::card(
             &mut self.win.frame,
-            (PAD, y, inner_w, CARD_H as u32),
+            (pad, y, inner_w, CARD_H as u32),
             scheme,
         );
         self.hits.push(Hit {
             target: Target::Open(item.id),
-            x: PAD,
+            x: pad,
             y,
             w: inner_w as i32,
             h: CARD_H,
         });
-        let mut text_x = PAD + 12;
+        let mut text_x = pad + 12;
         if let Some(avatar) = item.avatar.as_ref() {
             crate::animation::notch::blit_rounded_pixels(
                 &mut self.win.frame,
                 &avatar.pixels_pbgra,
                 avatar.width,
                 avatar.height,
-                PAD + 10,
+                pad + 10,
                 y + 12,
                 34,
                 34,
@@ -456,7 +457,7 @@ impl SidebarDrawer {
             );
             text_x += 40;
         }
-        let close_x = PAD + inner_w as i32 - 8 - CLOSE_DP;
+        let close_x = pad + inner_w as i32 - 8 - CLOSE_DP;
         let time_w = 40;
         let title_w = (close_x - 6 - time_w - text_x).max(0) as u32;
         ui::text(
@@ -480,7 +481,7 @@ impl SidebarDrawer {
             false,
             scheme.secondary,
         );
-        let body_w = (PAD + inner_w as i32 - 12 - text_x).max(0) as u32;
+        let body_w = (pad + inner_w as i32 - 12 - text_x).max(0) as u32;
         ui::text(
             &mut self.win.frame,
             &item.body,
@@ -518,15 +519,18 @@ mod tests {
     #[test]
     fn cards_fit_or_leave_room_for_the_older_line() {
         assert_eq!(fit_cards(0, 500), (0, false));
-        assert_eq!(fit_cards(3, 3 * CARD_H + 2 * CARD_GAP), (3, false));
+        assert_eq!(
+            fit_cards(3, 3 * CARD_H + 2 * space::gap(space::S)),
+            (3, false)
+        );
         // One short of fitting all four: drop cards until "+N older" fits too.
-        let avail = 4 * CARD_H + 3 * CARD_GAP - 1;
+        let avail = 4 * CARD_H + 3 * space::gap(space::S) - 1;
         let (n, more) = fit_cards(4, avail);
         assert!(more);
         assert!(
             n * CARD_H as usize
-                + n.saturating_sub(1) * CARD_GAP as usize
-                + (CARD_GAP + MORE_H) as usize
+                + n.saturating_sub(1) * space::gap(space::S) as usize
+                + (space::gap(space::S) + MORE_H) as usize
                 <= avail as usize
         );
         assert_eq!(n, 3);
@@ -534,7 +538,7 @@ mod tests {
 
     #[test]
     fn scrolling_walks_the_history_and_stops_at_the_oldest() {
-        let avail = 3 * CARD_H + 2 * CARD_GAP + 2 * (CARD_GAP + MORE_H);
+        let avail = 3 * CARD_H + 2 * space::gap(space::S) + 2 * (space::gap(space::S) + MORE_H);
         // Top: no "newer" line, cards then "+N older".
         let (first, shown, more) = window_cards(10, 0, avail);
         assert_eq!(first, 0);

@@ -23,6 +23,7 @@ use windows::core::{PCWSTR, w};
 use super::drawer::Drawer;
 use super::input::InputQueue;
 use super::services::SystemStats;
+use super::space;
 use super::ui;
 use super::wifi::WifiNetwork;
 
@@ -34,12 +35,9 @@ pub(crate) const MSG_POPOUT_DATA: u32 = WM_APP + 55;
 
 const W_DP: u32 = 240;
 const SOUND_W_DP: u32 = 280;
-const PAD: i32 = 16;
 const ROW_H: i32 = 20;
 const BUTTON_H: u32 = 30;
 const SLIDE_DP: f32 = 12.0;
-/// Gap between the panel and the bar it slides out from, in dp.
-const FRAME_GAP_DP: f32 = 6.0;
 
 /// Which card the pop-out shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,7 +181,7 @@ impl Popout {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
             win: Drawer::new(POPOUT_CLASS, Some(popout_wndproc), (-SLIDE_DP, 0.0))?
-                .slide_from_frame(FRAME_GAP_DP),
+                .slide_from_frame(),
             kind: PopoutKind::Sound,
             anchor_y: 0,
             hits: Vec::new(),
@@ -623,45 +621,47 @@ impl Popout {
         } else {
             W_DP
         };
-        let mut h = PAD + 22 + 6 + card.rows.len() as i32 * ROW_H;
+        let pad = space::panel();
+        let (row_gap, gap) = (space::gap(space::S), space::gap(space::M));
+        let mut h = pad + 22 + row_gap + card.rows.len() as i32 * ROW_H;
         if card.meter.is_some() {
-            h += 8 + 10;
+            h += row_gap + 10;
         }
         if !card.list.is_empty() {
-            h += 8 + card.list.len() as i32 * LIST_ROW_H;
+            h += row_gap + card.list.len() as i32 * LIST_ROW_H;
         }
         if let Some(info) = &audio_info {
             let devs = info.devices.len().min(DEVICE_ROWS);
             let sess = info.sessions.len().min(SESSION_ROWS);
             if devs > 1 {
-                h += 10 + 18 + devs as i32 * LIST_ROW_H;
+                h += gap + 18 + devs as i32 * LIST_ROW_H;
             }
             if sess > 0 {
-                h += 10 + 18 + sess as i32 * SESSION_ROW_H;
+                h += gap + 18 + sess as i32 * SESSION_ROW_H;
             }
         }
-        h += 12 + BUTTON_H as i32 + PAD;
+        h += gap + BUTTON_H as i32 + pad;
 
         self.win.begin(w_dp, h as u32, scale);
         ui::panel(&mut self.win.frame, w_dp, h as u32, scheme);
         self.hits.clear();
 
-        let inner_w = w_dp - 2 * PAD as u32;
-        let mut y = PAD;
+        let inner_w = w_dp - 2 * pad as u32;
+        let mut y = pad;
         ui::text(
             &mut self.win.frame,
             card.title,
-            (PAD, y, inner_w, 22),
+            (pad, y, inner_w, 22),
             ui::TITLE,
             true,
             scheme.primary,
         );
-        y += 22 + 6;
+        y += 22 + row_gap;
         for (label, value) in &card.rows {
             ui::text(
                 &mut self.win.frame,
                 label,
-                (PAD, y, 80, ROW_H as u32),
+                (pad, y, 80, ROW_H as u32),
                 ui::CAPTION,
                 false,
                 scheme.secondary,
@@ -669,7 +669,7 @@ impl Popout {
             ui::text(
                 &mut self.win.frame,
                 value,
-                (PAD + 80, y, inner_w - 80, ROW_H as u32),
+                (pad + 80, y, inner_w - 80, ROW_H as u32),
                 ui::CAPTION,
                 false,
                 scheme.primary,
@@ -677,10 +677,10 @@ impl Popout {
             y += ROW_H;
         }
         if let Some(pct) = card.meter {
-            y += 8;
+            y += row_gap;
             draw_progress_bar(
                 &mut self.win.frame,
-                PAD,
+                pad,
                 y,
                 inner_w,
                 8,
@@ -691,7 +691,7 @@ impl Popout {
             if self.kind == PopoutKind::Sound {
                 self.hits.push(Hit {
                     action: Action::MasterVolumeBar,
-                    x: PAD,
+                    x: pad,
                     y: y - 4,
                     w: inner_w as i32,
                     h: 16,
@@ -702,11 +702,11 @@ impl Popout {
         if let Some(info) = &audio_info {
             let devs: Vec<_> = info.devices.iter().take(DEVICE_ROWS).enumerate().collect();
             if devs.len() > 1 {
-                y += 10;
+                y += gap;
                 ui::text(
                     &mut self.win.frame,
                     "Output",
-                    (PAD, y, inner_w, 16),
+                    (pad, y, inner_w, 16),
                     ui::CAPTION,
                     true,
                     scheme.secondary,
@@ -723,7 +723,7 @@ impl Popout {
                         };
                         draw_rounded_rect(
                             &mut self.win.frame,
-                            PAD - 6,
+                            pad - 6,
                             y,
                             inner_w + 12,
                             LIST_ROW_H as u32,
@@ -735,7 +735,7 @@ impl Popout {
                     ui::text(
                         &mut self.win.frame,
                         &d.name,
-                        (PAD, y, inner_w - 22, LIST_ROW_H as u32),
+                        (pad, y, inner_w - 22, LIST_ROW_H as u32),
                         ui::CAPTION,
                         d.is_default,
                         if d.is_default {
@@ -748,7 +748,7 @@ impl Popout {
                         ui::right(
                             &mut self.win.frame,
                             "\u{2713}",
-                            (PAD + inner_w as i32 - 20, y, 20, LIST_ROW_H as u32),
+                            (pad + inner_w as i32 - 20, y, 20, LIST_ROW_H as u32),
                             ui::CAPTION,
                             true,
                             scheme.accent,
@@ -756,7 +756,7 @@ impl Popout {
                     }
                     self.hits.push(Hit {
                         action,
-                        x: PAD - 6,
+                        x: pad - 6,
                         y,
                         w: inner_w as i32 + 12,
                         h: LIST_ROW_H,
@@ -771,11 +771,11 @@ impl Popout {
                 .enumerate()
                 .collect();
             if !sess.is_empty() {
-                y += 10;
+                y += gap;
                 ui::text(
                     &mut self.win.frame,
                     "Apps",
-                    (PAD, y, inner_w, 16),
+                    (pad, y, inner_w, 16),
                     ui::CAPTION,
                     true,
                     scheme.secondary,
@@ -799,14 +799,14 @@ impl Popout {
                     ui::centred(
                         &mut self.win.frame,
                         icon_glyph,
-                        (PAD - 4, y, 22, 18),
+                        (pad - 4, y, 22, 18),
                         ui::ICON,
                         false,
                         mute_ink,
                     );
                     self.hits.push(Hit {
                         action: mute_action,
-                        x: PAD - 4,
+                        x: pad - 4,
                         y,
                         w: 22,
                         h: 18,
@@ -814,7 +814,7 @@ impl Popout {
                     ui::text(
                         &mut self.win.frame,
                         &s.label,
-                        (PAD + 20, y, inner_w - 60, 18),
+                        (pad + 20, y, inner_w - 60, 18),
                         ui::CAPTION,
                         false,
                         scheme.primary,
@@ -827,7 +827,7 @@ impl Popout {
                     ui::right(
                         &mut self.win.frame,
                         &pct_txt,
-                        (PAD + inner_w as i32 - 40, y, 40, 18),
+                        (pad + inner_w as i32 - 40, y, 40, 18),
                         ui::CAPTION,
                         false,
                         scheme.secondary,
@@ -836,7 +836,7 @@ impl Popout {
                     let bar_fill = if s.muted { 0 } else { s.volume };
                     draw_progress_bar(
                         &mut self.win.frame,
-                        PAD + 20,
+                        pad + 20,
                         bar_y,
                         inner_w - 20,
                         6,
@@ -850,7 +850,7 @@ impl Popout {
                     );
                     self.hits.push(Hit {
                         action: vol_action,
-                        x: PAD + 20,
+                        x: pad + 20,
                         y: bar_y - 4,
                         w: (inner_w - 20) as i32,
                         h: 14,
@@ -860,7 +860,7 @@ impl Popout {
             }
         }
         if !card.list.is_empty() {
-            y += 8;
+            y += row_gap;
             for (label, detail, active, action) in &card.list {
                 let hovered = self.hovered == Some(*action);
                 if hovered || *active {
@@ -871,7 +871,7 @@ impl Popout {
                     };
                     draw_rounded_rect(
                         &mut self.win.frame,
-                        PAD - 6,
+                        pad - 6,
                         y,
                         inner_w + 12,
                         LIST_ROW_H as u32,
@@ -888,7 +888,7 @@ impl Popout {
                 ui::text(
                     &mut self.win.frame,
                     label,
-                    (PAD, y, inner_w - 84, LIST_ROW_H as u32),
+                    (pad, y, inner_w - 84, LIST_ROW_H as u32),
                     ui::CAPTION,
                     *active,
                     ink,
@@ -896,14 +896,14 @@ impl Popout {
                 ui::right(
                     &mut self.win.frame,
                     detail,
-                    (PAD + inner_w as i32 - 80, y, 80, LIST_ROW_H as u32),
+                    (pad + inner_w as i32 - 80, y, 80, LIST_ROW_H as u32),
                     ui::CAPTION,
                     false,
                     scheme.secondary,
                 );
                 self.hits.push(Hit {
                     action: *action,
-                    x: PAD - 6,
+                    x: pad - 6,
                     y,
                     w: inner_w as i32 + 12,
                     h: LIST_ROW_H,
@@ -911,12 +911,11 @@ impl Popout {
                 y += LIST_ROW_H;
             }
         }
-        y += 12;
-        let gap = 8;
+        y += gap;
         let n = card.buttons.len() as i32;
-        let bw = (inner_w as i32 - gap * (n - 1)) / n;
+        let bw = (inner_w as i32 - row_gap * (n - 1)) / n;
         for (i, (action, label)) in card.buttons.iter().enumerate() {
-            let x = PAD + i as i32 * (bw + gap);
+            let x = pad + i as i32 * (bw + row_gap);
             let hovered = self.hovered == Some(*action);
             ui::button(
                 &mut self.win.frame,
@@ -937,10 +936,11 @@ impl Popout {
 
         let h_px = self.win.frame.height as i32;
         let origin_x =
-            monitor.left + ((left_inset_dp as f32 + FRAME_GAP_DP) * scale).round() as i32;
+            monitor.left + ((left_inset_dp as f32 + space::frame()) * scale).round() as i32;
+        let edge = (space::frame() * scale).round() as i32;
         let origin_y = (self.anchor_y - h_px / 2).clamp(
-            monitor.top + 8,
-            (monitor.bottom - h_px - 8).max(monitor.top + 8),
+            monitor.top + edge,
+            (monitor.bottom - h_px - edge).max(monitor.top + edge),
         );
         let anchor = (0.0, (self.anchor_y - origin_y).clamp(0, h_px) as f32);
         self.last_accent = scheme.accent;

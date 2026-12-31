@@ -67,17 +67,22 @@ use super::anim::{DrawerAnimator, slide_offset_px};
 use super::compose::{self, ComposedPanel};
 use super::input::InputQueue;
 use super::panel_window::PanelWindow;
+use super::space;
 use super::ui::{self, icon};
 
 const LAUNCHER_CLASS: PCWSTR = w!("TermielleCaelestiaLauncher");
 const LAUNCHER_SLIDE_DP: f32 = 20.0;
-/// Gap between the panel and the screen frame it slides out from, in dp.
-const FRAME_GAP_DP: f32 = 6.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 pub(crate) const MSG_LAUNCHER_INPUT: u32 = WM_APP + 45;
 
 const SEARCH_BAR_H_DP: u32 = 46;
-const PAD_DP: u32 = 14;
+/// The launcher's width and height in dp when it shows `rows` rows.
+fn size_dp(size: &termielle_wm::dotfiles::LauncherSize, rows: usize) -> (u32, u32) {
+    let pads = space::panel() as u32 * 2;
+    let rows_h = rows.max(1) as u32 * size.item_height + space::gap(space::M) as u32;
+    (size.item_width + pads, pads + rows_h + SEARCH_BAR_H_DP)
+}
+
 /// Rows kept for matching files below the apps.
 const MAX_FILE_ROWS: usize = 3;
 
@@ -572,7 +577,7 @@ const THUMB_DP: (u32, u32) = (52, 30);
 
 impl CaelestiaLauncher {
     pub(crate) fn new() -> windows::core::Result<Self> {
-        let (hwnd, mut composed) = PanelWindow {
+        let (hwnd, composed) = PanelWindow {
             class: LAUNCHER_CLASS,
             wndproc: Some(launcher_wndproc),
             title: w!("Caelestia Launcher"),
@@ -582,9 +587,6 @@ impl CaelestiaLauncher {
             mark_fallback: false,
         }
         .create()?;
-        if let Some(panel) = composed.as_mut() {
-            panel.slide_from_frame(FRAME_GAP_DP);
-        }
 
         let apps = Arc::new(Mutex::new(Vec::new()));
         spawn_app_indexer(apps.clone());
@@ -1602,10 +1604,8 @@ impl CaelestiaLauncher {
         if !self.visible {
             return;
         }
-        let rows = self.results.len().max(1);
-        let w_dp = self.size.item_width + PAD_DP * 2;
+        let (w_dp, h_dp) = size_dp(&self.size, self.results.len());
         let row_h = self.size.item_height;
-        let h_dp = PAD_DP * 2 + (rows as u32) * row_h + 10 + SEARCH_BAR_H_DP;
         let w_px = (w_dp as f32 * scale).round() as u32;
         let h_px = (h_dp as f32 * scale).round() as u32;
         self.last_scale = scale;
@@ -1613,7 +1613,7 @@ impl CaelestiaLauncher {
         let left_px = (left_inset_dp as f32 * scale).round() as i32;
         let edge_px = (bottom_inset_dp as f32 * scale).round() as i32;
         let avail_w = (monitor.right - monitor.left - left_px - edge_px).max(w_px as i32);
-        let gap_px = (FRAME_GAP_DP * scale).round() as i32;
+        let gap_px = (space::frame() * scale).round() as i32;
         let win_x = monitor.left + left_px + (avail_w - w_px as i32) / 2;
         let win_y = monitor.bottom - edge_px - h_px as i32 - gap_px;
 
@@ -1634,16 +1634,18 @@ impl CaelestiaLauncher {
             scale,
             scheme,
         );
-        let search_y_dp = h_dp.saturating_sub(PAD_DP + SEARCH_BAR_H_DP) as f32;
+        let pad = space::panel() as u32;
+        let search_y_dp = h_dp.saturating_sub(pad + SEARCH_BAR_H_DP) as f32;
         place_ime_candidate(
             self.hwnd,
-            ((PAD_DP + 48) as f32 * scale).round() as i32,
+            ((pad + 48) as f32 * scale).round() as i32,
             (search_y_dp * scale).round() as i32,
             (SEARCH_BAR_H_DP as f32 * scale).round() as i32,
         );
         self.target_origin = (win_x, win_y);
         if let Some(panel) = self.composed.as_mut() {
             let radius_px = ui::PANEL_RADIUS as f32 * scale;
+            panel.slide_from_frame(space::frame());
             crate::runtime::log_draw_result(panel.upload(
                 self.hwnd,
                 &self.frame,
@@ -1673,8 +1675,8 @@ impl CaelestiaLauncher {
                 (1.5 * scale).max(1.0),
             );
             if self.ime_preedit.is_empty() {
-                let inner_w = w_dp.saturating_sub(PAD_DP * 2);
-                let input_x_px = (PAD_DP as f32 + 48.0) * scale;
+                let inner_w = w_dp.saturating_sub(pad * 2);
+                let input_x_px = (pad as f32 + 48.0) * scale;
                 let max_text_px = (inner_w.saturating_sub(68) as f32) * scale;
                 let text_w_dp =
                     crate::animation::text_metrics::width(&self.query, ui::TITLE, false, scale)
@@ -1743,9 +1745,9 @@ fn paint_launcher_surface(
 
     // NOTE: `draw_rounded_rect` and the `ui` text functions accept logical dp
     // coordinates and scale internally by `frame.scale` — never pre-scale here!
-    let pad = PAD_DP as i32;
+    let pad = space::panel();
     ui::panel(frame, w_dp, h_dp, scheme);
-    let inner_w = w_dp.saturating_sub(PAD_DP * 2);
+    let inner_w = w_dp.saturating_sub(pad as u32 * 2);
 
     if results.is_empty() {
         let empty_msg = if query.trim().is_empty() {
@@ -2420,8 +2422,7 @@ pub(super) fn sample_frame(scheme: CaelestiaScheme, scale: f32, query: &str) -> 
         ]
     };
     let size = LauncherSize::default();
-    let (w, row_h) = (size.item_width + PAD_DP * 2, size.item_height);
-    let h = PAD_DP * 2 + results.len().max(1) as u32 * row_h + 10 + SEARCH_BAR_H_DP;
+    let ((w, h), row_h) = (size_dp(&size, results.len()), size.item_height);
     let mut frame = FrameBuffer::default();
     paint_launcher_surface(
         &mut frame,
@@ -2677,7 +2678,7 @@ mod tests {
             action: LauncherAction::Retile,
         }];
         let size = termielle_wm::dotfiles::LauncherSize::default();
-        let h_dp = PAD_DP * 2 + size.item_height + 10 + SEARCH_BAR_H_DP;
+        let (w_dp, h_dp) = size_dp(&size, 1);
         paint_launcher_surface(
             &mut frame,
             &mut hits,
@@ -2688,7 +2689,7 @@ mod tests {
             0,
             None,
             &HashMap::new(),
-            size.item_width + PAD_DP * 2,
+            w_dp,
             h_dp,
             size.item_height,
             1.25,

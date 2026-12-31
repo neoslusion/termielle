@@ -11,10 +11,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::drawer::Drawer;
+use super::space;
 use super::ui;
 
 const TOOLTIP_CLASS: PCWSTR = w!("TermielleCaelestiaTooltip");
-const PAD_X: u32 = 12;
 const HEIGHT_DP: u32 = 28;
 const MAX_W_DP: u32 = 260;
 const SLIDE_DP: f32 = 8.0;
@@ -92,7 +92,8 @@ impl Tooltip {
             return;
         }
         let measured = text_metrics::width(&self.text, ui::CAPTION, false, scale);
-        let w_dp = (measured + PAD_X * 2).clamp(48, MAX_W_DP);
+        let pad_x = space::pad(space::M) as u32;
+        let w_dp = (measured + pad_x * 2).clamp(48, MAX_W_DP);
         self.win.begin(w_dp, HEIGHT_DP, scale);
         draw_rounded_rect(
             &mut self.win.frame,
@@ -107,7 +108,7 @@ impl Tooltip {
         ui::centred(
             &mut self.win.frame,
             &self.text,
-            (PAD_X as i32, 0, w_dp.saturating_sub(PAD_X * 2), HEIGHT_DP),
+            (pad_x as i32, 0, w_dp.saturating_sub(pad_x * 2), HEIGHT_DP),
             ui::CAPTION,
             false,
             scheme.primary,

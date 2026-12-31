@@ -17,6 +17,7 @@ use super::compose::{self, ComposedPanel};
 use super::frame::{Corner, paint_concave_corner};
 use super::input::InputQueue;
 use super::panel_window::PanelWindow;
+use super::space;
 use super::ui::{self, icon};
 use crate::animation::notch::{
     blend_frame_over, blit_rounded_pixels, draw_rounded_rect, smoothstep, sx,
@@ -46,10 +47,8 @@ const TOP_GAP_DP: u32 = 6;
 const CHARACTER_DP: u32 = 34;
 const CHARACTER_ROOM_DP: u32 = 46;
 const CHARACTER_X_DP: i32 = 8;
-/// Room the first "in use" dot takes right of the content, and each further
-/// one, in dp.
-const DOT_ROOM_DP: u32 = 10;
-const DOT_STEP_DP: u32 = 9;
+/// Room each "in use" dot takes right of the content: 6 dp, and a gap of 4.
+const DOT_ROOM_DP: u32 = 6 + space::XS as u32;
 /// Radius of the concave corners joining the island to the frame, in dp.
 const FILLET_DP: u32 = 10;
 
@@ -146,7 +145,7 @@ impl View {
 fn dots_room(view: &View, dots: (bool, bool)) -> u32 {
     match (has_character(view), dots) {
         (false, _) | (_, (false, false)) => 0,
-        (true, (true, true)) => DOT_ROOM_DP + DOT_STEP_DP,
+        (true, (true, true)) => 2 * DOT_ROOM_DP,
         (true, _) => DOT_ROOM_DP,
     }
 }
@@ -1075,7 +1074,7 @@ fn draw_privacy_dots(frame: &mut FrameBuffer, size: (u32, u32), (mic, cam): (boo
     for (on, color) in [(cam, [95, 210, 65, 255]), (mic, [20, 140, 255, 255])] {
         if on {
             draw_rounded_rect(frame, x, y, 6, 6, 3, color, ui::CLEAR);
-            x -= DOT_STEP_DP as i32;
+            x -= DOT_ROOM_DP as i32;
         }
     }
 }
@@ -1570,7 +1569,7 @@ mod tests {
                 &mut Vec::new(),
                 None,
             );
-            let first_dot = w - 12 - (count - 1) * DOT_STEP_DP;
+            let first_dot = w - 12 - (count - 1) * DOT_ROOM_DP;
             let row = |y| (y * w * 4) as usize..((y + 1) * w * 4) as usize;
             let text_end = (0..h)
                 .filter_map(|y| frame.pixels_pbgra[row(y)].iter().rposition(|p| *p != 0))

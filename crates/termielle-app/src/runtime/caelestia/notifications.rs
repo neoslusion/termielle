@@ -25,6 +25,7 @@ use super::anim::{DrawerAnimator, slide_offset_px};
 use super::compose::ComposedPanel;
 use super::input::InputQueue;
 use super::panel_window::PanelWindow;
+use super::space;
 use super::truncate_chars;
 use super::ui::{self, icon};
 
@@ -34,7 +35,6 @@ pub(crate) const MSG_NOTIF_INPUT: u32 = WM_APP + 46;
 
 const TOAST_W_DP: u32 = 312;
 const CARD_H_DP: u32 = 66;
-const CARD_GAP_DP: u32 = 8;
 const CLEAR_ROW_H_DP: u32 = 26;
 const MAX_VISIBLE_TOASTS: usize = 4;
 const TOAST_SLIDE_DP: f32 = 22.0;
@@ -678,11 +678,12 @@ impl NotificationStack {
         }
 
         self.last_scale = scale;
+        let card_gap = space::gap(space::S) as u32;
         let show_clear = items.len() > 1;
         let h_dp = (items.len() as u32) * CARD_H_DP
-            + (items.len().saturating_sub(1) as u32) * CARD_GAP_DP
+            + (items.len().saturating_sub(1) as u32) * card_gap
             + if show_clear {
-                CLEAR_ROW_H_DP + CARD_GAP_DP
+                CLEAR_ROW_H_DP + card_gap
             } else {
                 0
             };
@@ -759,7 +760,7 @@ impl NotificationStack {
                 w: TOAST_W_DP,
                 h: CARD_H_DP,
             });
-            y += (CARD_H_DP + CARD_GAP_DP) as i32;
+            y += (CARD_H_DP + card_gap) as i32;
         }
 
         if show_clear {
