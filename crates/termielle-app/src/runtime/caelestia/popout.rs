@@ -38,6 +38,8 @@ const PAD: i32 = 16;
 const ROW_H: i32 = 20;
 const BUTTON_H: u32 = 30;
 const SLIDE_DP: f32 = 12.0;
+/// Gap between the panel and the bar it slides out from, in dp.
+const FRAME_GAP_DP: f32 = 6.0;
 
 /// Which card the pop-out shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -180,7 +182,8 @@ pub(crate) struct Popout {
 impl Popout {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
-            win: Drawer::new(POPOUT_CLASS, Some(popout_wndproc), (-SLIDE_DP, 0.0))?,
+            win: Drawer::new(POPOUT_CLASS, Some(popout_wndproc), (-SLIDE_DP, 0.0))?
+                .slide_from_frame(FRAME_GAP_DP),
             kind: PopoutKind::Sound,
             anchor_y: 0,
             hits: Vec::new(),
@@ -933,7 +936,8 @@ impl Popout {
         }
 
         let h_px = self.win.frame.height as i32;
-        let origin_x = monitor.left + ((left_inset_dp + 6) as f32 * scale).round() as i32;
+        let origin_x =
+            monitor.left + ((left_inset_dp as f32 + FRAME_GAP_DP) * scale).round() as i32;
         let origin_y = (self.anchor_y - h_px / 2).clamp(
             monitor.top + 8,
             (monitor.bottom - h_px - 8).max(monitor.top + 8),

@@ -33,6 +33,8 @@ const ROW_H: i32 = 34;
 const TAB_H: i32 = 28;
 const BUTTON_H: u32 = 30;
 const SLIDE_DP: f32 = 20.0;
+/// Gap between the panel and the screen frame it slides out from, in dp.
+const FRAME_GAP_DP: f32 = 8.0;
 
 /// Where a setting lives in `shell.json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -510,7 +512,8 @@ pub(crate) struct SettingsDrawer {
 impl SettingsDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
-            win: Drawer::new(SETTINGS_CLASS, Some(settings_wndproc), (SLIDE_DP, 0.0))?,
+            win: Drawer::new(SETTINGS_CLASS, Some(settings_wndproc), (SLIDE_DP, 0.0))?
+                .slide_from_frame(FRAME_GAP_DP),
             hits: Vec::new(),
             hovered: None,
             path: None,
@@ -555,8 +558,9 @@ impl SettingsDrawer {
         let to_dp = |v: i32| (v as f32 / scale).round() as i32;
         match ev {
             SettingsEvent::Dismiss => {
-                self.hide();
-                false
+                self.win.anim.close();
+                self.hovered = None;
+                true
             }
             SettingsEvent::Leave => self.hovered.take().is_some(),
             SettingsEvent::Hover(x, y) => {
@@ -756,7 +760,7 @@ impl SettingsDrawer {
             );
         }
 
-        let edge_px = ((edge_dp + 8) as f32 * scale).round() as i32;
+        let edge_px = ((edge_dp as f32 + FRAME_GAP_DP) * scale).round() as i32;
         let origin_x = monitor.right - self.win.frame.width as i32 - edge_px;
         let origin_y = monitor.top + edge_px;
         self.win.present((origin_x, origin_y));

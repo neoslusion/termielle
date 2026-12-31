@@ -33,6 +33,8 @@ const EMPTY_H: i32 = 80;
 const MORE_H: i32 = 22;
 const CLOSE_DP: i32 = 22;
 const SLIDE_DP: f32 = 20.0;
+/// Gap between the panel and the screen frame it slides out from, in dp.
+const FRAME_GAP_DP: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SidebarEvent {
@@ -170,7 +172,8 @@ pub(crate) struct SidebarDrawer {
 impl SidebarDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
-            win: Drawer::new(SIDEBAR_CLASS, Some(sidebar_wndproc), (SLIDE_DP, 0.0))?,
+            win: Drawer::new(SIDEBAR_CLASS, Some(sidebar_wndproc), (SLIDE_DP, 0.0))?
+                .slide_from_frame(FRAME_GAP_DP),
             hits: Vec::new(),
             hovered: None,
             scroll: 0,
@@ -214,8 +217,9 @@ impl SidebarDrawer {
         let to_dp = |v: i32| (v as f32 / scale).round() as i32;
         match ev {
             SidebarEvent::Dismiss => {
-                self.hide();
-                false
+                self.win.anim.close();
+                self.hovered = None;
+                true
             }
             SidebarEvent::Leave => self.hovered.take().is_some(),
             SidebarEvent::Scroll(notches) => {
@@ -418,7 +422,7 @@ impl SidebarDrawer {
         }
 
         let w_px = self.win.frame.width as i32;
-        let edge_px = ((edge_dp + 8) as f32 * scale).round() as i32;
+        let edge_px = ((edge_dp as f32 + FRAME_GAP_DP) * scale).round() as i32;
         let origin_x = monitor.right - w_px - edge_px;
         let origin_y = monitor.top + edge_px;
         self.win.present((origin_x, origin_y));

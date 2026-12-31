@@ -303,10 +303,9 @@ impl DashboardDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
         let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_owned());
         let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "windows".to_owned());
-        let mut win = Drawer::new(DASH_CLASS, Some(dash_wndproc), (0.0, -DASH_SLIDE_DP))?;
-        win.slide_from_frame(FRAME_GAP_DP);
         Ok(Self {
-            win,
+            win: Drawer::new(DASH_CLASS, Some(dash_wndproc), (0.0, -DASH_SLIDE_DP))?
+                .slide_from_frame(FRAME_GAP_DP),
             active_tab: DashTab::Dash,
             hits: Vec::new(),
             hovered: None,
@@ -418,8 +417,9 @@ impl DashboardDrawer {
         let scale = self.win.scale.max(0.5);
         match ev {
             DashEvent::Dismiss => {
-                self.hide();
-                false
+                self.win.anim.close();
+                self.hovered = None;
+                true
             }
             DashEvent::Leave => self.hovered.take().is_some(),
             DashEvent::Wheel(sx, sy, delta) => {

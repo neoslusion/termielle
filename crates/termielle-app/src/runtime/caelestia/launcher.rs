@@ -71,6 +71,8 @@ use super::ui::{self, icon};
 
 const LAUNCHER_CLASS: PCWSTR = w!("TermielleCaelestiaLauncher");
 const LAUNCHER_SLIDE_DP: f32 = 20.0;
+/// Gap between the panel and the screen frame it slides out from, in dp.
+const FRAME_GAP_DP: f32 = 6.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 pub(crate) const MSG_LAUNCHER_INPUT: u32 = WM_APP + 45;
 
@@ -570,7 +572,7 @@ const THUMB_DP: (u32, u32) = (52, 30);
 
 impl CaelestiaLauncher {
     pub(crate) fn new() -> windows::core::Result<Self> {
-        let (hwnd, composed) = PanelWindow {
+        let (hwnd, mut composed) = PanelWindow {
             class: LAUNCHER_CLASS,
             wndproc: Some(launcher_wndproc),
             title: w!("Caelestia Launcher"),
@@ -580,6 +582,9 @@ impl CaelestiaLauncher {
             mark_fallback: false,
         }
         .create()?;
+        if let Some(panel) = composed.as_mut() {
+            panel.slide_from_frame(FRAME_GAP_DP);
+        }
 
         let apps = Arc::new(Mutex::new(Vec::new()));
         spawn_app_indexer(apps.clone());
@@ -1608,7 +1613,7 @@ impl CaelestiaLauncher {
         let left_px = (left_inset_dp as f32 * scale).round() as i32;
         let edge_px = (bottom_inset_dp as f32 * scale).round() as i32;
         let avail_w = (monitor.right - monitor.left - left_px - edge_px).max(w_px as i32);
-        let gap_px = (6.0 * scale).round() as i32;
+        let gap_px = (FRAME_GAP_DP * scale).round() as i32;
         let win_x = monitor.left + left_px + (avail_w - w_px as i32) / 2;
         let win_y = monitor.bottom - edge_px - h_px as i32 - gap_px;
 

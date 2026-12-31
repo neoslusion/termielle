@@ -80,6 +80,8 @@ fn radio_label(state: Option<bool>) -> &'static str {
     }
 }
 const QS_SLIDE_DP: f32 = 18.0;
+/// Gap between the panel and the bar it slides out from, in dp.
+const FRAME_GAP_DP: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum QuickSettingsEvent {
@@ -221,7 +223,8 @@ pub(crate) struct QuickSettingsDrawer {
 impl QuickSettingsDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
-            win: Drawer::new(QS_CLASS, Some(qs_wndproc), (-QS_SLIDE_DP, 0.0))?,
+            win: Drawer::new(QS_CLASS, Some(qs_wndproc), (-QS_SLIDE_DP, 0.0))?
+                .slide_from_frame(FRAME_GAP_DP),
             hits: Vec::new(),
             game_mode_toast: true,
             hovered: None,
@@ -587,7 +590,7 @@ impl QuickSettingsDrawer {
 
         let left_px = (left_inset_dp as f32 * scale).round() as i32;
         let bot_px = (bottom_offset_dp as f32 * scale).round() as i32;
-        let gap_px = (8.0 * scale).round() as i32;
+        let gap_px = (FRAME_GAP_DP * scale).round() as i32;
         let origin_x = monitor.left + left_px + gap_px;
         let origin_y = monitor.bottom - bot_px - gap_px - h_px as i32;
         self.win.present((origin_x, origin_y));

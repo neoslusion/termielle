@@ -27,6 +27,8 @@ const OSD_CLASS: PCWSTR = w!("TermielleCaelestiaOsd");
 const OSD_W_DP: u32 = 44;
 const OSD_H_DP: u32 = 168;
 const OSD_SLIDE_DP: f32 = 18.0;
+/// Gap between the panel and the screen frame it slides out from, in dp.
+const FRAME_GAP_DP: f32 = 10.0;
 
 unsafe extern "system" fn osd_wndproc(
     hwnd: HWND,
@@ -60,7 +62,7 @@ pub(crate) struct VolumeOsd {
 
 impl VolumeOsd {
     pub(crate) fn new() -> windows::core::Result<Self> {
-        let (hwnd, composed) = PanelWindow {
+        let (hwnd, mut composed) = PanelWindow {
             class: OSD_CLASS,
             wndproc: Some(osd_wndproc),
             title: w!(""),
@@ -73,6 +75,9 @@ impl VolumeOsd {
             mark_fallback: true,
         }
         .create()?;
+        if let Some(panel) = composed.as_mut() {
+            panel.slide_from_frame(FRAME_GAP_DP);
+        }
         Ok(Self {
             hwnd,
             visible: false,
@@ -219,8 +224,9 @@ impl VolumeOsd {
         }
 
         self.last_scale = scale;
-        let origin_x =
-            monitor.right - w_px as i32 - (right_offset_dp as f32 * scale).round() as i32 - 10;
+        let origin_x = monitor.right
+            - w_px as i32
+            - ((right_offset_dp as f32 + FRAME_GAP_DP) * scale).round() as i32;
         let origin_y = vertical_span(monitor, scale).0;
         self.target_origin = (origin_x, origin_y);
         if let Some(panel) = self.composed.as_mut() {

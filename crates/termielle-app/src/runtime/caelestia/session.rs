@@ -24,6 +24,8 @@ pub(crate) const MSG_SESSION_INPUT: u32 = WM_APP + 44;
 const SESS_W_DP: u32 = 164;
 const SESS_H_DP: u32 = 248;
 const SESS_SLIDE_DP: f32 = 20.0;
+/// Gap between the panel and the screen frame it slides out from, in dp.
+const FRAME_GAP_DP: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SessionEvent {
@@ -116,7 +118,8 @@ pub(crate) struct SessionDrawer {
 impl SessionDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
-            win: Drawer::new(SESSION_CLASS, Some(session_wndproc), (SESS_SLIDE_DP, 0.0))?,
+            win: Drawer::new(SESSION_CLASS, Some(session_wndproc), (SESS_SLIDE_DP, 0.0))?
+                .slide_from_frame(FRAME_GAP_DP),
             hovered: None,
         })
     }
@@ -153,8 +156,9 @@ impl SessionDrawer {
         let scale = self.win.scale.max(0.5);
         match ev {
             SessionEvent::Dismiss => {
-                self.hide();
-                false
+                self.win.anim.close();
+                self.hovered = None;
+                true
             }
             SessionEvent::Leave => self.hovered.take().is_some(),
             SessionEvent::Hover(_dx, dy) => {
@@ -208,8 +212,9 @@ impl SessionDrawer {
         }
 
         let mon_h = monitor.bottom - monitor.top;
-        let origin_x =
-            monitor.right - w_px as i32 - (right_offset_dp as f32 * scale).round() as i32 - 8;
+        let origin_x = monitor.right
+            - w_px as i32
+            - ((right_offset_dp as f32 + FRAME_GAP_DP) * scale).round() as i32;
         let origin_y = monitor.top + (mon_h - h_px as i32) / 2;
         self.win.present((origin_x, origin_y));
     }

@@ -735,8 +735,9 @@ impl ComposedPanel {
         self.anchor_override = anchor;
     }
 
-    /// Makes the panel slide its whole height out from under the frame `gap_dp`
-    /// above it, fading along with the slide, as Caelestia's panels do.
+    /// Makes the panel slide its whole size out from under the frame `gap_dp`
+    /// away, fading along with the slide, as Caelestia's panels do. The slide
+    /// passed to [`Self::sync_animation`] then only picks the side.
     pub fn slide_from_frame(&mut self, gap_dp: f32) {
         self.slide_from_frame = Some(gap_dp);
     }
@@ -1862,7 +1863,10 @@ impl ComposedPanel {
         let state = anim.spring_state_at(now);
         let c = &self.gfx.compositor;
         let slide_dp = match self.slide_from_frame {
-            Some(gap) => (0.0, -(self.surface_size.1 as f32 / scale + gap)),
+            Some(gap) => {
+                let (w, h) = self.surface_size;
+                full_slide(slide_dp, (w as f32 / scale, h as f32 / scale), gap)
+            }
             None => slide_dp,
         };
 
@@ -1915,7 +1919,7 @@ impl ComposedPanel {
         };
         let target_alpha = if opening { 1.0 } else { 0.0 };
         if let Some(gap) = self.slide_from_frame {
-            let _ = self.clip_at_frame(pad - gap * scale);
+            let _ = self.clip_at_frame(slide_dp, pad - gap * scale);
             let (p, v) = (state.progress, state.velocity);
             let _ = animate_axis(
                 c,
@@ -1938,10 +1942,20 @@ impl ComposedPanel {
         }
     }
 
-    /// Cuts off whatever is less than `top` pixels below the window's top.
-    fn clip_at_frame(&self, top: f32) -> Result<()> {
+    /// Cuts off the outer `inset` pixels of the window on the side the panel
+    /// slides out from.
+    fn clip_at_frame(&self, slide_dp: (f32, f32), inset: f32) -> Result<()> {
         let clip = self.gfx.compositor.CreateInsetClip()?;
-        clip.SetTopInset(top.max(0.0))?;
+        let inset = inset.max(0.0);
+        if slide_dp.0 < 0.0 {
+            clip.SetLeftInset(inset)?;
+        } else if slide_dp.0 > 0.0 {
+            clip.SetRightInset(inset)?;
+        } else if slide_dp.1 < 0.0 {
+            clip.SetTopInset(inset)?;
+        } else {
+            clip.SetBottomInset(inset)?;
+        }
         self.stage.SetClip(&clip)
     }
 
@@ -3011,6 +3025,16 @@ fn scale_endpoints(progress: f32, target: f32, velocity: f32) -> (f32, f32, f32)
     )
 }
 
+/// The slide that takes a panel of `size_dp` fully behind the frame `gap_dp`
+/// away, on the side `slide_dp` points to.
+fn full_slide(slide_dp: (f32, f32), size_dp: (f32, f32), gap_dp: f32) -> (f32, f32) {
+    if slide_dp.0 != 0.0 {
+        ((size_dp.0 + gap_dp).copysign(slide_dp.0), 0.0)
+    } else {
+        (0.0, (size_dp.1 + gap_dp).copysign(slide_dp.1))
+    }
+}
+
 /// Derives the edge anchor point (physical pixels) from `slide_dp` so panels
 /// scale out of the edge they emerge from.
 fn slide_anchor(slide_dp: (f32, f32), size: (f32, f32)) -> (f32, f32) {
@@ -3222,6 +3246,15 @@ mod tests {
         assert_eq!(y0, -20.0);
         assert_eq!(y1, -40.0);
         assert_eq!(vy, 160.0);
+    }
+
+    #[test]
+    fn full_slide_hides_the_panel_behind_its_own_edge() {
+        let size = (240.0, 180.0);
+        assert_eq!(full_slide((-12.0, 0.0), size, 8.0), (-248.0, 0.0));
+        assert_eq!(full_slide((20.0, 0.0), size, 8.0), (248.0, 0.0));
+        assert_eq!(full_slide((0.0, -20.0), size, 6.0), (0.0, -186.0));
+        assert_eq!(full_slide((0.0, 20.0), size, 6.0), (0.0, 186.0));
     }
 
     #[test]

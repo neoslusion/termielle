@@ -33,6 +33,8 @@ const CHIP: i32 = 26;
 const CHIP_GAP: i32 = 6;
 const BUTTON_H: u32 = 32;
 const SLIDE_DP: f32 = 16.0;
+/// Gap between the panel and the bar it slides out from, in dp.
+const FRAME_GAP_DP: f32 = 8.0;
 /// Tallest the live preview gets, in dp.
 const PREVIEW_MAX_H: i32 = 170;
 
@@ -160,7 +162,8 @@ pub(crate) struct WindowInfoDrawer {
 impl WindowInfoDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
-            win: Drawer::new(WININFO_CLASS, Some(window_info_wndproc), (-SLIDE_DP, 0.0))?,
+            win: Drawer::new(WININFO_CLASS, Some(window_info_wndproc), (-SLIDE_DP, 0.0))?
+                .slide_from_frame(FRAME_GAP_DP),
             hits: Vec::new(),
             hovered: None,
             shown: None,
@@ -175,7 +178,7 @@ impl WindowInfoDrawer {
     }
 
     pub(crate) fn is_animating(&self) -> bool {
-        self.win.is_animating()
+        self.win.is_animating() || self.preview_waits()
     }
 
     pub(crate) fn toggle(&mut self) {
@@ -195,18 +198,27 @@ impl WindowInfoDrawer {
 
     pub(crate) fn step_anim(&mut self) -> bool {
         let animating = self.win.step();
-        self.settle_preview(animating);
-        animating
+        // Asked first: a slide that ends in between still gets one more tick.
+        let waits = self.preview_waits();
+        self.settle_preview();
+        animating || waits
+    }
+
+    /// Whether the preview still waits for the card to stop sliding. Windows
+    /// moves the card by itself, so the timer must run until then.
+    fn preview_waits(&self) -> bool {
+        self.slot.is_some() && self.win.anim.is_animating()
     }
 
     /// Lays the live preview over its slot once the card has settled; it
     /// stays hidden while the card slides.
-    fn place_preview(&mut self, animating: bool) {
+    fn place_preview(&mut self) {
+        let sliding = self.win.anim.is_animating();
         let Some(preview) = self.preview.as_mut() else {
             return;
         };
         match self.slot {
-            Some(((x, y, w, h), size)) if !animating => {
+            Some(((x, y, w, h), size)) if !sliding => {
                 let px = |v: i32| (v as f32 * self.win.scale).round() as i32;
                 let (ox, oy) = self.win.origin;
                 let rect = RECT {
@@ -221,9 +233,9 @@ impl WindowInfoDrawer {
         }
     }
 
-    fn settle_preview(&mut self, animating: bool) {
+    fn settle_preview(&mut self) {
         if self.win.anim.is_active() {
-            self.place_preview(animating);
+            self.place_preview();
         } else {
             self.release_preview();
         }
@@ -242,8 +254,9 @@ impl WindowInfoDrawer {
         let to_dp = |v: i32| (v as f32 / scale).round() as i32;
         match ev {
             WindowInfoEvent::Dismiss => {
-                self.hide();
-                false
+                self.win.anim.close();
+                self.hovered = None;
+                true
             }
             WindowInfoEvent::Leave => self.hovered.take().is_some(),
             WindowInfoEvent::Hover(x, y) => {
@@ -549,11 +562,12 @@ impl WindowInfoDrawer {
         }
 
         let h_px = self.win.frame.height as i32;
-        let origin_x = monitor.left + ((left_inset_dp + 8) as f32 * scale).round() as i32;
+        let origin_x =
+            monitor.left + ((left_inset_dp as f32 + FRAME_GAP_DP) * scale).round() as i32;
         let origin_y = monitor.top + (monitor.bottom - monitor.top - h_px) / 2;
         // After the card, so the preview sits above it.
-        let animating = self.win.present((origin_x, origin_y));
-        self.settle_preview(animating);
+        self.win.present((origin_x, origin_y));
+        self.settle_preview();
     }
 }
 
