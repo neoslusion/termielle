@@ -46,6 +46,10 @@ const TOP_GAP_DP: u32 = 6;
 const CHARACTER_DP: u32 = 34;
 const CHARACTER_ROOM_DP: u32 = 46;
 const CHARACTER_X_DP: i32 = 8;
+/// Room the first "in use" dot takes right of the content, and each further
+/// one, in dp.
+const DOT_ROOM_DP: u32 = 10;
+const DOT_STEP_DP: u32 = 9;
 /// Radius of the concave corners joining the island to the frame, in dp.
 const FILLET_DP: u32 = 10;
 
@@ -121,9 +125,10 @@ enum View {
 }
 
 impl View {
-    /// Width, height and corner radius in dp.
-    fn size(&self, character: bool) -> (u32, u32, u32) {
-        match self {
+    /// Width, height and corner radius in dp, with room for the character and
+    /// the microphone and camera `dots`.
+    fn size(&self, character: bool, dots: (bool, bool)) -> (u32, u32, u32) {
+        let (w, h, r) = match self {
             Self::Clock(_) if character => (62 + CHARACTER_ROOM_DP, 36, 18),
             Self::Media(_) if character => (240 + CHARACTER_ROOM_DP, 36, 18),
             Self::Clock(_) => (88, 30, 15),
@@ -132,7 +137,17 @@ impl View {
             Self::Media(_) | Self::Level(_) => (240, 30, 15),
             Self::Alert { .. } => (360, 58, 22),
             Self::Player(_) => (360, 104, 26),
-        }
+        };
+        (w + dots_room(self, dots), h, r)
+    }
+}
+
+/// Room for the microphone and camera `dots` right of `view`, in dp.
+fn dots_room(view: &View, dots: (bool, bool)) -> u32 {
+    match (has_character(view), dots) {
+        (false, _) | (_, (false, false)) => 0,
+        (true, (true, true)) => DOT_ROOM_DP + DOT_STEP_DP,
+        (true, _) => DOT_ROOM_DP,
     }
 }
 
@@ -325,7 +340,7 @@ impl Island {
             dismissed_alert: 0,
             fonts: 0,
             expanded: false,
-            size: view.size(false),
+            size: view.size(false, (false, false)),
             view,
             character: Character::new(),
             with_character: false,
@@ -488,8 +503,12 @@ impl Island {
         if view == self.view && !moved && self.shown {
             return self.is_animating();
         }
-        let target = view.size(with_character);
-        if target != self.view.size(self.with_character) {
+        let target = view.size(with_character, self.privacy_dots);
+        if target
+            != self
+                .view
+                .size(self.with_character, self.rendered_privacy_dots)
+        {
             if self.composed.is_some() {
                 self.pending_morph = self.shown.then_some(self.size);
                 self.size = target;
@@ -542,9 +561,9 @@ impl Island {
             return false;
         }
         if self.with_character && self.spring.is_none() {
-            if let (Some(panel), Some(placement)) = (self.composed.as_mut(), self.placement) {
+            let place = self.placement.map(|p| (p, self.character_dp(p)));
+            if let (Some(panel), Some((placement, pos))) = (self.composed.as_mut(), place) {
                 // Only the strip moves; the island itself is not drawn again.
-                let pos = character_dp(placement, self.size, &self.view);
                 crate::runtime::log_draw_result(panel.set_flipbook(flipbook_spec(
                     &self.character,
                     &self.frame,
@@ -601,13 +620,29 @@ impl Island {
         !settled
     }
 
+    /// Where the character stands in the frame, in dp.
+    fn character_dp(&self, placement: Placement) -> (i32, i32) {
+        let fillet = if placement.frame_dp.is_some() {
+            FILLET_DP
+        } else {
+            0
+        };
+        let (tw, ..) = self.view.size(true, self.rendered_privacy_dots);
+        let (w, h, _) = self.size;
+        // It rides on the content's left, inside the rounded corner.
+        let x = fillet as i32 + (w as i32 - tw as i32) / 2 + CHARACTER_X_DP;
+        (x, (h as i32 - CHARACTER_DP as i32) / 2)
+    }
+
     fn hide(&mut self) {
         self.spring = None;
         self.pending_morph = None;
         self.pending_hop = false;
         self.pending_dip = false;
         self.marquee = None;
-        self.size = self.view.size(self.with_character);
+        self.size = self
+            .view
+            .size(self.with_character, self.rendered_privacy_dots);
         self.frame = FrameBuffer::default();
         self.content_scratch = FrameBuffer::default();
         self.corner_scratch = FrameBuffer::default();
@@ -742,7 +777,8 @@ impl Island {
             draw_rounded_rect(&mut self.frame, 0, 0, w, h, r, bg, ui::CLEAR);
         }
 
-        let (tw, th, _) = self.view.size(self.with_character);
+        let dots = self.rendered_privacy_dots;
+        let (tw, th, _) = self.view.size(self.with_character, dots);
         let fit = (w.min(tw) as f32 / w.max(tw).max(1) as f32)
             .min(h.min(th) as f32 / h.max(th).max(1) as f32);
         let alpha = (smoothstep(0.6, 0.95, fit) * 255.0).round() as u8;
@@ -762,41 +798,13 @@ impl Island {
         draw_view(
             &mut self.content_scratch,
             &self.view,
-            (tw - room, th),
+            (tw - room - dots_room(&self.view, dots), th),
             self.scheme,
             &mut self.hits,
             use_marquee.then_some(&mut marquee_out),
         );
-        if matches!(self.view, View::Clock(_) | View::Media(_))
-            && (self.privacy_dots.0 || self.privacy_dots.1)
-        {
-            let mut dot_x = (tw - room) as i32 - 12;
-            let dot_y = (th as i32 - 6) / 2;
-            if self.privacy_dots.1 {
-                draw_rounded_rect(
-                    &mut self.content_scratch,
-                    dot_x,
-                    dot_y,
-                    6,
-                    6,
-                    3,
-                    [95, 210, 65, 255],
-                    ui::CLEAR,
-                );
-                dot_x -= 9;
-            }
-            if self.privacy_dots.0 {
-                draw_rounded_rect(
-                    &mut self.content_scratch,
-                    dot_x,
-                    dot_y,
-                    6,
-                    6,
-                    3,
-                    [20, 140, 255, 255],
-                    ui::CLEAR,
-                );
-            }
+        if has_character(&self.view) {
+            draw_privacy_dots(&mut self.content_scratch, (tw - room, th), dots);
         }
         // Content is centred on the shape while it morphs.
         let (dx, dy) = (
@@ -839,7 +847,7 @@ impl Island {
             return;
         };
         let character_at = (self.with_character && has_character(&self.view))
-            .then(|| character_dp(placement, self.size, &self.view));
+            .then(|| self.character_dp(placement));
         let origin = self.origin(placement);
         if let Some(panel) = self.composed.as_mut() {
             let attached = placement.frame_dp.is_some();
@@ -956,20 +964,6 @@ fn play_pending_motion(
     }
 }
 
-/// Where the character stands in the frame, in dp.
-fn character_dp(placement: Placement, size: (u32, u32, u32), view: &View) -> (i32, i32) {
-    let fillet = if placement.frame_dp.is_some() {
-        FILLET_DP
-    } else {
-        0
-    };
-    let (tw, ..) = view.size(true);
-    let (w, h, _) = size;
-    // It rides on the content's left, inside the rounded corner.
-    let x = fillet as i32 + (w as i32 - tw as i32) / 2 + CHARACTER_X_DP;
-    (x, (h as i32 - CHARACTER_DP as i32) / 2)
-}
-
 /// The playing clip for the panel, placed with the rounding of
 /// [`blend_frame_over`]. `None` while it loads.
 fn flipbook_spec<'a>(
@@ -1071,6 +1065,19 @@ fn build_marquee_strip(
         strip,
         content_key: hasher.finish(),
     })
+}
+
+/// Draws the microphone (orange) and camera (green) dots at the right of a
+/// `size` box (dp).
+fn draw_privacy_dots(frame: &mut FrameBuffer, size: (u32, u32), (mic, cam): (bool, bool)) {
+    let mut x = size.0 as i32 - 12;
+    let y = (size.1 as i32 - 6) / 2;
+    for (on, color) in [(cam, [95, 210, 65, 255]), (mic, [20, 140, 255, 255])] {
+        if on {
+            draw_rounded_rect(frame, x, y, 6, 6, 3, color, ui::CLEAR);
+            x -= DOT_STEP_DP as i32;
+        }
+    }
 }
 
 /// Lays out `view` in a `size` box (dp), recording the player's buttons in
@@ -1375,6 +1382,9 @@ pub(super) fn sample_frames(
     };
     [
         ("clock", View::Clock("14:32".to_owned())),
+        ("clock_mic", View::Clock("14:32".to_owned())),
+        ("clock_mic_cam", View::Clock("14:32".to_owned())),
+        ("media_mic", View::Media(track.clone())),
         ("media", View::Media(track.clone())),
         (
             "level",
@@ -1395,7 +1405,8 @@ pub(super) fn sample_frames(
     ]
     .into_iter()
     .map(|(name, view)| {
-        let (w, h, r) = view.size(true);
+        let dots = (name.contains("_mic"), name.contains("_cam"));
+        let (w, h, r) = view.size(true, dots);
         let mut frame = FrameBuffer::default();
         frame.resize_cleared((w as f32 * scale) as u32, (h as f32 * scale) as u32, scale);
         draw_rounded_rect(
@@ -1422,11 +1433,14 @@ pub(super) fn sample_frames(
         draw_view(
             &mut content,
             &view,
-            (w - room, h),
+            (w - room - dots_room(&view, dots), h),
             scheme,
             &mut Vec::new(),
             None,
         );
+        if has_character(&view) {
+            draw_privacy_dots(&mut content, (w - room, h), dots);
+        }
         blend_frame_over(&mut frame, &content, room as i32, 0, 255);
         if room > 0 {
             let character =
@@ -1477,7 +1491,7 @@ mod tests {
             dismissed_alert: 0,
             fonts: 0,
             expanded: false,
-            size: view.size(false),
+            size: view.size(false, (false, false)),
             view,
             character: Character::new(),
             with_character: false,
@@ -1512,7 +1526,10 @@ mod tests {
         ];
         for from in &sizes {
             for to in &sizes {
-                let (a, b) = (from.size(true), to.size(true));
+                let (a, b) = (
+                    from.size(true, (true, false)),
+                    to.size(true, (false, false)),
+                );
                 for params in [
                     termielle_core::spring_params(350, 0.18),
                     termielle_core::spring_params(300, 0.0),
@@ -1534,6 +1551,33 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_microphone_dot_keeps_clear_of_the_clock() {
+        let view = View::Clock("00:00".into());
+        for (dots, count) in [((true, false), 1), ((true, true), 2)] {
+            let (w, h, _) = view.size(true, dots);
+            let w = w - CHARACTER_ROOM_DP;
+            let mut frame = FrameBuffer::default();
+            frame.resize_cleared(w, h, 1.0);
+            draw_view(
+                &mut frame,
+                &view,
+                (w - dots_room(&view, dots), h),
+                CaelestiaScheme::default(),
+                &mut Vec::new(),
+                None,
+            );
+            let first_dot = w - 12 - (count - 1) * DOT_STEP_DP;
+            let row = |y| (y * w * 4) as usize..((y + 1) * w * 4) as usize;
+            let text_end = (0..h)
+                .filter_map(|y| frame.pixels_pbgra[row(y)].iter().rposition(|p| *p != 0))
+                .max()
+                .expect("the clock is drawn") as u32
+                / 4;
+            assert!(first_dot >= text_end + 6, "{text_end} next to {first_dot}");
         }
     }
 
@@ -1648,7 +1692,7 @@ mod tests {
         i.expanded = true;
         i.view = i.current_view();
         let mut frame = FrameBuffer::default();
-        let (w, h, _) = i.view.size(false);
+        let (w, h, _) = i.view.size(false, (false, false));
         frame.resize_cleared(w, h, 1.0);
         draw_view(
             &mut frame,
