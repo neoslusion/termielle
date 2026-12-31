@@ -10,6 +10,12 @@ pub struct WindowDescriptor {
     pub title: String,
     pub resizable: bool,
     pub is_dialog: bool,
+    /// Has no title bar and can't be minimized, or stays on top: a flyout
+    /// or a splash screen, not an app's main window.
+    #[serde(default)]
+    pub popup: bool,
+    #[serde(default)]
+    pub topmost: bool,
 }
 
 /// How the WM should treat a matching window.
@@ -440,10 +446,20 @@ pub fn evaluate_rules(desc: &WindowDescriptor, user_rules: &[WindowRule]) -> Win
 
     // Built-in floating heuristics (non-resizable dialogs, PiP, utilities).
     let title_lower = desc.title.to_ascii_lowercase();
+    let pip =
+        title_lower.contains("picture-in-picture") || title_lower.contains("picture in picture");
+    // A tray icon's flyout belongs to no workspace.
+    if desc.popup && desc.topmost && !pip && workspace.is_none() && special_workspace.is_none() {
+        return WindowDisposition {
+            action: RuleAction::Ignore,
+            workspace: None,
+            special_workspace: None,
+        };
+    }
     if desc.is_dialog
         || !desc.resizable
-        || title_lower.contains("picture-in-picture")
-        || title_lower.contains("picture in picture")
+        || desc.popup
+        || pip
         || FLOATING_PROCESSES
             .iter()
             .any(|p| eq_ci(&desc.process_name, p))
@@ -533,6 +549,32 @@ mod tests {
         );
         assert_eq!(RuleLen::parse("70%"), Some(RuleLen::Percent(70)));
         assert_eq!(RuleLen::parse("100%-w-2%"), None);
+    }
+
+    #[test]
+    fn popups_are_never_tiled_unless_a_rule_says_so() {
+        let popup = |topmost| WindowDescriptor {
+            process_name: "tray.exe".into(),
+            resizable: true,
+            popup: true,
+            topmost,
+            ..Default::default()
+        };
+        let action =
+            |desc: &WindowDescriptor, rules: &[WindowRule]| evaluate_rules(desc, rules).action;
+        assert_eq!(action(&popup(true), &[]), RuleAction::Ignore);
+        assert_eq!(action(&popup(false), &[]), RuleAction::Float);
+        let pip = WindowDescriptor {
+            title: "Picture-in-Picture".into(),
+            ..popup(true)
+        };
+        assert_eq!(action(&pip, &[]), RuleAction::Float);
+        let tile = WindowRule {
+            process: Some("tray".into()),
+            action: Some(RuleAction::Tile),
+            ..Default::default()
+        };
+        assert_eq!(action(&popup(true), &[tile]), RuleAction::Tile);
     }
 
     #[test]

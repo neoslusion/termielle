@@ -49,6 +49,18 @@ impl Rect {
         }
     }
 
+    /// This rectangle moved, not resized, to lie inside `area`. `None` if it
+    /// already does or doesn't fit.
+    pub fn moved_into(self, area: Self) -> Option<Self> {
+        if self.width() > area.width() || self.height() > area.height() {
+            return None;
+        }
+        let left = self.left.clamp(area.left, area.right - self.width());
+        let top = self.top.clamp(area.top, area.bottom - self.height());
+        let moved = Self::new(left, top, left + self.width(), top + self.height());
+        (moved != self).then_some(moved)
+    }
+
     pub fn center(self) -> (f32, f32) {
         (
             (self.left + self.right) as f32 * 0.5,
@@ -199,4 +211,19 @@ pub fn directional_score(origin: Rect, candidate: Rect, dir: Direction) -> Optio
     // Strongly prefer candidates that overlap along the orthogonal edge (true shared border).
     let overlap_bonus = if overlap > 0 { 0.0 } else { 10_000.0 };
     Some(overlap_bonus + primary + secondary * 2.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Rect;
+
+    #[test]
+    fn a_flyout_under_the_bar_moves_beside_it() {
+        let area = Rect::new(66, 14, 2546, 1426);
+        // OneDrive's, 16 px from the edge where the bar is 60 px wide.
+        let flyout = Rect::new(16, 567, 466, 1367);
+        assert_eq!(flyout.moved_into(area), Some(Rect::new(66, 567, 516, 1367)));
+        assert_eq!(Rect::new(100, 100, 550, 900).moved_into(area), None);
+        assert_eq!(Rect::new(0, 0, 2560, 1440).moved_into(area), None);
+    }
 }

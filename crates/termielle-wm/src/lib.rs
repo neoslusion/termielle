@@ -2036,6 +2036,7 @@ mod tests {
             title: name.into(),
             resizable: true,
             is_dialog: false,
+            ..Default::default()
         }
     }
 
@@ -2160,6 +2161,7 @@ mod tests {
             title: String::new(),
             resizable: false,
             is_dialog: false,
+            ..Default::default()
         };
         assert!(!wm.manage_window(WindowId(1), &tray));
         assert!(wm.is_ignored(WindowId(1)));
@@ -2170,6 +2172,7 @@ mod tests {
             title: "Preferences".into(),
             resizable: false,
             is_dialog: true,
+            ..Default::default()
         };
         assert!(wm.manage_window(WindowId(2), &dialog));
         let snap = wm.snapshot();

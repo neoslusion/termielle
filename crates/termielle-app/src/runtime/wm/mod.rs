@@ -76,8 +76,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_RESTORE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
     ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
-    WS_THICKFRAME,
+    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -525,6 +525,9 @@ fn spawn_wm_thread(initial_cfg: WmConfig) -> windows::core::Result<MessageThread
                         let time = (msg.wParam.0 >> 32) as u32;
                         let hwnd = HWND(msg.lParam.0 as *mut c_void);
                         runtime.handle_winevent(event, time, hwnd, &mut border);
+                        if runtime.went_fullscreen(event, hwnd) {
+                            hotkey_hook.go_first();
+                        }
                     }
                     MSG_SLIDE_SETTLED => {
                         runtime.hide_left_windows(msg.wParam.0);
@@ -635,6 +638,8 @@ struct WmRuntime {
     scratchpads: Vec<String>,
     /// The window the previous command of a sequence resized, with its new place.
     just_resized: Option<(WindowId, Rect)>,
+    /// The focused window, if it fills the screen.
+    fullscreen: Option<isize>,
     own_pid: u32,
 }
 
@@ -672,6 +677,7 @@ impl WmRuntime {
             before_switch: None,
             scratchpads: Vec::new(),
             just_resized: None,
+            fullscreen: None,
             own_pid: unsafe { GetCurrentProcessId() },
         }
     }
@@ -771,7 +777,7 @@ impl WmRuntime {
             }
             // Skip owned transient popups unless they have a real app caption.
             if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
-                if !owner.0.is_null() && (style & WS_CAPTION.0) == 0 {
+                if !owner.0.is_null() && (style & WS_CAPTION.0) != WS_CAPTION.0 {
                     return false;
                 }
             }
@@ -784,6 +790,47 @@ impl WmRuntime {
                 return false;
             }
             (rect.right - rect.left) >= 80 && (rect.bottom - rect.top) >= 60
+        }
+    }
+
+    /// Whether `event` made `hwnd` the focused app that fills the screen.
+    fn went_fullscreen(&mut self, event: u32, hwnd: HWND) -> bool {
+        if !matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_LOCATIONCHANGE)
+            || hwnd != unsafe { GetForegroundWindow() }
+        {
+            return false;
+        }
+        let now = covers_its_monitor(hwnd).then_some(hwnd.0 as isize);
+        let before = std::mem::replace(&mut self.fullscreen, now);
+        now.is_some() && (event == EVENT_SYSTEM_FOREGROUND || now != before)
+    }
+
+    /// Moves a flyout that placed itself where the taskbar would be, such as
+    /// OneDrive's, out from under the bar. One on top of all windows covers it.
+    fn clear_of_the_bar(&self, hwnd: HWND) {
+        let id = WindowId(hwnd.0 as isize);
+        let (style, ex_style) = window_styles(hwnd);
+        let owned = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null());
+        if self.wm.is_managed(id)
+            || owned
+            || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+            || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd
+            || style & WS_POPUP.0 == 0
+            || style & WS_CAPTION.0 == WS_CAPTION.0
+            || ex_style & (WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0) != 0
+        {
+            return;
+        }
+        let Some(now) = current_visible_rect(hwnd).filter(|r| r.width() >= 80 && r.height() >= 60)
+        else {
+            return;
+        };
+        let monitor =
+            MonitorId(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize);
+        let gap = self.wm.scaled(monitor, self.config.gaps_out);
+        let area = self.wm.monitor_work_area(monitor).inset(gap);
+        if let Some(rect) = now.moved_into(area) {
+            apply_placements(&[termielle_wm::snapshot::WindowPlacement { window: id, rect }]);
         }
     }
 
@@ -844,12 +891,14 @@ impl WmRuntime {
                 } else {
                     self.sync_border(border);
                 }
+                self.clear_of_the_bar(hwnd);
             }
             EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_MINIMIZEEND => {
                 if self.try_manage(hwnd) {
                     self.opened = Some(id.0);
                     self.apply_and_publish(border);
                 }
+                self.clear_of_the_bar(hwnd);
             }
             EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE | EVENT_SYSTEM_MINIMIZESTART => {
                 if event == EVENT_OBJECT_DESTROY {
@@ -2058,6 +2107,11 @@ fn enumerate_monitors(cfg: &WmConfig) -> Vec<MonitorWorkArea> {
 /// The window class of a Store app's outer frame.
 const STORE_FRAME_CLASS: &str = "ApplicationFrameWindow";
 
+fn window_styles(hwnd: HWND) -> (u32, u32) {
+    let get = |index| unsafe { GetWindowLongPtrW(hwnd, index) } as u32;
+    (get(GWL_STYLE), get(GWL_EXSTYLE))
+}
+
 fn window_class(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
@@ -2091,9 +2145,13 @@ fn inspect_window(hwnd: HWND) -> WindowDescriptor {
     }
     let process_name = termielle_platform::win_util::process_basename(pid).unwrap_or_default();
 
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let (style, ex_style) = window_styles(hwnd);
     let resizable = (style & WS_THICKFRAME.0) != 0 || (style & WS_MAXIMIZEBOX.0) != 0;
     let is_dialog = class_name == "#32770";
+    let topmost = ex_style & WS_EX_TOPMOST.0 != 0;
+    let popup = style & WS_CAPTION.0 != WS_CAPTION.0
+        && (topmost || style & WS_MINIMIZEBOX.0 == 0)
+        && !covers_its_monitor(hwnd);
 
     WindowDescriptor {
         process_name,
@@ -2101,6 +2159,8 @@ fn inspect_window(hwnd: HWND) -> WindowDescriptor {
         title,
         resizable,
         is_dialog,
+        popup,
+        topmost,
     }
 }
 

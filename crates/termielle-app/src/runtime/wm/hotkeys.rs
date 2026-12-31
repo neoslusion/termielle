@@ -34,15 +34,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
-    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WM_APP, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, KillTimer,
+    LLKHF_INJECTED, MSG, PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER,
 };
 
 use super::super::worker::MessageThread;
 use super::{WmCommand, bind_action_to_cmd, dispatch};
 
 const MSG_RELOAD_TABLE: u32 = WM_APP + 81;
+const MSG_GO_FIRST: u32 = WM_APP + 82;
+/// Remote Desktop installs its own keyboard hook as it goes full screen; ours
+/// must be installed after it.
+const GO_FIRST_DELAY_MS: u32 = 500;
 
 /// Set by the mouse hook (`mouse.rs`) when a mouse button or scroll happens while
 /// `Win` is held, matching Hyprland's `bindin = Super, mouse:*, launcherInterrupt`.
@@ -647,17 +652,43 @@ impl HotkeyHook {
                 }
             }
 
-            let hook =
-                unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0) }
-                    .ok();
+            let install = || {
+                unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0) }.ok()
+            };
+            let mut hook = install();
 
             Ok(Box::new(move || {
                 let mut msg = MSG::default();
+                let mut go_first = 0;
                 while unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.as_bool() {
                     if msg.message == MSG_RELOAD_TABLE {
                         if let Ok(mut g) = pending_for_thread.lock() {
                             if let Some(table) = g.take() {
                                 MATCHER.with(|cell| cell.borrow_mut().set_table(table));
+                            }
+                        }
+                        continue;
+                    }
+                    if msg.message == MSG_GO_FIRST {
+                        unsafe {
+                            if go_first != 0 {
+                                let _ = KillTimer(None, go_first);
+                            }
+                            go_first = SetTimer(None, 0, GO_FIRST_DELAY_MS, None);
+                        }
+                        continue;
+                    }
+                    if msg.message == WM_TIMER && go_first != 0 && msg.wParam.0 == go_first {
+                        unsafe {
+                            let _ = KillTimer(None, go_first);
+                        }
+                        go_first = 0;
+                        // Windows calls the newest hook first.
+                        if let Some(new) = install()
+                            && let Some(old) = hook.replace(new)
+                        {
+                            unsafe {
+                                let _ = UnhookWindowsHookEx(old);
                             }
                         }
                         continue;
@@ -682,6 +713,16 @@ impl HotkeyHook {
             thread,
             thread_id,
             pending_table,
+        }
+    }
+
+    /// Puts our hook before those that apps installed since, so a full-screen
+    /// Remote Desktop can't take the shell's shortcuts.
+    pub(crate) fn go_first(&self) {
+        if self.thread_id != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, MSG_GO_FIRST, WPARAM(0), LPARAM(0));
+            }
         }
     }
 

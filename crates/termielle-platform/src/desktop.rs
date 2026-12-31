@@ -117,6 +117,22 @@ pub fn covers_monitor(window: (i32, i32, i32, i32), monitor: (i32, i32, i32, i32
         && i64::from(b) >= i64::from(mb) - 1
 }
 
+/// Whether a window that covers the screen is only a see-through layer: Windows
+/// draws its flyouts in such windows, and apps catch clicks beside a popup with them.
+fn is_overlay(class: &str, ex_style: u32) -> bool {
+    ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0
+        || matches!(
+            class,
+            // A Store app's own window is an ApplicationFrameWindow.
+            "Windows.UI.Core.CoreWindow"
+                | "ControlCenterWindow"
+                | "XamlExplorerHostIslandWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "NotifyIconOverflowWindow"
+                | "ForegroundStaging"
+        )
+}
+
 pub fn foreground_fullscreen(monitor: RECT) -> bool {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_invalid()
@@ -143,6 +159,10 @@ pub fn foreground_fullscreen(monitor: RECT) -> bool {
             | "Shell_SecondaryTrayWnd"
             | "MultitaskingViewFrame"
     ) {
+        return false;
+    }
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    if is_overlay(&class, ex_style) {
         return false;
     }
     // Screen capture overlays (Snipping Tool) cover the screen for a moment
@@ -182,7 +202,15 @@ pub fn foreground_fullscreen(monitor: RECT) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_capture_overlay;
+    use super::{is_capture_overlay, is_overlay};
+
+    #[test]
+    fn flyout_layers_are_not_fullscreen_apps() {
+        assert!(is_overlay("Windows.UI.Core.CoreWindow", 0));
+        assert!(is_overlay("AnyApp", 0x80), "tool window");
+        assert!(!is_overlay("TscShellContainerClass", 0), "Remote Desktop");
+        assert!(!is_overlay("ApplicationFrameWindow", 0x8), "topmost game");
+    }
 
     #[test]
     fn the_snipping_overlay_is_not_a_fullscreen_app() {
