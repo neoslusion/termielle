@@ -7,7 +7,6 @@
 //!
 //! Themes are switched in the launcher (`>scheme`), as in Caelestia.
 
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,9 +19,8 @@ use crate::tasks::MediaInfo;
 use crate::tasks::transport::{self, Command as MediaCommand, Request as MediaRequest};
 use crate::theme::wallpaper::CaelestiaScheme;
 use termielle_wm::snapshot::WmSnapshot;
-use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, SetCursor, WM_APP, WM_KEYDOWN,
@@ -30,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+use super::cpu::{self, CpuMeter};
 use super::drawer::Drawer;
 use super::space;
 use super::truncate_chars;
@@ -211,53 +210,6 @@ unsafe extern "system" fn dash_wndproc(
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct CpuSample {
-    idle: u64,
-    total: u64,
-}
-
-/// Shortest time between two readings; a little under the shell's one-second
-/// tick, so a tick that comes early still counts.
-const CPU_SAMPLE_INTERVAL: Duration = Duration::from_millis(900);
-/// Readings kept: the shown number is the average over the seconds between them.
-const CPU_SAMPLES: usize = 4;
-
-/// Whole-PC CPU use, averaged over the last few seconds. Readings are spaced
-/// out however often the dashboard redraws: over a few milliseconds, one short
-/// burst of work would show as a huge number.
-#[derive(Default)]
-pub(super) struct CpuMeter {
-    samples: VecDeque<(Instant, CpuSample)>,
-    /// `None` until two readings exist, about a second after opening.
-    pub(super) pct: Option<u32>,
-}
-
-impl CpuMeter {
-    fn update(&mut self, now: Instant, read: impl FnOnce() -> Option<CpuSample>) {
-        if self
-            .samples
-            .back()
-            .is_some_and(|(at, _)| now.duration_since(*at) < CPU_SAMPLE_INTERVAL)
-        {
-            return;
-        }
-        let Some(sample) = read() else {
-            return;
-        };
-        if self.samples.len() == CPU_SAMPLES {
-            self.samples.pop_front();
-        }
-        self.samples.push_back((now, sample));
-        let (_, first) = self.samples[0];
-        let total = sample.total.saturating_sub(first.total);
-        if total > 0 {
-            let busy = total.saturating_sub(sample.idle.saturating_sub(first.idle));
-            self.pct = Some(((busy * 100) / total).min(100) as u32);
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
 struct TelemetrySnapshot {
     cpu_pct: Option<u32>,
     mem_pct: u32,
@@ -329,6 +281,7 @@ pub(crate) struct DashboardDrawer {
 
 impl DashboardDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
+        cpu::prepare();
         let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_owned());
         let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "windows".to_owned());
         Ok(Self {
@@ -1279,7 +1232,7 @@ impl DashboardDrawer {
     }
 
     fn sample_telemetry(&mut self, clock: Clock, system: SystemStats) -> TelemetrySnapshot {
-        self.cpu.update(Instant::now(), read_cpu_sample);
+        self.cpu.update(Instant::now());
 
         let uptime_secs = unsafe { GetTickCount64() } / 1000;
         TelemetrySnapshot {
@@ -1407,30 +1360,6 @@ fn weather_icon(code: u16) -> &'static str {
         95..=99 => "\u{26A1}",
         _ => icon::CLOUD,
     }
-}
-
-fn filetime_u64(ft: FILETIME) -> u64 {
-    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
-}
-
-fn read_cpu_sample() -> Option<CpuSample> {
-    let mut idle = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    unsafe {
-        GetSystemTimes(
-            Some(&raw mut idle),
-            Some(&raw mut kernel),
-            Some(&raw mut user),
-        )
-    }
-    .ok()?;
-    let idle_v = filetime_u64(idle);
-    let total_v = filetime_u64(kernel).saturating_add(filetime_u64(user));
-    Some(CpuSample {
-        idle: idle_v,
-        total: total_v,
-    })
 }
 
 fn format_uptime(secs: u64) -> String {
@@ -1569,31 +1498,6 @@ fn pretty_app_label(raw: &str) -> String {
             .strip_suffix(".exe")
             .unwrap_or(trimmed);
         truncate_chars(base, 14)
-    }
-}
-
-#[cfg(test)]
-mod cpu_meter_tests {
-    use super::{CpuMeter, CpuSample};
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn redraws_do_not_disturb_the_cpu_average() {
-        let start = Instant::now();
-        let mut meter = CpuMeter::default();
-        let mut at = |ms: u64, idle: u64, total: u64| {
-            meter.update(start + Duration::from_millis(ms), || {
-                Some(CpuSample { idle, total })
-            });
-            meter.pct
-        };
-        assert_eq!(at(0, 0, 0), None, "one reading says nothing yet");
-        assert_eq!(at(20, 0, 20), None, "a redraw 20 ms later is not a reading");
-        assert_eq!(at(1000, 900, 1000), Some(10));
-        assert_eq!(at(1030, 900, 1030), Some(10), "a busy 30 ms is not 100%");
-        assert_eq!(at(2000, 1400, 2000), Some(30), "averaged: 10% then 50%");
-        assert_eq!(at(3000, 2400, 3000), Some(20));
-        assert_eq!(at(4000, 3400, 4000), Some(16), "the first second has left");
     }
 }
 

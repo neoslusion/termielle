@@ -8,6 +8,7 @@ pub(crate) mod backdrop;
 mod bar;
 use termielle_platform::{brightness, bubble, link, vpn, wifi};
 mod character;
+mod cpu;
 use termielle_compose as compose;
 mod dashboard;
 mod desktop_clock;

@@ -527,9 +527,9 @@ impl WindowInfoDrawer {
                 let hovered = self.hovered == Some(*target);
                 let destructive = *target == Target::Close;
                 let (fill, ink) = match (hovered, destructive) {
-                    (true, true) => (ui::DANGER_FILL, scheme.on_accent),
+                    (true, true) => (scheme.danger, scheme.on_danger),
                     (true, false) => (scheme.accent, scheme.on_accent),
-                    (false, true) => (scheme.surface, ui::danger(scheme)),
+                    (false, true) => (scheme.surface, scheme.danger),
                     (false, false) => (scheme.surface, scheme.primary),
                 };
                 draw_rounded_rect(

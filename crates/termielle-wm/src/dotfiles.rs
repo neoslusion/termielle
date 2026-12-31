@@ -15,6 +15,7 @@ use crate::groupbar::{GroupBar, GroupBorders};
 use crate::rules::{
     Alpha, IdleInhibit, RuleAction, RuleLen, WindowAlphas, WindowBlur, WindowRule, split_negative,
 };
+use crate::schemes;
 use crate::snapshot::{LayoutMode, WindowId};
 
 /// Starts the note on a Lua config that failed before its end.
@@ -165,6 +166,10 @@ pub struct ImportedScheme {
     pub accent_secondary: [u8; 4],
     pub selection: [u8; 4],
     pub on_accent: [u8; 4],
+    /// Caelestia's `error`: warnings and actions that end something.
+    pub danger: [u8; 4],
+    /// Text on `danger`.
+    pub on_danger: [u8; 4],
 }
 
 /// Unified settings extracted from Hyprland + Caelestia dotfiles.
@@ -1653,6 +1658,11 @@ pub fn parse_caelestia_scheme_str(json: &str) -> Result<ImportedScheme, String> 
     let secondary = hex("onSurfaceVariant", 255, [208, 198, 197, 255]);
     let selection = hex("primaryContainer", 240, [120, 68, 51, 240]);
     let on_accent = hex("onPrimary", 255, [96, 45, 27, 255]);
+    let (red, on_red) = if light {
+        (schemes::DANGER_LIGHT, schemes::ON_DANGER_LIGHT)
+    } else {
+        (schemes::DANGER_DARK, schemes::ON_DANGER_DARK)
+    };
 
     Ok(ImportedScheme {
         light,
@@ -1667,6 +1677,8 @@ pub fn parse_caelestia_scheme_str(json: &str) -> Result<ImportedScheme, String> 
         accent_secondary,
         selection,
         on_accent,
+        danger: hex("error", 255, red),
+        on_danger: hex("onError", 255, on_red),
     })
 }
 
@@ -3496,6 +3508,8 @@ fn parse_caelestia_lua_scheme_str(lua: &str) -> Option<ImportedScheme> {
         accent_secondary: hex("tertiary", 255, hex("secondary", 255, accent)),
         selection: hex("primaryContainer", 244, [172, 113, 113, 244]),
         on_accent: hex("onPrimary", 255, [96, 42, 42, 255]),
+        danger: hex("error", 255, schemes::DANGER_DARK),
+        on_danger: hex("onError", 255, schemes::ON_DANGER_DARK),
     })
 }
 
@@ -3637,13 +3651,17 @@ bind = $mainMod, Space, exec, caelestia shell drawers toggle launcher
                 "primary": "b4c5ff",
                 "tertiary": "e2bbdb",
                 "surface": "121318",
-                "onSurface": "e3e2e9"
+                "onSurface": "e3e2e9",
+                "error": "fa746f",
+                "onError": "490006"
             }
         }"#;
         let scheme = parse_caelestia_scheme_str(scheme_json).expect("parse scheme.json");
         assert!(!scheme.light);
         assert_eq!(scheme.accent, [0xff, 0xc5, 0xb4, 255]);
         assert_eq!(scheme.accent_secondary, [0xdb, 0xbb, 0xe2, 255]);
+        assert_eq!(scheme.danger, [0x6f, 0x74, 0xfa, 255]);
+        assert_eq!(scheme.on_danger, [0x06, 0x00, 0x49, 255]);
     }
 
     #[test]

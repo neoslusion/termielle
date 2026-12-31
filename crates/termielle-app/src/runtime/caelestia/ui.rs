@@ -9,9 +9,6 @@ use crate::theme::wallpaper::CaelestiaScheme;
 pub(super) type Rect = (i32, i32, u32, u32);
 
 pub(super) const CLEAR: [u8; 4] = [0; 4];
-/// Behind a hovered action that ends the session or closes something.
-pub(super) const DANGER_FILL: [u8; 4] = [111, 116, 250, 255];
-
 pub(super) const PANEL_RADIUS: u32 = 22;
 pub(super) const CARD_RADIUS: u32 = 16;
 
@@ -77,16 +74,6 @@ pub(super) mod icon {
     pub(crate) const WIFI_2: &str = "\u{E873}";
     pub(crate) const WIFI_3: &str = "\u{E874}";
     pub(crate) const WINDOW: &str = "\u{E737}";
-}
-
-/// Red text that stays readable on light and dark surfaces.
-pub(super) fn danger(scheme: CaelestiaScheme) -> [u8; 4] {
-    let light = scheme.bar_tint[1] > 128;
-    if light {
-        [26, 26, 186, 255]
-    } else {
-        [140, 148, 255, 255]
-    }
 }
 
 /// The background of the bar, frame and panels: see-through when the look

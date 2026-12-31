@@ -1052,7 +1052,7 @@ impl VerticalBar {
             (PAD_X, bot_y, pill_w, h),
             ui::ICON,
             false,
-            ui::danger(input.scheme),
+            input.scheme.danger,
         );
         self.hits.push(HitZone {
             target: HitTarget::Power,
@@ -1111,7 +1111,7 @@ impl VerticalBar {
                 Some(HitTarget::System),
                 battery,
                 if low {
-                    ui::danger(input.scheme)
+                    input.scheme.danger
                 } else {
                     input.scheme.primary
                 },

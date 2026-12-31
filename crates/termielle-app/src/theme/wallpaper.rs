@@ -36,6 +36,8 @@ pub struct CaelestiaScheme {
     pub accent_secondary: [u8; 4],
     pub selection: [u8; 4],
     pub on_accent: [u8; 4],
+    pub danger: [u8; 4],
+    pub on_danger: [u8; 4],
 }
 
 impl Default for CaelestiaScheme {
@@ -70,6 +72,8 @@ impl From<termielle_wm::dotfiles::ImportedScheme> for CaelestiaScheme {
             accent_secondary: s.accent_secondary,
             selection: s.selection,
             on_accent: s.on_accent,
+            danger: s.danger,
+            on_danger: s.on_danger,
         }
     }
 }
@@ -426,6 +430,8 @@ pub fn scheme_from_hue(hue_deg: f32, light: bool) -> CaelestiaScheme {
             ),
             selection: oklch_to_bgra(0.84, 0.075, h, 240),
             on_accent: oklch_to_bgra(0.98, 0.010, h, 255),
+            danger: termielle_wm::schemes::DANGER_LIGHT,
+            on_danger: termielle_wm::schemes::ON_DANGER_LIGHT,
         }
     } else {
         let bar_tint = oklch_to_bgra(0.16, 0.024, h, 218);
@@ -451,6 +457,8 @@ pub fn scheme_from_hue(hue_deg: f32, light: bool) -> CaelestiaScheme {
             ),
             selection: oklch_to_bgra(0.35, 0.088, h, 240),
             on_accent: oklch_to_bgra(0.18, 0.035, h, 255),
+            danger: termielle_wm::schemes::DANGER_DARK,
+            on_danger: termielle_wm::schemes::ON_DANGER_DARK,
         }
     }
 }
@@ -559,6 +567,8 @@ pub fn export_caelestia_scheme_json(scheme: CaelestiaScheme, name: &str, light: 
             "outlineVariant": bgra_to_hex6(scheme.border),
             "onPrimary": bgra_to_hex6(scheme.on_accent),
             "primaryContainer": bgra_to_hex6(scheme.selection),
+            "error": bgra_to_hex6(scheme.danger),
+            "onError": bgra_to_hex6(scheme.on_danger),
         }
     })
     .to_string()
@@ -602,6 +612,19 @@ mod tests {
         assert!(!parsed.light);
         assert_eq!(&parsed.accent[..3], &scheme.accent[..3]);
         assert_eq!(&parsed.primary[..3], &scheme.primary[..3]);
+        assert_eq!(parsed.danger, scheme.danger);
+        assert_eq!(parsed.on_danger, scheme.on_danger);
+    }
+
+    #[test]
+    fn every_built_in_red_can_be_read() {
+        for preset in termielle_wm::schemes::PRESETS {
+            let s = preset.scheme;
+            for (ink, on) in [(s.danger, s.surface), (s.on_danger, s.danger)] {
+                let ratio = contrast_ratio(ink, on);
+                assert!(ratio >= 4.0, "{}: {ratio}", preset.id);
+            }
+        }
     }
 
     #[test]

@@ -16,6 +16,12 @@ const fn bgra(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
     [b, g, r, a]
 }
 
+/// Material's standard error colours, for a theme that names none.
+pub const DANGER_DARK: [u8; 4] = bgra(0xff, 0xb4, 0xab, 255);
+pub const ON_DANGER_DARK: [u8; 4] = bgra(0x69, 0x00, 0x05, 255);
+pub const DANGER_LIGHT: [u8; 4] = bgra(0xba, 0x1a, 0x1a, 255);
+pub const ON_DANGER_LIGHT: [u8; 4] = bgra(0xff, 0xff, 0xff, 255);
+
 /// Official `caelestia-dots/cli` default dark palette (deep teal-slate + soft mint/sky accents).
 pub const CAELESTIA_DARK: ImportedScheme = ImportedScheme {
     light: false,
@@ -30,6 +36,8 @@ pub const CAELESTIA_DARK: ImportedScheme = ImportedScheme {
     accent_secondary: bgra(0xd5, 0xef, 0xff, 255),
     selection: bgra(0x25, 0x5b, 0x58, 244),
     on_accent: bgra(0x0d, 0x48, 0x45, 255),
+    danger: bgra(0xfa, 0x74, 0x6f, 255),
+    on_danger: bgra(0x49, 0x00, 0x06, 255),
 };
 
 /// Official `caelestia-dots/caelestia` lavender/rose default Hyprland palette.
@@ -46,6 +54,8 @@ pub const CAELESTIA_LAVENDER: ImportedScheme = ImportedScheme {
     accent_secondary: bgra(0xf5, 0xb2, 0xe0, 255),
     selection: bgra(0x41, 0x41, 0x78, 244),
     on_accent: bgra(0x2a, 0x2a, 0x60, 255),
+    danger: DANGER_DARK,
+    on_danger: ON_DANGER_DARK,
 };
 
 /// Light Material You 3 Caelestia palette.
@@ -62,6 +72,8 @@ pub const CAELESTIA_LIGHT: ImportedScheme = ImportedScheme {
     accent_secondary: bgra(0x3a, 0x64, 0x80, 255),
     selection: bgra(0xb8, 0xed, 0xe9, 244),
     on_accent: bgra(0xff, 0xff, 0xff, 255),
+    danger: DANGER_LIGHT,
+    on_danger: ON_DANGER_LIGHT,
 };
 
 /// Catppuccin Mocha (mauve + pink accents).
@@ -78,6 +90,8 @@ pub const CATPPUCCIN_MOCHA: ImportedScheme = ImportedScheme {
     accent_secondary: bgra(0xf5, 0xc2, 0xe7, 255),
     selection: bgra(0x45, 0x47, 0x5a, 244),
     on_accent: bgra(0x1e, 0x1e, 0x2e, 255),
+    danger: bgra(0xf3, 0x8b, 0xa8, 255),
+    on_danger: bgra(0x1e, 0x1e, 0x2e, 255),
 };
 
 /// Tokyo Night (storm indigo + electric blue/magenta).
@@ -94,6 +108,8 @@ pub const TOKYONIGHT: ImportedScheme = ImportedScheme {
     accent_secondary: bgra(0xbb, 0x9a, 0xf7, 255),
     selection: bgra(0x2e, 0x3c, 0x64, 244),
     on_accent: bgra(0x15, 0x16, 0x1e, 255),
+    danger: bgra(0xf7, 0x76, 0x8e, 255),
+    on_danger: bgra(0x15, 0x16, 0x1e, 255),
 };
 
 /// Gruvbox Dark (warm charcoal + amber/aqua).
@@ -110,6 +126,8 @@ pub const GRUVBOX_DARK: ImportedScheme = ImportedScheme {
     accent_secondary: bgra(0x8e, 0xc0, 0x7c, 255),
     selection: bgra(0x50, 0x49, 0x45, 244),
     on_accent: bgra(0x28, 0x28, 0x28, 255),
+    danger: bgra(0xfb, 0x49, 0x34, 255),
+    on_danger: bgra(0x28, 0x28, 0x28, 255),
 };
 
 /// Nord (polar night + frost cyan/blue).
@@ -126,6 +144,9 @@ pub const NORD: ImportedScheme = ImportedScheme {
     accent_secondary: bgra(0x81, 0xa1, 0xc1, 255),
     selection: bgra(0x43, 0x4c, 0x5e, 244),
     on_accent: bgra(0x2e, 0x34, 0x40, 255),
+    // Lighter than Nord's own red, which is too dim for text here.
+    danger: bgra(0xdd, 0x8f, 0x97, 255),
+    on_danger: bgra(0x2e, 0x34, 0x40, 255),
 };
 
 /// Rosé Pine (deep plum + rose/iris).
@@ -142,6 +163,8 @@ pub const ROSEPINE: ImportedScheme = ImportedScheme {
     accent_secondary: bgra(0xc4, 0xa7, 0xe7, 255),
     selection: bgra(0x40, 0x3d, 0x52, 244),
     on_accent: bgra(0x19, 0x17, 0x24, 255),
+    danger: bgra(0xeb, 0x6f, 0x92, 255),
+    on_danger: bgra(0x19, 0x17, 0x24, 255),
 };
 
 /// Dracula (dark violet-slate + purple/pink).
@@ -158,6 +181,8 @@ pub const DRACULA: ImportedScheme = ImportedScheme {
     accent_secondary: bgra(0xff, 0x79, 0xc6, 255),
     selection: bgra(0x44, 0x47, 0x5a, 244),
     on_accent: bgra(0x21, 0x22, 0x2c, 255),
+    danger: bgra(0xff, 0x55, 0x55, 255),
+    on_danger: bgra(0x21, 0x22, 0x2c, 255),
 };
 
 /// Everforest Dark (moss charcoal + sage green/aqua).
@@ -174,6 +199,8 @@ pub const EVERFOREST: ImportedScheme = ImportedScheme {
     accent_secondary: bgra(0x83, 0xc0, 0x92, 255),
     selection: bgra(0x42, 0x50, 0x47, 244),
     on_accent: bgra(0x23, 0x2a, 0x2e, 255),
+    danger: bgra(0xe6, 0x7e, 0x80, 255),
+    on_danger: bgra(0x23, 0x2a, 0x2e, 255),
 };
 
 /// macOS Dark Glass (Sequoia/Tahoe cool charcoal + Apple system blue).
@@ -190,6 +217,8 @@ pub const MACOS_DARK: ImportedScheme = ImportedScheme {
     accent_secondary: bgra(0x64, 0xd2, 0xff, 255),
     selection: bgra(0x1f, 0x3a, 0x5f, 240),
     on_accent: bgra(0xff, 0xff, 0xff, 255),
+    danger: bgra(0xff, 0x45, 0x3a, 255),
+    on_danger: bgra(0x1c, 0x1c, 0x1e, 255),
 };
 
 /// macOS Light Glass (frosted silver-white + Apple system blue).
@@ -206,6 +235,8 @@ pub const MACOS_LIGHT: ImportedScheme = ImportedScheme {
     accent_secondary: bgra(0x5a, 0xc8, 0xfa, 255),
     selection: bgra(0xd6, 0xe9, 0xff, 244),
     on_accent: bgra(0xff, 0xff, 0xff, 255),
+    danger: bgra(0xd7, 0x00, 0x15, 255),
+    on_danger: bgra(0xff, 0xff, 0xff, 255),
 };
 
 pub const PRESETS: &[SchemePreset] = &[

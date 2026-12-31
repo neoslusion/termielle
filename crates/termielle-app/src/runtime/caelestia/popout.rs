@@ -790,7 +790,7 @@ impl Popout {
                         ui::icon::VOLUME
                     };
                     let mute_ink = if s.muted {
-                        ui::danger(scheme)
+                        scheme.danger
                     } else if self.hovered == Some(mute_action) {
                         scheme.accent
                     } else {

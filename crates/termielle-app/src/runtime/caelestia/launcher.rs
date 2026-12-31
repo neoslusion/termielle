@@ -494,6 +494,7 @@ pub(crate) struct CaelestiaLauncher {
     anim: DrawerAnimator,
     target_origin: (i32, i32),
     last_scale: f32,
+    last_accent: [u8; 4],
     previous_fg: Option<HWND>,
     /// Watches for clicks outside while open: the launcher closes on them
     /// even when Windows did not let it take focus.
@@ -597,6 +598,7 @@ impl CaelestiaLauncher {
             anim: DrawerAnimator::default(),
             target_origin: (0, 0),
             last_scale: 1.0,
+            last_accent: [255, 255, 255, 255],
             previous_fg: None,
             outside_click_hook: None,
             clicked_away_at: None,
@@ -1005,6 +1007,7 @@ impl CaelestiaLauncher {
                     .copied()
                 {
                     if let Some(panel) = self.composed.as_mut() {
+                        let [b, g, r, _] = self.last_accent;
                         panel.bloom(
                             (
                                 hit.x as f32 * scale,
@@ -1014,7 +1017,7 @@ impl CaelestiaLauncher {
                             ),
                             14.0 * scale,
                             (x as f32, y as f32),
-                            [255, 255, 255, 85],
+                            [b, g, r, 95],
                         );
                     }
                     self.selected = hit.index;
@@ -1609,6 +1612,7 @@ impl CaelestiaLauncher {
         let w_px = (w_dp as f32 * scale).round() as u32;
         let h_px = (h_dp as f32 * scale).round() as u32;
         self.last_scale = scale;
+        self.last_accent = scheme.accent;
 
         let left_px = (left_inset_dp as f32 * scale).round() as i32;
         let edge_px = (bottom_inset_dp as f32 * scale).round() as i32;
@@ -2526,6 +2530,7 @@ mod tests {
             anim: DrawerAnimator::default(),
             target_origin: (0, 0),
             last_scale: 1.0,
+            last_accent: [255, 255, 255, 255],
             previous_fg: None,
             outside_click_hook: None,
             clicked_away_at: None,

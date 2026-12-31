@@ -92,8 +92,16 @@ pub(super) fn load_scheme_file() -> Result<(), String> {
 pub(crate) fn scheme_from_json(text: &str) -> Result<CaelestiaScheme, String> {
     let parsed = parse_caelestia_scheme_str(text)?;
     if let Some(preset) = scheme_field(text, "name").as_deref().and_then(find_preset) {
-        if parse_caelestia_scheme_str(&preset_json(preset)).as_ref() == Ok(&parsed) {
-            return Ok(preset.scheme.into());
+        let mut own = parse_caelestia_scheme_str(&preset_json(preset))?;
+        // Reds are compared apart: older files name none, and Caelestia's own
+        // file may name others. Either way it is still this theme.
+        (own.danger, own.on_danger) = (parsed.danger, parsed.on_danger);
+        if own == parsed {
+            let mut scheme = preset.scheme;
+            if scheme_colour(text, "error").is_some() {
+                (scheme.danger, scheme.on_danger) = (parsed.danger, parsed.on_danger);
+            }
+            return Ok(scheme.into());
         }
     }
     Ok(parsed.into())
@@ -232,6 +240,11 @@ fn scheme_field(text: &str, key: &str) -> Option<String> {
     Some(root.get(key)?.as_str()?.to_owned())
 }
 
+fn scheme_colour(text: &str, key: &str) -> Option<String> {
+    let root: serde_json::Value = serde_json::from_str(text).ok()?;
+    Some(root.get("colours")?.get(key)?.as_str()?.to_owned())
+}
+
 fn preset_json(preset: &SchemePreset) -> String {
     wallpaper::export_caelestia_scheme_json(preset.scheme.into(), preset.id, preset.scheme.light)
 }
@@ -281,6 +294,17 @@ mod tests {
         for preset in termielle_wm::schemes::PRESETS {
             let read = scheme_from_json(&preset_json(preset)).unwrap();
             assert_eq!(read, preset.scheme.into(), "{}", preset.id);
+            let mut old: serde_json::Value = serde_json::from_str(&preset_json(preset)).unwrap();
+            let mut other = old.clone();
+            other["colours"]["error"] = "123456".into();
+            let read = scheme_from_json(&other.to_string()).unwrap();
+            assert_eq!(read.danger, [0x56, 0x34, 0x12, 255]);
+            assert_eq!(read.bar_tint, preset.scheme.bar_tint, "{}", preset.id);
+            let colours = old["colours"].as_object_mut().unwrap();
+            colours.remove("error");
+            colours.remove("onError");
+            let read = scheme_from_json(&old.to_string()).unwrap();
+            assert_eq!(read, preset.scheme.into(), "{} without reds", preset.id);
         }
     }
 

@@ -204,8 +204,8 @@ impl SessionDrawer {
             let y = pad + i as i32 * step;
             let hovered = self.hovered == Some(i);
             let (bg, ink) = match (hovered, *destructive) {
-                (true, true) => (ui::DANGER_FILL, scheme.on_accent),
-                (false, true) => (scheme.surface, ui::danger(scheme)),
+                (true, true) => (scheme.danger, scheme.on_danger),
+                (false, true) => (scheme.surface, scheme.danger),
                 (hovered, false) => ui::state(hovered, false, scheme),
             };
             ui::fill(f, (pad, y, ITEM_W_DP, ITEM_H_DP), 14, bg);
