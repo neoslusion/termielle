@@ -593,6 +593,11 @@ pub struct ComposedPanel {
     shadow_cache_key: Option<(u32, bool)>,
     /// Optional explicit scale/pop-in anchor (in physical pixels relative to top-left).
     anchor_override: Option<(f32, f32)>,
+    /// Holds `root` still, so a full slide is cut off at the screen's frame.
+    stage: ContainerVisual,
+    /// Set when the panel slides out from the frame above it: the gap between
+    /// the two, in dp.
+    slide_from_frame: Option<f32>,
     /// Specular 1 px top-lit glass hairline rim (visible on rounded floating panels).
     rim: ShapeVisual,
     rim_geo: CompositionRoundedRectangleGeometry,
@@ -624,7 +629,10 @@ impl ComposedPanel {
         };
         let root = c.CreateContainerVisual()?;
         root.SetIsVisible(false)?;
-        target.SetRoot(&root)?;
+        let stage = c.CreateContainerVisual()?;
+        stage.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        stage.Children()?.InsertAtTop(&root)?;
+        target.SetRoot(&stage)?;
 
         let ambient_glow = c.CreateSpriteVisual()?;
         ambient_glow.SetOpacity(0.0)?;
@@ -692,6 +700,8 @@ impl ComposedPanel {
             shadow_pad: 0,
             shadow_cache_key: None,
             anchor_override: None,
+            stage,
+            slide_from_frame: None,
             rim,
             rim_geo,
             rim_shape,
@@ -723,6 +733,12 @@ impl ComposedPanel {
     /// derive the anchor automatically from `slide_dp`.
     pub fn set_anchor(&mut self, anchor: Option<(f32, f32)>) {
         self.anchor_override = anchor;
+    }
+
+    /// Makes the panel slide its whole height out from under the frame `gap_dp`
+    /// above it, fading along with the slide, as Caelestia's panels do.
+    pub fn slide_from_frame(&mut self, gap_dp: f32) {
+        self.slide_from_frame = Some(gap_dp);
     }
 
     /// Plays a subtle pop-in pulse anchored at `anchor` when switching cards
@@ -1845,6 +1861,10 @@ impl ComposedPanel {
         let now = Instant::now();
         let state = anim.spring_state_at(now);
         let c = &self.gfx.compositor;
+        let slide_dp = match self.slide_from_frame {
+            Some(gap) => (0.0, -(self.surface_size.1 as f32 / scale + gap)),
+            None => slide_dp,
+        };
 
         let (x0, x1, vx) = slide_endpoints(
             state.progress,
@@ -1860,7 +1880,11 @@ impl ComposedPanel {
             slide_dp.1,
             scale,
         );
-        let (s0, s1, sv) = scale_endpoints(state.progress, state.target, state.velocity);
+        let (s0, s1, sv) = if self.slide_from_frame.is_some() {
+            (1.0, 1.0, 0.0)
+        } else {
+            scale_endpoints(state.progress, state.target, state.velocity)
+        };
         let pad = self.shadow_pad as f32;
         let (ax, ay) = self.anchor_override.unwrap_or_else(|| {
             slide_anchor(
@@ -1890,7 +1914,21 @@ impl ComposedPanel {
             Duration::ZERO
         };
         let target_alpha = if opening { 1.0 } else { 0.0 };
-        let _ = fade_from(&self.root, None, target_alpha, fade_dur);
+        if let Some(gap) = self.slide_from_frame {
+            let _ = self.clip_at_frame(pad - gap * scale);
+            let (p, v) = (state.progress, state.velocity);
+            let _ = animate_axis(
+                c,
+                &self.root,
+                h!("Opacity"),
+                p,
+                target_alpha,
+                v,
+                state.spring,
+            );
+        } else {
+            let _ = fade_from(&self.root, None, target_alpha, fade_dur);
+        }
 
         if opening {
             self.close_deadline = None;
@@ -1898,6 +1936,13 @@ impl ComposedPanel {
             let wait = state.remaining.max(fade_dur);
             self.close_deadline = Some(now + wait);
         }
+    }
+
+    /// Cuts off whatever is less than `top` pixels below the window's top.
+    fn clip_at_frame(&self, top: f32) -> Result<()> {
+        let clip = self.gfx.compositor.CreateInsetClip()?;
+        clip.SetTopInset(top.max(0.0))?;
+        self.stage.SetClip(&clip)
     }
 
     /// Drives Smooth-style expression-linked pill morphing (`w, h, r`) inside

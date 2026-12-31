@@ -45,6 +45,8 @@ const CAL_COL_DP: u32 = 216;
 const PANEL_W_DP: u32 = DASH_W_DP + CAL_COL_DP;
 const DASH_H_DP: u32 = 276;
 const DASH_SLIDE_DP: f32 = 18.0;
+/// Space between the frame along the top edge and the open dashboard.
+const FRAME_GAP_DP: f32 = 6.0;
 const MEDIA_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug)]
@@ -274,7 +276,7 @@ pub(crate) fn placement(monitor: RECT, scale: f32, left_inset_dp: u32, top_offse
     let edge_px = (top_offset_dp as f32 * scale).round() as i32;
     let avail_w = (monitor.right - monitor.left - left_px - edge_px).max(w_px);
     let left = monitor.left + left_px + (avail_w - w_px) / 2;
-    let top = monitor.top + edge_px + (6.0 * scale).round() as i32;
+    let top = monitor.top + edge_px + (FRAME_GAP_DP * scale).round() as i32;
     RECT {
         left,
         top,
@@ -301,8 +303,10 @@ impl DashboardDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
         let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_owned());
         let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "windows".to_owned());
+        let mut win = Drawer::new(DASH_CLASS, Some(dash_wndproc), (0.0, -DASH_SLIDE_DP))?;
+        win.slide_from_frame(FRAME_GAP_DP);
         Ok(Self {
-            win: Drawer::new(DASH_CLASS, Some(dash_wndproc), (0.0, -DASH_SLIDE_DP))?,
+            win,
             active_tab: DashTab::Dash,
             hits: Vec::new(),
             hovered: None,

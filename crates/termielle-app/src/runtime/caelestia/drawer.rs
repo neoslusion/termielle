@@ -71,6 +71,14 @@ impl Drawer {
         }
     }
 
+    /// Slides the whole panel out from under the frame `gap_dp` above it. The
+    /// layered fallback can't be cut off there, so it keeps its short slide.
+    pub(super) fn slide_from_frame(&mut self, gap_dp: f32) {
+        if let Some(panel) = self.composed.as_mut() {
+            panel.slide_from_frame(gap_dp);
+        }
+    }
+
     /// Sets an explicit physical-pixel pop-in/pop-out anchor for the panel.
     pub(super) fn set_anchor(&mut self, anchor: Option<(f32, f32)>) {
         if let Some(panel) = self.composed.as_mut() {
