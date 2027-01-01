@@ -2439,12 +2439,7 @@ fn is_reserved_windows_chord(modifiers: &str, key: &str) -> bool {
     let (m, k) = canonical_chord(modifiers, key);
     matches!(
         (m.as_str(), k.as_str()),
-        ("Ctrl+Shift", "escape")
-            | ("Ctrl+Alt", "delete")
-            | ("Win", "l")
-            | ("Alt", "f4")
-            | ("Alt", "tab")
-            | ("Alt+Shift", "tab")
+        ("Ctrl+Shift", "escape") | ("Ctrl+Alt", "delete") | ("Win", "l") | ("Alt", "f4")
     )
 }
 
@@ -3789,6 +3784,25 @@ windowrule = float true, match:class steam, match:title Friends List
             title: title.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn alt_tab_is_the_dotfiles_to_bind() {
+        let conf = "binde = Alt, Tab, cyclenext\nbinde = Shift+Alt, Tab, cyclenext, prev\n\
+                    bind = Alt, F4, killactive";
+        let binds = parse_hyprland_str(conf, Default::default()).keybinds;
+        let found: Vec<_> = binds
+            .iter()
+            .map(|k| (k.modifiers.as_str(), k.key.as_str(), &k.action))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("Alt", "Tab", &BindAction::CycleWindow(1)),
+                ("Alt+Shift", "Tab", &BindAction::CycleWindow(-1)),
+            ],
+            "Alt+F4 stays with Windows"
+        );
     }
 
     #[test]
