@@ -64,8 +64,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow,
-    DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
+    DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
     EndDeferWindowPos, EnumWindows, FindWindowExW, GA_ROOT, GetAncestor, GetForegroundWindow,
@@ -74,7 +74,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
     SWP_NOZORDER, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE,
     WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_TIMER, WNDCLASSW, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    WM_DPICHANGED, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -86,6 +86,8 @@ const MSG_WINEVENT: u32 = WM_APP + 11;
 /// A workspace slide has settled; `wParam` is its id.
 const MSG_SLIDE_SETTLED: u32 = WM_APP + 12;
 const MSG_MORPH_SETTLED: u32 = WM_APP + 13;
+/// The left button went down at `lParam`, x in its low half and y in its high.
+const MSG_PRESS: u32 = WM_APP + 14;
 const CLOAK_JOURNAL_NAME: &str = "wm-cloaked.json";
 
 /// Commands accepted by the live WM thread from hotkeys, the bar, or `--ctl`.
@@ -352,7 +354,9 @@ unsafe extern "system" fn win_event_proc(
             | EVENT_OBJECT_NAMECHANGE
             | EVENT_OBJECT_CLOAKED
             | EVENT_OBJECT_UNCLOAKED
-    );
+    ) || (event == EVENT_OBJECT_CREATE
+        // Every button and text box is created too.
+        && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd);
     if !relevant {
         return;
     }
@@ -450,7 +454,7 @@ fn spawn_wm_thread(initial_cfg: WmConfig) -> windows::core::Result<MessageThread
         };
         let hook_obj = unsafe {
             SetWinEventHook(
-                EVENT_OBJECT_DESTROY,
+                EVENT_OBJECT_CREATE,
                 EVENT_OBJECT_LOCATIONCHANGE,
                 None,
                 Some(win_event_proc),
@@ -526,6 +530,10 @@ fn spawn_wm_thread(initial_cfg: WmConfig) -> windows::core::Result<MessageThread
                             hotkey_hook.go_first();
                         }
                     }
+                    MSG_PRESS => {
+                        let (x, y) = (msg.lParam.0 as i32, (msg.lParam.0 >> 32) as i32);
+                        runtime.expect_close(windows::Win32::Foundation::POINT { x, y });
+                    }
                     MSG_SLIDE_SETTLED => {
                         runtime.hide_left_windows(msg.wParam.0);
                         runtime.sync_tabs();
@@ -599,6 +607,9 @@ struct WmRuntime {
     awake: bool,
     /// Windows seen since they were created: rules place only new ones.
     known: HashSet<isize>,
+    /// Windows put on their tile before they were shown: the place they chose
+    /// themselves, and the tile.
+    early: HashMap<isize, (Rect, Rect)>,
     slider: Slider,
     /// Counts the slides asked for, so each has its own id.
     slide_count: usize,
@@ -654,6 +665,7 @@ impl WmRuntime {
             looks: HashMap::new(),
             awake: false,
             known: HashSet::new(),
+            early: HashMap::new(),
             slider: Slider::default(),
             slide_count: 0,
             slide_id: 0,
@@ -730,19 +742,96 @@ impl WmRuntime {
             return false;
         }
         let desc = inspect_window(hwnd);
-        if !self.wm.manage_window(id, &desc) {
+        let managed = self.wm.manage_window(id, &desc);
+        let own_place = (!managed || self.wm.is_floating(id))
+            .then(|| self.leave_early_tile(hwnd))
+            .flatten();
+        self.early.remove(&id.0);
+        if !managed {
             return false;
         }
         // Rules may size or place a new floating window (`size`, `move`, `center`).
         let fills = unsafe { IsZoomed(hwnd) }.as_bool() || is_fullscreen(hwnd);
         if self.known.insert(id.0)
             && !fills
-            && let Some(now) = current_visible_rect(hwnd)
+            && let Some(now) = own_place.or_else(|| current_visible_rect(hwnd))
             && let Some(rect) = self.wm.rule_float_rect(id, now)
         {
             apply_placements(&[termielle_wm::snapshot::WindowPlacement { window: id, rect }]);
         }
         true
+    }
+
+    /// Puts a window that was just created on the tile it will get, so that it
+    /// doesn't first show where the app wanted it.
+    fn place_early(&mut self, hwnd: HWND) {
+        let id = WindowId(hwnd.0 as isize);
+        let facts = WindowFacts::read(hwnd);
+        let app_frame = WS_CAPTION.0 | WS_THICKFRAME.0;
+        if !self.config.enabled
+            || self.wm.is_managed(id)
+            || facts.owned
+            || facts.style & app_frame != app_frame
+            || !facts.may_join_layout()
+            || unsafe { IsWindowVisible(hwnd).as_bool() || IsZoomed(hwnd).as_bool() }
+        {
+            return;
+        }
+        // Many windows are created and never shown, so only a copy takes it in.
+        let mut trial = self.wm.clone();
+        if !trial.manage_window(id, &inspect_window(hwnd)) || trial.is_floating(id) {
+            return;
+        }
+        let plan = trial.compute_plan();
+        if let Some(tile) = plan.placements.into_iter().find(|p| p.window == id)
+            && let Some(own) = raw_rect(hwnd)
+        {
+            self.early.insert(id.0, (own, tile.rect));
+            apply_placements(&[tile]);
+        }
+    }
+
+    /// Sends a window that won't be tiled after all back to its own place, and
+    /// returns where it is drawn there, unless the app has moved it since.
+    fn leave_early_tile(&mut self, hwnd: HWND) -> Option<Rect> {
+        let (own, tile) = self.early.remove(&(hwnd.0 as isize))?;
+        let (now, drawn) = (raw_rect(hwnd)?, current_visible_rect(hwnd)?);
+        // Still at `own` means our first move is yet to land, before this one.
+        if !same_but_frame(now, tile) && !same_but_frame(now, own) {
+            return None;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                own.left,
+                own.top,
+                own.width(),
+                own.height(),
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+            );
+        }
+        Some(Rect::new(
+            own.left + drawn.left - now.left,
+            own.top + drawn.top - now.top,
+            own.right + drawn.right - now.right,
+            own.bottom + drawn.bottom - now.bottom,
+        ))
+    }
+
+    /// Pictures the window whose close button is being pressed.
+    fn expect_close(&self, at: windows::Win32::Foundation::POINT) {
+        let Some((hwnd, _)) = mouse::target_root_window(at) else {
+            return;
+        };
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
+        if self.wm.is_managed(WindowId(hwnd.0 as isize))
+            && current_visible_rect(hwnd).is_some_and(|r| morph::near_close_button(r, dpi, at))
+            && self.animates()
+            && Motions::from_settings(&self.config.animations).closes()
+        {
+            self.closing.expect(hwnd, at);
+        }
     }
 
     fn is_eligible_toplevel(&self, hwnd: HWND) -> bool {
@@ -831,6 +920,7 @@ impl WmRuntime {
         }
         let id = WindowId(hwnd.0 as isize);
         match event {
+            EVENT_OBJECT_CREATE => self.place_early(hwnd),
             EVENT_OBJECT_LOCATIONCHANGE => {
                 // GlazeWM/Komorebi behavior: if a managed tiled window gets maximized
                 // (e.g. titlebar double-click, maximize button, or Aero Snap), immediately
@@ -882,12 +972,15 @@ impl WmRuntime {
                 if self.try_manage(hwnd) {
                     self.opened = Some(id.0);
                     self.apply_and_publish(border);
+                } else if !self.wm.is_managed(id) && !is_cloaked(hwnd) {
+                    self.leave_early_tile(hwnd);
                 }
                 self.clear_of_the_bar(hwnd);
             }
             EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE | EVENT_SYSTEM_MINIMIZESTART => {
                 if event == EVENT_OBJECT_DESTROY {
                     self.known.remove(&id.0);
+                    self.early.remove(&id.0);
                 }
                 // Ignore hide events caused by our own cloaking.
                 if self.cloaked.contains(&id.0) && event == EVENT_OBJECT_HIDE {
@@ -916,6 +1009,7 @@ impl WmRuntime {
                     && is_cloaked(hwnd) =>
             {
                 if self.wm.unmanage_window(id) {
+                    self.closed = self.closing.take(id.0);
                     self.apply_and_publish(border);
                 }
             }
@@ -1859,6 +1953,21 @@ fn nearly_same(a: Rect, b: Rect) -> bool {
         && (a.top - b.top).abs() <= 2
         && (a.right - b.right).abs() <= 2
         && (a.bottom - b.bottom).abs() <= 2
+}
+
+/// Same place, whether or not the invisible frame around a window is counted.
+fn same_but_frame(a: Rect, b: Rect) -> bool {
+    const FRAME: i32 = 24;
+    (a.left - b.left).abs() <= FRAME
+        && (a.top - b.top).abs() <= FRAME
+        && (a.right - b.right).abs() <= FRAME
+        && (a.bottom - b.bottom).abs() <= FRAME
+}
+
+fn raw_rect(hwnd: HWND) -> Option<Rect> {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &raw mut r) }.ok()?;
+    Some(Rect::new(r.left, r.top, r.right, r.bottom))
 }
 
 fn apply_placements(placements: &[termielle_wm::snapshot::WindowPlacement]) {

@@ -10,15 +10,17 @@ use termielle_wm::dotfiles::Keybind;
 use termielle_wm::snapshot::WindowId;
 use termielle_wm::tree::Corner;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GA_ROOT, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE,
     GUITHREADINFO, GetAncestor, GetCursorPos, GetGUIThreadInfo, GetWindowRect, HC_ACTION, HHOOK,
-    MSLLHOOKSTRUCT, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WindowFromPoint,
+    MSLLHOOKSTRUCT, PostThreadMessageW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WindowFromPoint,
 };
 
 use super::hotkeys::{ModMask, live_modifier_mask};
@@ -299,6 +301,18 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     let pt = info.pt;
     if msg == WM_MOUSEMOVE && FOLLOW.get() {
         follow_mouse(pt);
+    }
+    if msg == WM_LBUTTONDOWN && !drag_modifier_held() {
+        // Asking a window what is under the pointer is too slow for a hook.
+        let at = i64::from(pt.x as u32) | i64::from(pt.y) << 32;
+        unsafe {
+            let _ = PostThreadMessageW(
+                GetCurrentThreadId(),
+                super::MSG_PRESS,
+                WPARAM(0),
+                LPARAM(at as isize),
+            );
+        }
     }
     let enabled = MOUSE_ENABLED.with(|c| *c.borrow());
     if !enabled {

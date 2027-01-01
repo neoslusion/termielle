@@ -6,7 +6,8 @@
 //!
 //! A closed window's thumbnail goes blank at once, so a closing window is a
 //! frozen copy of the screen, taken just before our own close command sends
-//! `WM_CLOSE`. Windows closed any other way leave without one.
+//! `WM_CLOSE`, or when the mouse goes down on the close button. Windows closed
+//! any other way leave without one.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -29,8 +30,9 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowDisplayAffinity, IsWindowVisible,
-    PostMessageW, RegisterClassW, SW_SHOWNA, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_CLOSE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowDisplayAffinity, HTCLOSE,
+    IsWindowVisible, PostMessageW, RegisterClassW, SMTO_ABORTIFHUNG, SW_SHOWNA,
+    SendMessageTimeoutW, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_CLOSE, WM_NCHITTEST,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -45,6 +47,10 @@ const GHOST_PLACE: POINT = POINT {
 };
 /// How long a window may take to close and still get its closing animation.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
+/// How long an app may take to say what the pointer is on, in milliseconds.
+const HIT_TEST_WAIT: u32 = 100;
+/// The corner that holds the close button, in logical pixels.
+const CLOSE_CORNER: i32 = 64;
 
 /// What the dotfiles say about windows; a `None` jumps.
 #[derive(Clone, Copy)]
@@ -320,17 +326,36 @@ impl Snapshot {
     }
 }
 
-/// The picture of the window our close command is closing.
+/// The picture of the window that is being closed.
 #[derive(Clone, Default)]
 pub(super) struct Closing(Arc<Mutex<Option<Snapshot>>>);
 
 impl Closing {
-    /// Pictures `hwnd`, then asks it to close. Copying the screen takes about
-    /// 20 ms, too long for the window manager's thread and its mouse hook.
+    /// Pictures `hwnd`, then asks it to close.
     pub(super) fn close(&self, hwnd: HWND) {
+        if !self.picture(hwnd, |_| true, ask_to_close) {
+            ask_to_close(hwnd);
+        }
+    }
+
+    /// Pictures `hwnd` if the point is on its close button: once the button
+    /// comes up, the app may be gone too soon.
+    pub(super) fn expect(&self, hwnd: HWND, at: POINT) {
+        self.picture(hwnd, move |hwnd| on_close_button(hwnd, at), |_| {});
+    }
+
+    /// Keeps a picture of `hwnd` for a while if it is `wanted`, and calls `then`
+    /// once it is taken. Copying the screen takes about 20 ms, too long for the
+    /// window manager's thread and its mouse hook.
+    fn picture(
+        &self,
+        hwnd: HWND,
+        wanted: impl FnOnce(HWND) -> bool + Send + 'static,
+        then: impl FnOnce(HWND) + Send + 'static,
+    ) -> bool {
         let raw = hwnd.0 as isize;
         let slot = self.clone();
-        let spawned = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("termielle-close".to_owned())
             .spawn(move || {
                 unsafe {
@@ -338,20 +363,21 @@ impl Closing {
                         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 }
                 let hwnd = HWND(raw as *mut c_void);
+                if !wanted(hwnd) {
+                    return;
+                }
                 let snapshot = Snapshot::take(hwnd);
                 let bitmap = snapshot.as_ref().map(|s| s.bitmap);
                 *slot.lock() = snapshot;
-                ask_to_close(hwnd);
+                then(hwnd);
                 // An app may ask to save first; its old picture is then no use.
                 std::thread::sleep(CLOSE_WAIT);
                 let mut held = slot.lock();
                 if held.as_ref().map(|s| s.bitmap) == bitmap {
                     *held = None;
                 }
-            });
-        if spawned.is_err() {
-            ask_to_close(hwnd);
-        }
+            })
+            .is_ok()
     }
 
     pub(super) fn take(&self, window: isize) -> Option<Snapshot> {
@@ -367,6 +393,30 @@ pub(super) fn ask_to_close(hwnd: HWND) {
     unsafe {
         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
+}
+
+/// Whether `at` is in the corner of a window at `rect` that holds the close
+/// button, so that other clicks needn't bother the app.
+pub(super) fn near_close_button(rect: Rect, dpi: u32, at: POINT) -> bool {
+    let reach = CLOSE_CORNER * dpi as i32 / 96;
+    (rect.right - reach..rect.right).contains(&at.x) && (rect.top..rect.top + reach).contains(&at.y)
+}
+
+fn on_close_button(hwnd: HWND, at: POINT) -> bool {
+    let place = (at.x & 0xffff) | (at.y & 0xffff) << 16;
+    let mut part = 0;
+    let answered = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NCHITTEST,
+            WPARAM(0),
+            LPARAM(place as isize),
+            SMTO_ABORTIFHUNG,
+            HIT_TEST_WAIT,
+            Some(&raw mut part),
+        )
+    };
+    answered.0 != 0 && part == HTCLOSE as usize
 }
 
 /// An off-screen window showing a [`Snapshot`], for the cover to picture.
@@ -574,6 +624,36 @@ mod tests {
             Default::default(),
         );
         Motions::from_settings(&import.animations)
+    }
+
+    #[test]
+    fn only_a_press_on_the_close_button_expects_a_close() {
+        let hidden = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("#32770"),
+                w!(""),
+                windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let on = |x, y| on_close_button(hidden, POINT { x, y });
+        let (close, title, inside) = (on(675, 115), on(300, 115), on(400, 300));
+        unsafe { DestroyWindow(hidden) }.unwrap();
+        assert!(close && !title && !inside, "{close} {title} {inside}");
+
+        let rect = Rect::new(100, 100, 700, 500);
+        let near = |dpi, x, y| near_close_button(rect, dpi, POINT { x, y });
+        assert!(near(96, 675, 115) && near(192, 600, 200));
+        assert!(!near(96, 600, 115) && !near(96, 675, 200) && !near(96, 700, 115));
     }
 
     #[test]
