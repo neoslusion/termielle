@@ -5,23 +5,18 @@
 //! `--ctl toggle-sidebar`.
 
 use crate::theme::wallpaper::CaelestiaScheme;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, SetCursor, WHEEL_DELTA, WM_APP,
-    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
-    WM_SETCURSOR,
-};
+use std::thread::LocalKey;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::WindowsAndMessaging::{WHEEL_DELTA, WM_APP};
 use windows::core::{PCWSTR, w};
 
 use super::drawer::Drawer;
-use super::input::InputQueue;
+use super::input::{InputQueue, PanelEvent, PanelInput, panel_wndproc};
 use super::notifications::{self, HistoryItem};
 use super::space;
 use super::ui::{self, icon};
 
 const SIDEBAR_CLASS: PCWSTR = w!("TermielleCaelestiaSidebar");
-const WM_MOUSELEAVE: u32 = 0x02A3;
 pub(crate) const MSG_SIDEBAR_INPUT: u32 = WM_APP + 56;
 
 const W_DP: u32 = 340;
@@ -51,57 +46,21 @@ pub(crate) fn drain_sidebar_events() -> Vec<SidebarEvent> {
     INPUT.with(InputQueue::drain)
 }
 
-fn push_event(ev: SidebarEvent) {
-    INPUT.with(|q| q.push(ev));
-}
+impl PanelEvent for SidebarEvent {
+    fn queue() -> &'static LocalKey<InputQueue<Self>> {
+        &INPUT
+    }
 
-unsafe extern "system" fn sidebar_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => {
-            if let Some(hit) = super::compose::hit_test_shadow(hwnd, lparam) {
-                return hit;
+    fn from_input(input: PanelInput) -> Option<Self> {
+        Some(match input {
+            PanelInput::Hover(x, y) => SidebarEvent::Hover(x, y),
+            PanelInput::Leave => SidebarEvent::Leave,
+            PanelInput::Click(x, y) => SidebarEvent::Click(x, y),
+            PanelInput::Escape => SidebarEvent::Dismiss,
+            PanelInput::Wheel(_, _, delta) => {
+                SidebarEvent::Scroll(i32::from(delta) / WHEEL_DELTA as i32)
             }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_SETCURSOR => {
-            if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
-                unsafe {
-                    SetCursor(Some(cursor));
-                }
-            }
-            LRESULT(1)
-        }
-        WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
-            push_event(SidebarEvent::Dismiss);
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            INPUT.with(|q| q.track_leave(hwnd));
-            let (x, y) = super::compose::content_xy(hwnd, lparam);
-            push_event(SidebarEvent::Hover(x, y));
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            INPUT.with(|q| q.left(SidebarEvent::Leave));
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let (x, y) = super::compose::content_xy(hwnd, lparam);
-            push_event(SidebarEvent::Click(x, y));
-            LRESULT(0)
-        }
-        WM_MOUSEWHEEL => {
-            let delta = i32::from((wparam.0 >> 16) as u16 as i16);
-            push_event(SidebarEvent::Scroll(delta / WHEEL_DELTA as i32));
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        })
     }
 }
 
@@ -171,8 +130,12 @@ pub(crate) struct SidebarDrawer {
 impl SidebarDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
-            win: Drawer::new(SIDEBAR_CLASS, Some(sidebar_wndproc), (SLIDE_DP, 0.0))?
-                .slide_from_frame(),
+            win: Drawer::new(
+                SIDEBAR_CLASS,
+                Some(panel_wndproc::<SidebarEvent>),
+                (SLIDE_DP, 0.0),
+            )?
+            .slide_from_frame(),
             hits: Vec::new(),
             hovered: None,
             scroll: 0,

@@ -14,26 +14,22 @@ use windows::Devices::Radios::RadioKind;
 use crate::bar::shell::{self, ShellAction};
 use crate::bar::{connectivity, volume};
 use crate::theme::wallpaper::CaelestiaScheme;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use std::thread::LocalKey;
+use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostThreadMessageW, SetCursor, WM_APP,
-    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR,
-};
+use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
 use windows::core::{PCWSTR, w};
 
 use super::drawer::Drawer;
-use super::input::InputQueue;
+use super::input::{InputQueue, PanelEvent, PanelInput, panel_wndproc};
 use super::notifications;
 use super::space;
 use super::ui::{self, icon};
 
 const QS_CLASS: PCWSTR = w!("TermielleCaelestiaQuickSettings");
-const WM_MOUSELEAVE: u32 = 0x02A3;
 pub(crate) const MSG_QS_INPUT: u32 = WM_APP + 47;
 
 /// The panel's width inside its padding, and the heights of its rows, in dp.
@@ -162,52 +158,19 @@ pub(crate) fn drain_qs_events() -> Vec<QuickSettingsEvent> {
     INPUT.with(InputQueue::drain)
 }
 
-fn push_qs_event(ev: QuickSettingsEvent) {
-    INPUT.with(|q| q.push(ev));
-}
+impl PanelEvent for QuickSettingsEvent {
+    fn queue() -> &'static LocalKey<InputQueue<Self>> {
+        &INPUT
+    }
 
-unsafe extern "system" fn qs_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => {
-            if let Some(hit) = super::compose::hit_test_shadow(hwnd, lparam) {
-                return hit;
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_SETCURSOR => {
-            if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
-                unsafe {
-                    SetCursor(Some(cursor));
-                }
-            }
-            LRESULT(1)
-        }
-        WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
-            push_qs_event(QuickSettingsEvent::Dismiss);
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            INPUT.with(|q| q.track_leave(hwnd));
-            let (x, y) = super::compose::content_xy(hwnd, lparam);
-            push_qs_event(QuickSettingsEvent::Hover(x, y));
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            INPUT.with(|q| q.left(QuickSettingsEvent::Leave));
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let (x, y) = super::compose::content_xy(hwnd, lparam);
-            push_qs_event(QuickSettingsEvent::Click(x, y));
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    fn from_input(input: PanelInput) -> Option<Self> {
+        Some(match input {
+            PanelInput::Hover(x, y) => QuickSettingsEvent::Hover(x, y),
+            PanelInput::Leave => QuickSettingsEvent::Leave,
+            PanelInput::Click(x, y) => QuickSettingsEvent::Click(x, y),
+            PanelInput::Escape => QuickSettingsEvent::Dismiss,
+            PanelInput::Wheel(..) => return None,
+        })
     }
 }
 
@@ -227,7 +190,12 @@ pub(crate) struct QuickSettingsDrawer {
 impl QuickSettingsDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
-            win: Drawer::new(QS_CLASS, Some(qs_wndproc), (-QS_SLIDE_DP, 0.0))?.slide_from_frame(),
+            win: Drawer::new(
+                QS_CLASS,
+                Some(panel_wndproc::<QuickSettingsEvent>),
+                (-QS_SLIDE_DP, 0.0),
+            )?
+            .slide_from_frame(),
             hits: Vec::new(),
             game_mode_toast: true,
             hovered: None,

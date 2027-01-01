@@ -12,23 +12,20 @@ use crate::bar::connectivity::{self, BluetoothState, ConnectivitySnapshot};
 use crate::bar::shell::{self, ShellAction};
 use crate::bar::volume::{self, AudioDevice, AudioSession, VolumeSnapshot};
 use crate::theme::wallpaper::CaelestiaScheme;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use std::thread::LocalKey;
+use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostThreadMessageW, SetCursor, WM_APP,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR,
-};
+use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
 use windows::core::{PCWSTR, w};
 
 use super::drawer::Drawer;
-use super::input::InputQueue;
+use super::input::{InputQueue, PanelEvent, PanelInput, panel_wndproc};
 use super::services::SystemStats;
 use super::space;
 use super::ui;
 use super::wifi::WifiNetwork;
 
 const POPOUT_CLASS: PCWSTR = w!("TermielleCaelestiaPopout");
-const WM_MOUSELEAVE: u32 = 0x02A3;
 pub(crate) const MSG_POPOUT_INPUT: u32 = WM_APP + 54;
 /// Posted by the network reader thread when its result is ready.
 pub(crate) const MSG_POPOUT_DATA: u32 = WM_APP + 55;
@@ -62,48 +59,18 @@ pub(crate) fn drain_popout_events() -> Vec<PopoutEvent> {
     INPUT.with(InputQueue::drain)
 }
 
-fn push_event(ev: PopoutEvent) {
-    INPUT.with(|q| q.push(ev));
-}
+impl PanelEvent for PopoutEvent {
+    fn queue() -> &'static LocalKey<InputQueue<Self>> {
+        &INPUT
+    }
 
-unsafe extern "system" fn popout_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => {
-            if let Some(hit) = super::compose::hit_test_shadow(hwnd, lparam) {
-                return hit;
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_SETCURSOR => {
-            if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
-                unsafe {
-                    SetCursor(Some(cursor));
-                }
-            }
-            LRESULT(1)
-        }
-        WM_MOUSEMOVE => {
-            INPUT.with(|q| q.track_leave(hwnd));
-            let (x, y) = super::compose::content_xy(hwnd, lparam);
-            push_event(PopoutEvent::Hover(x, y));
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            INPUT.with(|q| q.left(PopoutEvent::Leave));
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let (x, y) = super::compose::content_xy(hwnd, lparam);
-            push_event(PopoutEvent::Click(x, y));
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    fn from_input(input: PanelInput) -> Option<Self> {
+        Some(match input {
+            PanelInput::Hover(x, y) => PopoutEvent::Hover(x, y),
+            PanelInput::Leave => PopoutEvent::Leave,
+            PanelInput::Click(x, y) => PopoutEvent::Click(x, y),
+            PanelInput::Escape | PanelInput::Wheel(..) => return None,
+        })
     }
 }
 
@@ -180,8 +147,12 @@ pub(crate) struct Popout {
 impl Popout {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
-            win: Drawer::new(POPOUT_CLASS, Some(popout_wndproc), (-SLIDE_DP, 0.0))?
-                .slide_from_frame(),
+            win: Drawer::new(
+                POPOUT_CLASS,
+                Some(panel_wndproc::<PopoutEvent>),
+                (-SLIDE_DP, 0.0),
+            )?
+            .slide_from_frame(),
             kind: PopoutKind::Sound,
             anchor_y: 0,
             hits: Vec::new(),

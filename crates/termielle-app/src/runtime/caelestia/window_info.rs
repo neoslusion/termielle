@@ -6,25 +6,22 @@
 use crate::animation::notch::draw_rounded_rect;
 use crate::runtime::wm::{self, WmCommand};
 use crate::theme::wallpaper::CaelestiaScheme;
+use std::thread::LocalKey;
 use termielle_wm::snapshot::{WindowId, WmSnapshot};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetWindowRect, GetWindowThreadProcessId, IDC_HAND, LoadCursorW, MA_NOACTIVATE,
-    PostMessageW, SetCursor, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR,
+    GetWindowRect, GetWindowThreadProcessId, PostMessageW, WM_APP, WM_CLOSE,
 };
 use windows::core::{PCWSTR, w};
 
 use super::drawer::Drawer;
-use super::input::InputQueue;
+use super::input::{InputQueue, PanelEvent, PanelInput, panel_wndproc};
 use super::preview::LivePreview;
 use super::services::ActiveWindow;
 use super::space;
 use super::ui;
 
 const WININFO_CLASS: PCWSTR = w!("TermielleCaelestiaWindowInfo");
-const WM_MOUSELEAVE: u32 = 0x02A3;
 pub(crate) const MSG_WININFO_INPUT: u32 = WM_APP + 53;
 
 const W_DP: u32 = 280;
@@ -51,52 +48,19 @@ pub(crate) fn drain_window_info_events() -> Vec<WindowInfoEvent> {
     INPUT.with(InputQueue::drain)
 }
 
-fn push_event(ev: WindowInfoEvent) {
-    INPUT.with(|q| q.push(ev));
-}
+impl PanelEvent for WindowInfoEvent {
+    fn queue() -> &'static LocalKey<InputQueue<Self>> {
+        &INPUT
+    }
 
-unsafe extern "system" fn window_info_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => {
-            if let Some(hit) = super::compose::hit_test_shadow(hwnd, lparam) {
-                return hit;
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_SETCURSOR => {
-            if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
-                unsafe {
-                    SetCursor(Some(cursor));
-                }
-            }
-            LRESULT(1)
-        }
-        WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
-            push_event(WindowInfoEvent::Dismiss);
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            INPUT.with(|q| q.track_leave(hwnd));
-            let (x, y) = super::compose::content_xy(hwnd, lparam);
-            push_event(WindowInfoEvent::Hover(x, y));
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            INPUT.with(|q| q.left(WindowInfoEvent::Leave));
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let (x, y) = super::compose::content_xy(hwnd, lparam);
-            push_event(WindowInfoEvent::Click(x, y));
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    fn from_input(input: PanelInput) -> Option<Self> {
+        Some(match input {
+            PanelInput::Hover(x, y) => WindowInfoEvent::Hover(x, y),
+            PanelInput::Leave => WindowInfoEvent::Leave,
+            PanelInput::Click(x, y) => WindowInfoEvent::Click(x, y),
+            PanelInput::Escape => WindowInfoEvent::Dismiss,
+            PanelInput::Wheel(..) => return None,
+        })
     }
 }
 
@@ -159,8 +123,12 @@ pub(crate) struct WindowInfoDrawer {
 impl WindowInfoDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
-            win: Drawer::new(WININFO_CLASS, Some(window_info_wndproc), (-SLIDE_DP, 0.0))?
-                .slide_from_frame(),
+            win: Drawer::new(
+                WININFO_CLASS,
+                Some(panel_wndproc::<WindowInfoEvent>),
+                (-SLIDE_DP, 0.0),
+            )?
+            .slide_from_frame(),
             hits: Vec::new(),
             hovered: None,
             shown: None,

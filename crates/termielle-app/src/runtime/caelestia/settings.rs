@@ -7,24 +7,20 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, SetCursor, WM_APP, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR,
-};
+use std::thread::LocalKey;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 use windows::core::{PCWSTR, w};
 
 use crate::animation::FrameBuffer;
 use crate::theme::wallpaper::CaelestiaScheme;
 
 use super::drawer::Drawer;
-use super::input::InputQueue;
+use super::input::{InputQueue, PanelEvent, PanelInput, panel_wndproc};
 use super::space;
 use super::ui;
 
 const SETTINGS_CLASS: PCWSTR = w!("TermielleCaelestiaSettings");
-const WM_MOUSELEAVE: u32 = 0x02A3;
 pub(crate) const MSG_SETTINGS_INPUT: u32 = WM_APP + 57;
 
 const W_DP: u32 = 380;
@@ -430,52 +426,19 @@ pub(crate) fn drain_settings_events() -> Vec<SettingsEvent> {
     INPUT.with(InputQueue::drain)
 }
 
-fn push_event(ev: SettingsEvent) {
-    INPUT.with(|q| q.push(ev));
-}
+impl PanelEvent for SettingsEvent {
+    fn queue() -> &'static LocalKey<InputQueue<Self>> {
+        &INPUT
+    }
 
-unsafe extern "system" fn settings_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => {
-            if let Some(hit) = super::compose::hit_test_shadow(hwnd, lparam) {
-                return hit;
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_SETCURSOR => {
-            if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
-                unsafe {
-                    SetCursor(Some(cursor));
-                }
-            }
-            LRESULT(1)
-        }
-        WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
-            push_event(SettingsEvent::Dismiss);
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            INPUT.with(|q| q.track_leave(hwnd));
-            let (x, y) = super::compose::content_xy(hwnd, lparam);
-            push_event(SettingsEvent::Hover(x, y));
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            INPUT.with(|q| q.left(SettingsEvent::Leave));
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let (x, y) = super::compose::content_xy(hwnd, lparam);
-            push_event(SettingsEvent::Click(x, y));
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    fn from_input(input: PanelInput) -> Option<Self> {
+        Some(match input {
+            PanelInput::Hover(x, y) => SettingsEvent::Hover(x, y),
+            PanelInput::Leave => SettingsEvent::Leave,
+            PanelInput::Click(x, y) => SettingsEvent::Click(x, y),
+            PanelInput::Escape => SettingsEvent::Dismiss,
+            PanelInput::Wheel(..) => return None,
+        })
     }
 }
 
@@ -510,8 +473,12 @@ pub(crate) struct SettingsDrawer {
 impl SettingsDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
-            win: Drawer::new(SETTINGS_CLASS, Some(settings_wndproc), (SLIDE_DP, 0.0))?
-                .slide_from_frame(),
+            win: Drawer::new(
+                SETTINGS_CLASS,
+                Some(panel_wndproc::<SettingsEvent>),
+                (SLIDE_DP, 0.0),
+            )?
+            .slide_from_frame(),
             hits: Vec::new(),
             hovered: None,
             path: None,

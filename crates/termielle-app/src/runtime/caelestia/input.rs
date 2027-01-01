@@ -4,10 +4,19 @@
 
 use std::cell::{Cell, RefCell};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use std::thread::LocalKey;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
-use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, PostThreadMessageW, SetCursor,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_SETCURSOR,
+};
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 pub(super) struct InputQueue<T> {
     events: RefCell<Vec<T>>,
@@ -56,4 +65,76 @@ impl<T> InputQueue<T> {
         self.tracking.set(false);
         self.push(event);
     }
+}
+
+/// What the mouse and keyboard do to a slide-in panel. Places are in the
+/// panel's own pixels, except the wheel's, which are on the screen.
+pub(super) enum PanelInput {
+    Hover(i32, i32),
+    Leave,
+    Click(i32, i32),
+    Escape,
+    Wheel(i32, i32, i16),
+}
+
+/// The events of one slide-in panel.
+pub(super) trait PanelEvent: Sized + 'static {
+    fn queue() -> &'static LocalKey<InputQueue<Self>>;
+
+    /// `None` leaves the input to Windows.
+    fn from_input(input: PanelInput) -> Option<Self>;
+}
+
+/// The window procedure of every slide-in panel.
+pub(super) unsafe extern "system" fn panel_wndproc<E: PanelEvent>(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let input = match msg {
+        WM_NCHITTEST => {
+            if let Some(hit) = super::compose::hit_test_shadow(hwnd, lparam) {
+                return hit;
+            }
+            None
+        }
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
+                unsafe {
+                    SetCursor(Some(cursor));
+                }
+            }
+            return LRESULT(1);
+        }
+        WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => Some(PanelInput::Escape),
+        WM_MOUSEMOVE => {
+            E::queue().with(|q| q.track_leave(hwnd));
+            let (x, y) = super::compose::content_xy(hwnd, lparam);
+            Some(PanelInput::Hover(x, y))
+        }
+        WM_MOUSELEAVE => Some(PanelInput::Leave),
+        WM_LBUTTONUP => {
+            let (x, y) = super::compose::content_xy(hwnd, lparam);
+            Some(PanelInput::Click(x, y))
+        }
+        WM_MOUSEWHEEL => Some(PanelInput::Wheel(
+            i32::from(lparam.0 as u16 as i16),
+            i32::from((lparam.0 >> 16) as u16 as i16),
+            (wparam.0 >> 16) as u16 as i16,
+        )),
+        _ => None,
+    };
+    let Some(event) = input.and_then(E::from_input) else {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+    E::queue().with(|q| {
+        if msg == WM_MOUSELEAVE {
+            q.left(event);
+        } else {
+            q.push(event);
+        }
+    });
+    LRESULT(0)
 }

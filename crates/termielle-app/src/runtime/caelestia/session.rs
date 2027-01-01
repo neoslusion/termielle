@@ -4,22 +4,18 @@
 //! Lock · Sleep · Sign out · Restart · Shut down.
 
 use crate::theme::wallpaper::CaelestiaScheme;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use std::thread::LocalKey;
+use windows::Win32::Foundation::RECT;
 use windows::Win32::System::Shutdown::{EWX_LOGOFF, ExitWindowsEx, SHUTDOWN_REASON};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, SetCursor, WM_APP, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR,
-};
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 use windows::core::{PCWSTR, w};
 
 use super::drawer::Drawer;
-use super::input::InputQueue;
+use super::input::{InputQueue, PanelEvent, PanelInput, panel_wndproc};
 use super::space;
 use super::ui::{self, icon};
 
 const SESSION_CLASS: PCWSTR = w!("TermielleCaelestiaSession");
-const WM_MOUSELEAVE: u32 = 0x02A3;
 pub(crate) const MSG_SESSION_INPUT: u32 = WM_APP + 44;
 
 const ITEM_W_DP: u32 = 132;
@@ -42,52 +38,19 @@ pub(crate) fn drain_session_events() -> Vec<SessionEvent> {
     INPUT.with(InputQueue::drain)
 }
 
-fn push_session_event(ev: SessionEvent) {
-    INPUT.with(|q| q.push(ev));
-}
+impl PanelEvent for SessionEvent {
+    fn queue() -> &'static LocalKey<InputQueue<Self>> {
+        &INPUT
+    }
 
-unsafe extern "system" fn session_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => {
-            if let Some(hit) = super::compose::hit_test_shadow(hwnd, lparam) {
-                return hit;
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_SETCURSOR => {
-            if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
-                unsafe {
-                    SetCursor(Some(cursor));
-                }
-            }
-            LRESULT(1)
-        }
-        WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
-            push_session_event(SessionEvent::Dismiss);
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            INPUT.with(|q| q.track_leave(hwnd));
-            let (x, y) = super::compose::content_xy(hwnd, lparam);
-            push_session_event(SessionEvent::Hover(x, y));
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            INPUT.with(|q| q.left(SessionEvent::Leave));
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let (x, y) = super::compose::content_xy(hwnd, lparam);
-            push_session_event(SessionEvent::Click(x, y));
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    fn from_input(input: PanelInput) -> Option<Self> {
+        Some(match input {
+            PanelInput::Hover(x, y) => SessionEvent::Hover(x, y),
+            PanelInput::Leave => SessionEvent::Leave,
+            PanelInput::Click(x, y) => SessionEvent::Click(x, y),
+            PanelInput::Escape => SessionEvent::Dismiss,
+            PanelInput::Wheel(..) => return None,
+        })
     }
 }
 
@@ -117,8 +80,12 @@ pub(crate) struct SessionDrawer {
 impl SessionDrawer {
     pub(crate) fn new() -> windows::core::Result<Self> {
         Ok(Self {
-            win: Drawer::new(SESSION_CLASS, Some(session_wndproc), (SESS_SLIDE_DP, 0.0))?
-                .slide_from_frame(),
+            win: Drawer::new(
+                SESSION_CLASS,
+                Some(panel_wndproc::<SessionEvent>),
+                (SESS_SLIDE_DP, 0.0),
+            )?
+            .slide_from_frame(),
             hovered: None,
         })
     }

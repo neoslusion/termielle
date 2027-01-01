@@ -498,18 +498,6 @@ pub fn toggle_session_mute(exe: &str) -> Result<(), String> {
     .map_err(|e| format!("failed to toggle session mute: {e}"))
 }
 
-/// Samples the instantaneous peak output level (`0.0..=1.0`) from the default
-/// render device without allocating a loopback capture stream.
-pub fn output_peak_level() -> Option<f32> {
-    with_enumerator(|enumerator| unsafe {
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
-        let meter = device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None)?;
-        let peak = meter.GetPeakValue()?;
-        Ok(peak.clamp(0.0, 1.0))
-    })
-    .ok()
-}
-
 /// Cached `IAudioMeterInformation` handle for repeated peak sampling on a
 /// single COM-initialized thread without recreating `IMMDeviceEnumerator`.
 #[derive(Default)]

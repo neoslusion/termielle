@@ -10,7 +10,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::input::InputQueue;
+use super::input::{InputQueue, PanelEvent, PanelInput, panel_wndproc};
 use super::services::{Clock, SystemStats};
 use crate::animation::FrameBuffer;
 use crate::animation::notch::blit_rounded_pixels;
@@ -18,14 +18,11 @@ use crate::runtime::wm::{self, WmCommand};
 use crate::tasks::MediaInfo;
 use crate::tasks::transport::{self, Command as MediaCommand, Request as MediaRequest};
 use crate::theme::wallpaper::CaelestiaScheme;
+use std::thread::LocalKey;
 use termielle_wm::snapshot::WmSnapshot;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, SetCursor, WM_APP, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_SETCURSOR,
-};
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 use windows::core::{PCWSTR, w};
 
 use super::cpu::{self, CpuMeter};
@@ -35,7 +32,6 @@ use super::truncate_chars;
 use super::ui::{self, icon};
 
 const DASH_CLASS: PCWSTR = w!("TermielleCaelestiaDash");
-const WM_MOUSELEAVE: u32 = 0x02A3;
 pub(crate) const MSG_DASH_INPUT: u32 = WM_APP + 43;
 
 /// Widths of the dash tab's cards, in dp.
@@ -141,71 +137,19 @@ pub(crate) fn drain_dash_events() -> Vec<DashEvent> {
     INPUT.with(InputQueue::drain)
 }
 
-fn push_dash_event(ev: DashEvent) {
-    INPUT.with(|q| q.push(ev));
-}
+impl PanelEvent for DashEvent {
+    fn queue() -> &'static LocalKey<InputQueue<Self>> {
+        &INPUT
+    }
 
-#[inline]
-fn signed_lo(v: usize) -> i32 {
-    (v as u16) as i16 as i32
-}
-
-#[inline]
-fn signed_hi(v: usize) -> i32 {
-    ((v >> 16) as u16) as i16 as i32
-}
-
-unsafe extern "system" fn dash_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => {
-            if let Some(hit) = super::compose::hit_test_shadow(hwnd, lparam) {
-                return hit;
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_SETCURSOR => {
-            if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
-                unsafe {
-                    SetCursor(Some(cursor));
-                }
-            }
-            LRESULT(1)
-        }
-        WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
-            push_dash_event(DashEvent::Dismiss);
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            INPUT.with(|q| q.track_leave(hwnd));
-            let (x, y) = super::compose::content_xy(hwnd, lparam);
-            push_dash_event(DashEvent::Hover(x, y));
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            INPUT.with(|q| q.left(DashEvent::Leave));
-            LRESULT(0)
-        }
-        WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) as u16) as i16;
-            push_dash_event(DashEvent::Wheel(
-                signed_lo(lparam.0 as usize),
-                signed_hi(lparam.0 as usize),
-                delta,
-            ));
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let (x, y) = super::compose::content_xy(hwnd, lparam);
-            push_dash_event(DashEvent::Click(x, y));
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    fn from_input(input: PanelInput) -> Option<Self> {
+        Some(match input {
+            PanelInput::Hover(x, y) => DashEvent::Hover(x, y),
+            PanelInput::Leave => DashEvent::Leave,
+            PanelInput::Click(x, y) => DashEvent::Click(x, y),
+            PanelInput::Escape => DashEvent::Dismiss,
+            PanelInput::Wheel(x, y, delta) => DashEvent::Wheel(x, y, delta),
+        })
     }
 }
 
@@ -285,8 +229,12 @@ impl DashboardDrawer {
         let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_owned());
         let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "windows".to_owned());
         Ok(Self {
-            win: Drawer::new(DASH_CLASS, Some(dash_wndproc), (0.0, -DASH_SLIDE_DP))?
-                .slide_from_frame(),
+            win: Drawer::new(
+                DASH_CLASS,
+                Some(panel_wndproc::<DashEvent>),
+                (0.0, -DASH_SLIDE_DP),
+            )?
+            .slide_from_frame(),
             active_tab: DashTab::Dash,
             hits: Vec::new(),
             hovered: None,
