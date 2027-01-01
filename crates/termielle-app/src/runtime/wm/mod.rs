@@ -648,6 +648,9 @@ struct WmRuntime {
     just_resized: Option<(WindowId, Rect)>,
     /// The focused window, if it fills the screen.
     fullscreen: Option<isize>,
+    /// The focused window when it last moved, and whether it was full screen,
+    /// maximized and minimized.
+    focused_shape: Option<(isize, bool, bool, bool)>,
     own_pid: u32,
 }
 
@@ -687,6 +690,7 @@ impl WmRuntime {
             scratchpads: Vec::new(),
             just_resized: None,
             fullscreen: None,
+            focused_shape: None,
             own_pid: unsafe { GetCurrentProcessId() },
         }
     }
@@ -937,9 +941,19 @@ impl WmRuntime {
                 }
                 let tabs = &self.tabs;
                 self.blur.follow(id.0, |hwnd| tabs.lowest_part(hwnd));
-                // Fast path: only update active border if the focused window moved.
                 if self.wm.focused_window() == Some(id) {
-                    self.sync_border(border);
+                    // A plain move changes nothing but the place; these do.
+                    let shape = (
+                        id.0,
+                        is_fullscreen(hwnd),
+                        unsafe { IsZoomed(hwnd) }.as_bool(),
+                        unsafe { IsIconic(hwnd) }.as_bool(),
+                    );
+                    if self.focused_shape.replace(shape) != Some(shape) {
+                        self.sync_border(border);
+                    } else if let Some(border) = border.as_mut() {
+                        border.moved(hwnd);
+                    }
                 }
             }
             EVENT_OBJECT_NAMECHANGE => {

@@ -265,6 +265,13 @@ impl ActiveBorder {
         self.last_corner_pref = None;
     }
 
+    /// Keeps the place the next focus glide starts from.
+    pub(crate) fn moved(&mut self, target: HWND) {
+        if self.last_target == Some(target) {
+            self.last_rect = extended_frame_rect(target);
+        }
+    }
+
     /// Updates native DWM border color & corner rounding on `target`.
     pub(crate) fn sync(
         &mut self,
@@ -434,6 +441,55 @@ mod tests {
         assert_eq!(painter.timer, 0);
         painter.paint(hwnd, DWMWA_COLOR_NONE);
         assert!(painter.fades.is_empty(), "no border is not a colour");
+    }
+
+    #[test]
+    fn a_focus_glide_starts_where_the_window_was_moved_to() {
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+            WINDOW_EX_STYLE, WS_POPUP,
+        };
+        use windows::core::w;
+        // Moves and measures in the same pixels on a scaled screen.
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let class = w!("STATIC");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                class,
+                WS_POPUP,
+                10,
+                20,
+                300,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let mut border = ActiveBorder::new().unwrap();
+        border.last_target = Some(hwnd);
+        border.moved(hwnd);
+        let before = border.last_rect.unwrap();
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        unsafe { SetWindowPos(hwnd, None, 110, 70, 0, 0, flags) }.unwrap();
+        border.moved(hwnd);
+        let after = border.last_rect.unwrap();
+        assert_eq!(
+            (after.left - before.left, after.top - before.top),
+            (100, 50)
+        );
+        // Another window moving leaves it alone.
+        border.moved(HWND(3 as *mut c_void));
+        assert_eq!(border.last_rect, Some(after));
+        drop(border);
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 
     #[test]
